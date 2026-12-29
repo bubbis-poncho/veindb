@@ -1,5 +1,6 @@
 Package {
     name: "agent_brain"
+    version: "0.1.0"
     entry: "agent_brain.main"
     caps: [.Fs, .Env, .Stdio]
     deps: [
