@@ -1,0 +1,9 @@
+Package {
+    name: "web_explorer"
+    entry: "web_explorer.main"
+    caps: [.Fs, .Env, .Stdio, .Net]
+    deps: [
+        Dep { name: "vein", caps: [.Fs] }
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
+    ]
+}

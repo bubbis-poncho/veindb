@@ -1,0 +1,148 @@
+namespace vein
+
+// EV02, big endian. Fixed header: tag, vertex ID, lengths (kind, name,
+// props), field count. Sorted directory entries refer to decoded UTF-8 keys
+// and exact JSON value spans. A checksum covers all preceding bytes.
+priv struct FieldSpan {
+    key: str,
+    start: u32,
+    size: u32,
+}
+
+priv fn field_spans(props: str) -> Vec<FieldSpan> fails { Error } {
+    if props.len() > std.u32.MAX.to_u64() { fail Error.TooLarge }
+    let cursor = std.json.Cursor.new(props)
+    let fields: Vec<FieldSpan> = []
+    loop {
+        let next = cursor.next_field() catch { _ => fail Error.InvalidRecord }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail Error.InvalidRecord }
+        let raw = field.value.raw() catch { _ => fail Error.InvalidRecord }
+        let start = cursor.offset() - raw.len()
+        fields.push(FieldSpan { key, start: start.to_u32(), size: raw.len().to_u32() })
+    }
+    if !cursor.at_end() { fail Error.InvalidRecord }
+    fields.sort_by { a, b => std.bytes.cmp(a.key, b.key) }
+    fields
+}
+
+priv fn encode_ev02(v: Vertex) -> Vec<u8> fails { Error } {
+    if v.kind.is_empty() || v.kind.len() > 1024 || v.name.len() > 8192 { fail Error.InvalidRecord }
+    let fields = field_spans(v.props)?
+    let base = 24 + fields.len() * 12 + v.kind.len() + v.name.len()
+    let total = base + v.props.len() + 8
+    for field in fields { total += field.key.len() }
+    if total > std.u32.MAX.to_u64() { fail Error.TooLarge }
+    let bytes = std.bytes.Bytes.with_capacity(total)
+    bytes.push_str("EV02")
+    bytes.push_u64_be(v.id)
+    bytes.push_u16_be(v.kind.len().to_u16())
+    bytes.push_u16_be(v.name.len().to_u16())
+    bytes.push_u32_be(v.props.len().to_u32())
+    bytes.push_u32_be(fields.len().to_u32())
+    bytes.push_str(v.kind)
+    bytes.push_str(v.name)
+    let at = base
+    for i in 0..fields.len() {
+        if i > 0 && fields[i - 1].key == fields[i].key { fail Error.Duplicate }
+        bytes.push_u32_be(at.to_u32())
+        bytes.push_u32_be(fields[i].start)
+        bytes.push_u32_be(fields[i].size)
+        at += fields[i].key.len()
+    }
+    for field in fields { bytes.push_str(field.key) }
+    bytes.push_str(v.props)
+    let sum = std.hash.xxh64(bytes, 0)
+    bytes.push_u64_be(sum)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+@derive(Copy)
+priv struct VertexLayout {
+    name: u64,
+    directory: u64,
+    count: u64,
+    props: u64,
+    end: u64,
+    width: u64 = 0,
+}
+
+priv fn vertex_layout(bytes: [u8], id: u64) -> VertexLayout fails { Error } {
+    if bytes.len() < 32 || !binary_vertex(bytes) { fail Error.Corrupt }
+    let end = bytes.len() - 8
+    if std.bytes.load_u64_be(bytes, 4) != id ||
+       std.bytes.load_u64_be(bytes, end) != std.hash.xxh64(bytes[0..end], 0) { fail Error.Corrupt }
+    let k = std.bytes.load_u16_be(bytes, 12).to_u64()
+    let n = std.bytes.load_u16_be(bytes, 14).to_u64()
+    let size = std.bytes.load_u32_be(bytes, 16).to_u64()
+    let count = std.bytes.load_u32_be(bytes, 20).to_u64()
+    let directory = 24 + k + n
+    if k == 0 || k > 1024 || n > 8192 { fail Error.Corrupt }
+    if native_vertex(bytes) {
+        let width = count >> 30
+        if width == 3 { fail Error.Corrupt }
+        width = if width == 2 { 4 } else { width + 1 }
+        count = count & 1073741823
+        if directory + (width * 3 + 1) * count + size > end { fail Error.Corrupt }
+        return VertexLayout { name: 24 + k, directory, count, props: end - size, end, width }
+    }
+    if size < 2 || directory + 12 * count + size > end {
+        fail Error.Corrupt
+    }
+    VertexLayout { name: 24 + k, directory, count, props: end - size, end }
+}
+
+priv fn unpack_vertex(bytes: [u8], id: u64) -> Vertex fails { Error } {
+    let v = vertex_layout(bytes, id)?
+    let kind = std.text.from_utf8_slice(bytes[24..v.name]) catch { _ => fail Error.Corrupt }
+    let name = std.text.from_utf8_slice(bytes[v.name..v.directory]) catch { _ => fail Error.Corrupt }
+    let props = if v.width == 0 {
+        std.text.from_utf8_slice(bytes[v.props..v.end]) catch { _ => fail Error.Corrupt }
+    } else { native_object(bytes, v)? }
+    Vertex { id, kind, name, props }
+}
+
+priv fn vertex_field_json(bytes: [u8], id: u64, field: str) -> Option<str> fails { Error } {
+    if native_vertex(bytes) {
+        let .Some(span) = native_lookup(bytes, id, field)? else { return .None }
+        return .Some(scalar_json(bytes, span)?)
+    }
+    if !binary_vertex(bytes) {
+        let old = decode_vertex(bytes, id)?
+        let root = std.json.Cursor.new(old.props)
+        let found = root.get_field(field) catch { _ => fail Error.Corrupt }
+        let .Some(child) = found else { return .None }
+        let raw = child.raw() catch { _ => fail Error.Corrupt }
+        return .Some(std.text.from_utf8_slice(raw) catch { _ => fail Error.Corrupt })
+    }
+    let v = vertex_layout(bytes, id)?
+    let lo: u64 = 0
+    let hi = v.count
+    while lo < hi {
+        let i = lo + (hi - lo) / 2
+        let at = v.directory + 12 * i
+        let first = std.bytes.load_u32_be(bytes, at).to_u64()
+        let last = if i + 1 == v.count { v.props } else { std.bytes.load_u32_be(bytes, at + 12).to_u64() }
+        if first < v.directory + 12 * v.count || last < first || last > v.props { fail Error.Corrupt }
+        match std.bytes.cmp(bytes[first..last], field) {
+            .Less => lo = i + 1
+            .Greater => hi = i
+            .Equal => {
+                let pos = v.props + std.bytes.load_u32_be(bytes, at + 4).to_u64()
+                let end = pos + std.bytes.load_u32_be(bytes, at + 8).to_u64()
+                if end > v.end || pos == end { fail Error.Corrupt }
+                return .Some(std.text.from_utf8_slice(bytes[pos..end]) catch { _ => fail Error.Corrupt })
+            }
+        }
+    }
+    .None
+}
+
+/// Returns a single JSON value, preserving number spelling and string escapes.
+/// An absent record or key yields None, JSON null yields Some("null").
+pub fn Database.field_json(mut db: Database, id: u64, field: str) -> Option<str>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let bytes = std.bytes.Bytes.new()
+    if !db.raw.get_into(vertex_key(id), mut bytes)? { return .None }
+    vertex_field_json(bytes, id, field)?
+}

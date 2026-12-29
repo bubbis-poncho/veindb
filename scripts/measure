@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Measure the standalone release binary on fresh, disposable local stores."""
+import json
+from pathlib import Path
+from statistics import median
+import subprocess
+import sys
+import tempfile
+
+
+def expected_visits():
+    # Independent reference, traversing reverse edges one frontier at a time.
+    n = 4096
+    back = [set() for _ in range(n)]
+    for src in range(n):
+        for dst in (src + 1, 5 * src + 3, 9 * src + 5):
+            back[dst % n].add(src)
+    total = 0
+    for i in range(128):
+        roots = {i * 31 % n, (i * 31 + 1) % n}
+        seen = roots.copy()
+        layer = roots
+        for _ in range(3):
+            layer = set().union(*(back[j] for j in layer)) - seen
+            seen.update(layer)
+        total += len(seen)
+    return total
+
+
+def trial(binary, root, i):
+    db = root / str(i)
+    rss = root / f"{i}.rss"
+    cmd = ["/usr/bin/time", "-f", "%M", "-o", str(rss), str(binary), "measure", str(db)]
+    output = subprocess.check_output(cmd, text=True)
+    stats = {k: int(v) for k, v in (part.split("=") for part in output.split())}
+    stats["peak_rss_kib"] = int(rss.read_text())
+    stats["db_bytes"] = sum(f.stat().st_size for f in db.rglob("*") if f.is_file())
+    return stats
+
+
+def main():
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    expected = expected_visits()
+    with tempfile.TemporaryDirectory(prefix="vein-measure-") as tmp:
+        runs = [trial(binary, Path(tmp), i) for i in range(5)]
+    for r in runs:
+        if (r["vertices"], r["edges"], r["queries"], r["visits"]) != (4096, 12288, 128, expected):
+            raise SystemExit("fixture does not match the independent graph model")
+    data = {
+        "binary_bytes": binary.stat().st_size,
+        "medians": {key: median(r[key] for r in runs) for key in runs[0]},
+        "median_build_and_queries_ns": median(r["projection_ns"] + r["projected_ns"] for r in runs),
+        "trials": runs,
+    }
+    print(json.dumps(data, indent=2))
+
+
+if __name__ == "__main__":
+    main()

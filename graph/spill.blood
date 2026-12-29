@@ -1,0 +1,246 @@
+namespace vein
+
+/// Per-page logical memory limits, plus cumulative limits on input rows,
+/// joined pairs and bytes written to scratch (including group rewrites).
+@derive(Copy)
+pub struct SpillBudget {
+    pub max_page_rows: u64 = 128,
+    pub max_page_bytes: u64 = 262144,
+    pub max_spill_bytes: u64 = 1073741824,
+    pub max_examined: u64 = 1000000,
+    pub max_matches: u64 = 1000000,
+}
+
+pub struct SpillReport {
+    pub columns: Vec<str>,
+    pub stats: QueryStats,
+    pub written_bytes: u64 = 0,
+    pub written_rows: u64 = 0,
+}
+
+priv struct SpillPlan {
+    plan: RelationalPlan,
+    budget: SpillBudget,
+    limit: u64,
+    descending: bool,
+    visible: u64,
+    id_tie: bool,
+}
+
+priv fn spill_plan(sql: str, args: [SqlValue], budget: SpillBudget) -> SpillPlan fails { Error } {
+    if budget.max_page_rows == 0 || budget.max_page_bytes < 32 || budget.max_spill_bytes == 0 {
+        fail Error.InvalidLimit
+    }
+    // Preserve simple-query metadata expansion, hidden sort fields and
+    // ascending ID tie breaks, even when the index orders IDs differently.
+    if (try Query.prepare(sql)) is .Ok(simple) {
+        let q = simple.bind(args)?
+        let stmt = Select { kind: q.kind.clone(), predicates: q.predicates.clone(), terms: [] }
+        for field in q.columns { stmt.terms.push(ProjectionTerm { field: field.clone() }) }
+        if !q.order_by.is_empty() {
+            stmt.order_by = "@sort"
+            stmt.terms.push(ProjectionTerm { field: q.order_by.clone(), alias: "@sort" })
+        }
+        let plan = plan_relations(stmt)?
+        return SpillPlan {
+            plan, budget, limit: q.limit, descending: q.descending, visible: q.columns.len(),
+            id_tie: !q.order_by.is_empty(),
+        }
+    }
+    let stmt = Select.prepare(sql)?.bind(args)?
+    if stmt.membership.is_some() { fail Error.InvalidRecord }
+    for term in stmt.terms { if window_op(term.op) { fail Error.InvalidRecord } }
+    let plan = plan_relations(stmt)?
+    SpillPlan {
+        plan, budget, limit: stmt.limit, descending: stmt.descending,
+        visible: stmt.terms.len(), id_tie: false,
+    }
+}
+
+priv fn spill_check(report: SpillReport, cancel: (QueryStats) -> bool) fails { QueryCancelled } {
+    if cancel(report.stats) { fail QueryCancelled { stats: report.stats } }
+}
+
+priv fn spill_store(mut raw: kv.KvDb, mut report: SpillReport, budget: SpillBudget,
+    key: std.bytes.Bytes, cells: Vec<SqlValue>, ordinal: u64)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let value = spill_encode(cells, ordinal)?
+    let bytes = key.len() + value.len()
+    if bytes > budget.max_spill_bytes - report.written_bytes ||
+        key.len() > budget.max_page_bytes || value.len() > budget.max_page_bytes { fail Error.TooLarge }
+    raw.put(key, value)?
+    report.written_bytes += bytes
+    report.written_rows += 1
+}
+
+priv fn spill_output(mut raw: kv.KvDb, mut report: SpillReport, spec: SpillPlan,
+    cells: Vec<SqlValue>, ordinal: u64) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let key = if spec.plan.order == NO_COLUMN { spill_key('O', .Null, false)? }
+        else { spill_key('O', cells[spec.plan.order], spec.descending)? }
+    key.push_u64_be(ordinal)
+    spill_store(mut raw, mut report, spec.budget, key, cells, ordinal)?
+}
+
+priv fn spill_group(mut raw: kv.KvDb, mut report: SpillReport, spec: SpillPlan,
+    row: Vec<SqlValue>, ordinal: u64) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let key = if spec.plan.group == NO_COLUMN { spill_key('G', .Null, false)? }
+        else { spill_key('G', row[spec.plan.group], false)? }
+    let cells: Vec<SqlValue> = []
+    let first = ordinal
+    if raw.get(key)? is .Some(data) {
+        cells = spill_decode(data, spec.plan.ops.len())?
+        first = std.bytes.load_u64_be(data, 0)
+    } else {
+        if spec.plan.ops.len() > spec.budget.max_page_bytes / 32 { fail Error.TooLarge }
+        for op in spec.plan.ops {
+            if op.op == .Count { cells.push(.UInt(0)) } else { cells.push(.Null) }
+        }
+    }
+    let remaining = spec.budget.max_page_bytes
+    for cell in cells { remaining = spill_charge(remaining, cell)? }
+    if !row.is_empty() { let _ = accumulate(mut cells, row, spec.plan, remaining)? }
+    spill_store(mut raw, mut report, spec.budget, key, cells, first)?
+}
+
+priv fn spill_match(mut raw: kv.KvDb, mut report: SpillReport, spec: SpillPlan, row: Vec<SqlValue>)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if report.stats.matched == spec.budget.max_matches { fail Error.TooLarge }
+    let ordinal = report.stats.matched
+    report.stats.matched += 1
+    if spec.plan.grouped {
+        spill_group(mut raw, mut report, spec, row, ordinal)?
+        return
+    }
+    if spec.id_tie {
+        let .UInt(id) = row[0] else { fail Error.Corrupt }
+        ordinal = id
+    }
+    let remaining = spec.budget.max_page_bytes
+    let cells: Vec<SqlValue> = []
+    for op in spec.plan.ops {
+        let value = if op.op == .Field { row[op.field].clone() }
+            else { arithmetic_value(op.op, row[op.field], row[op.other])? }
+        remaining = spill_charge(remaining, value)?
+        cells.push(move value)
+    }
+    spill_output(mut raw, mut report, spec, cells, ordinal)?
+}
+
+// The right table lives under R + typed key + arrival ordinal. Each left row
+// probes only its matching prefix, in pages, preserving all duplicates.
+priv fn spill_probe(mut raw: kv.KvDb, mut report: SpillReport, spec: SpillPlan, left: Vec<SqlValue>,
+    cancel: (QueryStats) -> bool) needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    if left[spec.plan.left_key] is .Null { return }
+    let cursor = spill_prefix(spill_key('R', left[spec.plan.left_key], false)?)?
+    while !cursor.done {
+        let page = spill_page(raw, mut cursor, spec.budget)?
+        for data in page {
+            spill_check(report, cancel)?
+            let right = spill_decode(data, spec.plan.sources.right.columns.len())?
+            let row = left.clone()
+            for cell in move right { row.push(move cell) }
+            spill_match(mut raw, mut report, spec, row)?
+        }
+    }
+}
+
+priv fn spill_stage(mut db: Database, mut raw: kv.KvDb, mut report: SpillReport,
+    spec: SpillPlan, right: bool, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let q = if right { spec.plan.sources.right.clone() } else { spec.plan.sources.left.clone() }
+    let path = db.explain(q)?
+    if !right { report.stats.plan = path.plan }
+    let cursor = spill_source(mut db, q, path)?
+    let cap = std.num.min(spec.budget.max_page_rows, spec.budget.max_page_bytes / 8)
+    while !cursor.done {
+        spill_check(report, cancel)?
+        let ids = spill_ids(db.raw, mut cursor, path.plan == .Secondary, cap)?
+        for id in ids {
+            spill_check(report, cancel)?
+            if report.stats.examined == spec.budget.max_examined { fail Error.TooLarge }
+            report.stats.examined += 1
+            let .Some(v) = db.vertex(id)? else { fail Error.Corrupt }
+            let .Some(row) = spill_input(v, q, spec.budget.max_page_bytes)? else { continue }
+            if right {
+                if row[spec.plan.right_key] is .Null { continue }
+                let key = spill_key('R', row[spec.plan.right_key], false)?
+                let ordinal = report.stats.examined
+                key.push_u64_be(ordinal)
+                spill_store(mut raw, mut report, spec.budget, key, row, ordinal)?
+            } else if spec.plan.left_key != NO_COLUMN {
+                spill_probe(mut raw, mut report, spec, row, cancel)?
+            } else { spill_match(mut raw, mut report, spec, row)? }
+        }
+    }
+    spill_check(report, cancel)?
+    raw.flush()?
+}
+
+priv fn spill_run(mut db: Database, mut raw: kv.KvDb, spec: SpillPlan, cancel: (QueryStats) -> bool,
+    each: (Vec<SqlValue>) -> bool) -> SpillReport needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let report = SpillReport {
+        columns: spec.plan.columns.slice(0, spec.visible), stats: QueryStats { plan: .Scan },
+    }
+    spill_check(report, cancel)?
+    if spec.limit == 0 { return report }
+    if spec.plan.right_key != NO_COLUMN { spill_stage(mut db, mut raw, mut report, spec, true, cancel)? }
+    spill_stage(mut db, mut raw, mut report, spec, false, cancel)?
+    if spec.plan.grouped {
+        if spec.plan.group == NO_COLUMN && report.stats.matched == 0 {
+            spill_group(mut raw, mut report, spec, [], 0)?
+        }
+        let groups = spill_family('G')?
+        while !groups.done {
+            let page = spill_page(raw, mut groups, spec.budget)?
+            for data in page {
+                spill_check(report, cancel)?
+                let row = spill_decode(data, spec.plan.ops.len())?
+                spill_output(mut raw, mut report, spec, row, std.bytes.load_u64_be(data,0))?
+            }
+        }
+        raw.flush()?
+    }
+    let output = spill_family('O')?
+    while !output.done {
+        let page = spill_page(raw, mut output, spec.budget)?
+        for data in page {
+            spill_check(report, cancel)?
+            let row = spill_decode(data, spec.plan.ops.len())?
+            row.truncate(spec.visible)
+            report.stats.returned += 1
+            if !each(row) {
+                report.stats.stopped = true
+                return report
+            }
+            if report.stats.returned == spec.limit { return report }
+        }
+    }
+    report
+}
+
+/// Opt in to disk-backed SQL execution. The caller supplies an unused path
+/// in a trusted working directory. Never reuse or clean up an existing path.
+pub fn Database.spill_each(mut db: Database, path: str, sql: str, args: [SqlValue],
+    budget: SpillBudget, cancel: (QueryStats) -> bool, each: (Vec<SqlValue>) -> bool)
+    -> SpillReport needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled, std.sys.IoError } {
+    let spec = spill_plan(sql,args,budget)?
+    std.sys.Fs.create_dir(path) catch { e => {
+        if e.kind is .Exists { fail Error.AlreadyExists }
+        fail e
+    } }
+    let report = {
+        errdefer { let _ = try std.sys.Fs.remove_tree(path) }
+        let cfg = config()
+        cfg.memtable_bytes = std.num.clamp<u64>(budget.max_page_bytes,65536,2097152)
+        cfg.block_cache_slots = 2
+        let raw = kv.KvDb.open_with(path,cfg)?
+        let result = {
+            errdefer raw.close_quiet()
+            spill_run(mut db, mut raw, spec, cancel, each)?
+        }
+        raw.close()?
+        result
+    }
+    std.sys.Fs.remove_tree(path)?
+    report
+}

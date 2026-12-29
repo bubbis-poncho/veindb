@@ -1,0 +1,164 @@
+namespace vein
+
+// Tags 0..2 are null/false/true. 3 and 4 hold unsigned magnitudes,
+// 5 a decoded string, 6 IEEE binary64, 7 a packed decimal lexeme and
+// 8 a lossless JSON token for containers or unusual string escaping.
+priv fn decimal_digit(c: u8) -> u8 fails { Error } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    match c {
+        '.' => 10
+        'e' => 11
+        'E' => 12
+        '+' => 13
+        '-' => 14
+        _ => fail .InvalidRecord
+    }
+}
+
+priv fn scalar_body(raw: [u8]) -> Vec<u8> fails { Error } {
+    if raw.is_empty() { fail .InvalidRecord }
+    if std.bytes.eq(raw, b"null") { return [0] }
+    if std.bytes.eq(raw, b"false") { return [1] }
+    if std.bytes.eq(raw, b"true") { return [2] }
+    let out = std.bytes.Bytes.new()
+    if raw[0] == '[' || raw[0] == '{' || raw[0] == '"' {
+        if raw[0] == '"' {
+            let text = std.text.from_utf8_slice(raw) catch { _ => fail Error.InvalidRecord }
+            if (try std.json.decode<str>(text)) is .Ok(s) {
+                if std.json.encode(s) == text {
+                    out.push_byte(5)
+                    out.push_str(s)
+                    return out.into_vec()
+                }
+            }
+        }
+        out.push_byte(8)
+        out.push_bytes(raw)
+        return out.into_vec()
+    }
+    let text = std.text.from_utf8_slice(raw) catch { _ => fail Error.InvalidRecord }
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+        let start: u64 = if raw[0] == '-' { 1 } else { 0 }
+        if (try std.json.decode<u64>(text[start..])) is .Ok(n) {
+            if start == 0 || n <= std.i64.MAX.to_u64() + 1 {
+                out.push_byte(if start == 0 { 3 } else { 4 })
+                let shift: u64 = 64
+                while shift > 0 {
+                    shift -= 8
+                    let b = ((n >> shift) & 255).to_u8()
+                    if b != 0 || out.len() > 1 { out.push_byte(b) }
+                }
+                return out.into_vec()
+            }
+        }
+    } else if (try std.json.decode<f64>(text)) is .Ok(x) {
+        if x.is_finite() && std.json.encode(x) == text {
+            out.push_byte(6)
+            out.push_u64_be(x.to_bits())
+            return out.into_vec()
+        }
+    }
+    out.push_byte(7)
+    let i: u64 = 0
+    while i < raw.len() {
+        let hi = decimal_digit(raw[i])?
+        let lo: u8 = if i + 1 < raw.len() { decimal_digit(raw[i + 1])? } else { 15 }
+        out.push_byte(hi * 16 + lo)
+        i += 2
+    }
+    out.into_vec()
+}
+
+priv fn scalar_magnitude(data: [u8], negative: bool) -> u64 fails { Error } {
+    if data.len() > 8 || (!data.is_empty() && data[0] == 0) { fail .Corrupt }
+    let n: u64 = 0
+    for b in data { n = (n << 8) | b.to_u64() }
+    if negative && n > std.i64.MAX.to_u64() + 1 { fail .Corrupt }
+    n
+}
+
+priv fn scalar_double(data: [u8]) -> f64 fails { Error } {
+    if data.len() != 8 { fail .Corrupt }
+    let x = std.f64.from_bits(std.bytes.load_u64_be(data, 0))
+    if !x.is_finite() { fail .Corrupt }
+    x
+}
+
+priv fn unpack_decimal(data: [u8]) -> str fails { Error } {
+    let digits = "0123456789.eE+-"
+    let text = std.bytes.Bytes.new()
+    for i in 0..data.len() {
+        let hi = (data[i] >> 4).to_u64()
+        let lo = (data[i] & 15).to_u64()
+        if hi >= 15 || (lo == 15 && i + 1 < data.len()) { fail .Corrupt }
+        text.push_byte(digits.byte(hi))
+        if lo != 15 { text.push_byte(digits.byte(lo)) }
+    }
+    let raw = std.text.from_utf8(text.into_vec()) catch { _ => fail Error.Corrupt }
+    if (try typed_value(raw, .Decimal)).is_err() { fail .Corrupt }
+    raw
+}
+
+priv fn scalar_json(bytes: [u8], span: ScalarSpan) -> str fails { Error } {
+    let tag = bytes[span.tag]
+    let data = bytes[span.tag + 1..span.end]
+    if tag <= 2 && !data.is_empty() { fail .Corrupt }
+    match tag {
+        0 => "null"
+        1 => "false"
+        2 => "true"
+        3 => std.json.encode(scalar_magnitude(data, false)?)
+        4 => "-${std.json.encode(scalar_magnitude(data, true)?)}"
+        5 => std.json.encode(std.text.from_utf8_slice(data) catch { _ => fail Error.Corrupt })
+        6 => std.json.encode(scalar_double(data)?)
+        7 => unpack_decimal(data)?
+        8 => {
+            if data.is_empty() || (data[0] != '[' && data[0] != '{' && data[0] != '"') { fail .Corrupt }
+            std.text.from_utf8_slice(data) catch { _ => fail Error.Corrupt }
+        }
+        _ => fail .Corrupt
+    }
+}
+
+priv fn scalar_typed(bytes: [u8], span: ScalarSpan, kind: FieldType) -> TypedValue fails { Error } {
+    let tag = bytes[span.tag]
+    let data = bytes[span.tag + 1..span.end]
+    if tag <= 2 && !data.is_empty() { fail .Corrupt }
+    if tag == 0 && kind == .Null { return .Null }
+    if (tag == 1 || tag == 2) && kind == .Bool { return .Bool(tag == 2) }
+    if tag == 3 || tag == 4 {
+        let n = scalar_magnitude(data, tag == 4)?
+        if kind == .Unsigned && tag == 3 { return .Unsigned(n) }
+        if kind == .Float {
+            let x = n.to_f64()
+            return .Float(if tag == 4 { -x } else { x })
+        }
+        if kind == .Integer || kind == .Timestamp {
+            if tag == 3 && n > std.i64.MAX.to_u64() { fail .InvalidRecord }
+            let value = if n > std.i64.MAX.to_u64() { std.i64.MIN }
+                else if tag == 4 { -n.to_i64() } else { n.to_i64() }
+            if kind == .Integer { return .Integer(value) }
+            return .Timestamp(value)
+        }
+    }
+    if tag == 5 && (kind == .String || kind == .Uuid) {
+        let text = std.text.from_utf8_slice(data) catch { _ => fail Error.Corrupt }
+        if kind == .Uuid { return .Uuid(uuid_bytes(text)?) }
+        return .String(text)
+    }
+    if tag == 6 && kind == .Float { return .Float(scalar_double(data)?) }
+    if tag == 7 && kind == .Decimal { return .Decimal(unpack_decimal(data)?) }
+    typed_value(scalar_json(bytes, span)?, kind)?
+}
+
+priv fn vertex_typed_field(bytes: [u8], id: u64, field: str, kind: FieldType, skip_null: bool)
+    -> Option<TypedValue> fails { Error } {
+    if native_vertex(bytes) {
+        let .Some(span) = native_lookup(bytes, id, field)? else { return .None }
+        if skip_null && bytes[span.tag] == 0 && span.tag + 1 == span.end { return .None }
+        return .Some(scalar_typed(bytes, span, kind)?)
+    }
+    let .Some(raw) = vertex_field_json(bytes, id, field)? else { return .None }
+    if skip_null && raw == "null" { return .None }
+    .Some(typed_value(raw, kind)?)
+}

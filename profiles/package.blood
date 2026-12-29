@@ -1,0 +1,9 @@
+Package {
+    name: "profiles"
+    entry: "profiles.minimal.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "vein", caps: [.Fs] }
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
+    ]
+}

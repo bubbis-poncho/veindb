@@ -1,0 +1,150 @@
+namespace vein
+
+@derive(std.Json)
+priv struct LegacyImage {
+    pub vertices: Vec<Vertex>,
+    pub edges: Vec<Edge>,
+}
+
+@derive(std.Json, std.Eq)
+priv struct Image {
+    pub catalog: Catalog,
+    pub vertices: Vec<Vertex>,
+    pub edges: Vec<Edge>,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Counts { pub vertices: u64, pub edges: u64 }
+
+pub fn Database.counts(db: Database) -> Counts needs { std.sys.Fs } fails { kv.Error } {
+    let v = db.raw.scan_prefix_each(b"V", { _, _ => () })?
+    let e = db.raw.scan_prefix_each(b"O", { _, _ => () })?
+    Counts { vertices: v.rows, edges: e.rows }
+}
+
+priv fn decode_edge(key: [u8], value: [u8]) -> Edge fails { Error } {
+    if key.len() < 20 { fail Error.Corrupt }
+    let cut = 3 + std.bytes.load_u16_be(key, 1).to_u64()
+    if cut + 16 != key.len() { fail Error.Corrupt }
+    let label = std.text.from_utf8_slice(key[3..cut]) catch { _ => fail Error.Corrupt }
+    let props = std.text.from_utf8_slice(value) catch { _ => fail Error.Corrupt }
+    Edge {
+        src: std.bytes.load_u64_be(key, cut),
+        dst: std.bytes.load_u64_be(key, cut + 8),
+        label, props,
+    }
+}
+
+// Read every live value. Validate IDs, both endpoints and the reverse index.
+// Cardinality plus one reverse witness per distinct edge rules out stray links.
+priv fn inspect(mut db: Database) -> Image needs { std.sys.Fs } fails { Error, kv.Error } {
+    let out = Image { catalog: db.catalog()?, vertices: [], edges: [] }
+    check_catalog(out.catalog)?
+    let extra: u64 = if out.catalog.version > 0 { 1 } else { 0 }
+    let head = db.revision()?
+    let .Some(tag) = db.raw.get(b"!")? else { fail Error.Corrupt }
+    if head == 0 && !std.bytes.eq(tag, b"vein/1") { fail Error.Corrupt }
+    if head > 0 {
+        if !std.bytes.eq(tag, b"vein/2") { fail Error.Corrupt }
+        let floor = db.history_start()?
+        if floor == 0 || floor > head { fail Error.Corrupt }
+        if floor > 1 { extra += 1 }
+        extra += validate_references(mut db, floor, head)?
+        extra += (head - floor) + 2
+    }
+    let totals: Map<str, Corpus> = Map.new()
+    let names: u64 = 0
+    let ids: Set<u64> = Set.new()
+    for item in db.raw.scan_prefix(b"V")? {
+        if item.key.len() != 9 { fail Error.Corrupt }
+        let id = std.bytes.load_u64_be(item.key, 1)
+        let v = decode_vertex(item.value, id)?
+        if !ids.insert(id) || !valid_vertex(v) { fail Error.Corrupt }
+        if !v.name.is_empty() {
+            if db.resolve(v.kind, v.name)? != .Some(v.id) { fail Error.Corrupt }
+            names += 1
+        }
+        verify_vertex_encoding(item.value, v)?
+        validate_columns(out.catalog, v)?
+        for ix in out.catalog.indexes {
+            for entry in index_entries(ix, v, mut totals)? {
+                let .Some(stored) = db.raw.get(entry.key)? else { fail Error.Corrupt }
+                verify_index_value(ix, id, entry.value, stored)?
+                extra += 1
+            }
+        }
+        out.vertices.push(v)
+    }
+    for ix in out.catalog.indexes {
+        if !ix.full_text { continue }
+        if read_corpus(mut db, ix.name)? != (totals.lookup(ix.name) ?? Corpus {}) { fail Error.Corrupt }
+        extra += 1
+    }
+    for item in db.raw.scan_prefix(b"O")? {
+        let e = decode_edge(item.key, item.value)?
+        if !ids.contains(e.src) || !ids.contains(e.dst) || !valid_props(e.props) {
+            fail Error.Corrupt
+        }
+        let .Some(back) = db.raw.get(edge_key(e, .In)?)? else { fail Error.Corrupt }
+        if !back.is_empty() { fail Error.Corrupt }
+        out.edges.push(e)
+    }
+    if db.raw.count()? != 1 + names + extra + out.vertices.len() + 2 * out.edges.len() { fail Error.Corrupt }
+    if head > 0 {
+        let saved = read_archive(mut db)?
+        if replay_archive(saved)? != out { fail Error.Corrupt }
+    }
+    out
+}
+
+priv fn read_archive(mut db: Database) -> Archive needs { std.sys.Fs } fails { Error, kv.Error } {
+    let start = db.history_start()?
+    let events = replay_page(mut db, start - 1, std.u64.MAX)?
+    Archive { events, marks: saved_refs(mut db)? }
+}
+
+pub fn Database.verify(mut db: Database) -> Counts needs { std.sys.Fs } fails { Error, kv.Error } {
+    let image = inspect(mut db)?
+    Counts { vertices: image.vertices.len(), edges: image.edges.len() }
+}
+
+/// Logical snapshot for small stores. The checksum detects accidental damage.
+pub fn Database.backup(mut db: Database) -> Vec<u8> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let image = inspect(mut db)?
+    if db.revision()? == 0 { return pack_image(image) }
+    pack_archive(read_archive(mut db)?)
+}
+
+priv fn pack_image(image: Image) -> Vec<u8> {
+    let body = std.json.encode(image)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16)
+    out.push_str("VEINDB02")
+    out.push_u64_be(std.hash.xxh64(body, 0))
+    out.push_str(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Database.restore(path: str, data: [u8]) -> Database
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    let saved = Archive {}
+    let image = if data.len() >= 8 && (std.bytes.eq(data[..8], b"VEINDB03") || std.bytes.eq(data[..8], b"VEINDB04")) {
+        saved = decode_archive(data)?
+        replay_archive(saved)?
+    } else { unpack_image(data)? }
+    let Image { vertices, edges, catalog } = move image
+    let seed = Batch { vertices, edges }
+    initialize(path, seed, catalog, saved)?
+}
+
+priv fn unpack_image(data: [u8]) -> Image fails { Error } {
+    if data.len() < 16 || (!std.bytes.eq(data[0..8], b"VEINDB01") && !std.bytes.eq(data[0..8], b"VEINDB02")) { fail Error.WrongFormat }
+    let payload = data[16..data.len()]
+    if std.bytes.load_u64_be(data, 8) != std.hash.xxh64(payload, 0) { fail Error.Corrupt }
+    let text = std.text.from_utf8_slice(payload) catch { _ => fail Error.Corrupt }
+    let image = if std.bytes.eq(data[0..8], b"VEINDB01") {
+        let old = std.json.decode<LegacyImage>(text) catch { _ => fail Error.Corrupt }
+        let LegacyImage { vertices, edges } = move old
+        Image { vertices, edges, catalog: Catalog {} }
+    } else { std.json.decode<Image>(text) catch { _ => fail Error.Corrupt } }
+    image
+}

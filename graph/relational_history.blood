@@ -1,0 +1,34 @@
+namespace vein
+
+/// Run a prepared relational SELECT against an already detached view.
+pub fn Historical.select(h: Historical, stmt: Select, budget: QueryBudget) -> QueryResult fails { Error } {
+    historical_select(h, stmt, budget, .None)?
+}
+
+priv fn historical_source(h: Historical, q: Query, valid: Option<ValidTime>, budget: QueryBudget,
+    mut progress: QueryStats) -> Vec<Vec<SqlValue>> fails { Error } {
+    let remaining = budget
+    remaining.max_examined -= progress.examined
+    let source = historical_scan(h, q, remaining, valid)?
+    progress.examined += source.stats.examined
+    move source.rows
+}
+
+priv fn historical_select(h: Historical, stmt: Select, budget: QueryBudget, valid: Option<ValidTime>)
+    -> QueryResult fails { Error } {
+    let plan = plan_relations(stmt)?
+    let stats = QueryStats { plan: .Scan }
+    let left = historical_source(h, plan.sources.left, valid, budget, mut stats)?
+    let right: Vec<Vec<SqlValue>> = []
+    if stmt.join.is_some() {
+        right = historical_source(h, plan.sources.right, valid, budget, mut stats)?
+    }
+    let subset: Vec<Vec<SqlValue>> = []
+    if stmt.membership is .Some(m) {
+        subset = historical_source(h, m.source, valid, budget, mut stats)?
+    }
+    finish_select(stmt, move plan, left, right, move subset, budget, stats, { _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+}

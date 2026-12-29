@@ -1,0 +1,145 @@
+namespace vein
+
+@derive(std.Eq, Copy, std.Json)
+pub enum TextMatch { Words, Substring, Fuzzy }
+
+@derive(Copy)
+priv struct Posting { slot: u64, freq: u64 }
+
+priv struct Inverted {
+    terms: Map<str, u64> = Map.new(),
+    lists: Vec<Vec<Posting>> = [],
+    grams: Map<u32, u64> = Map.new(),
+    gram_lists: Vec<Vec<u64>> = [],
+    free_terms: Vec<u64> = [],
+    free_grams: Vec<u64> = [],
+    tokens: u64 = 0,
+    docs: u64 = 0,
+}
+
+priv fn folded_text(raw: str) -> str fails { Error } {
+    let bytes = std.bytes.of_str(raw)
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c >= 'A' && c <= 'Z' { bytes[i] = c + 32 }
+    }
+    std.text.from_utf8(bytes) catch { _ => fail Error.InvalidRecord }
+}
+
+priv fn word_byte(c: u8) -> bool {
+    c >= 128 || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn term_counts(text: str) -> Map<str, u64> {
+    let terms: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if !word_byte(text.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < text.len() && word_byte(text.byte(i)) { i += 1 }
+        let token: view str = text[start..i]
+        let freq = terms.lookup(token) ?? 0
+        terms.insert(token.to_owned(), freq + 1)
+    }
+    terms
+}
+
+priv fn trigrams(text: str) -> Set<u32> {
+    let values: Set<u32> = Set.new()
+    if text.len() >= 3 {
+        for i in 0..text.len() - 2 {
+            let code = text.byte(i).to_u32() * 65536 + text.byte(i + 1).to_u32() * 256 + text.byte(i + 2).to_u32()
+            let _ = values.insert(code)
+        }
+    }
+    values
+}
+
+priv fn add_term(mut index: Inverted, token: str, slot: u64, freq: u64) {
+    let key = index.terms.lookup(token) ?? index.lists.len()
+    if key == index.lists.len() {
+        if (try index.free_terms.pop()) is .Ok(reuse) { key = reuse }
+        else { index.lists.push([]) }
+        index.terms.insert(token.clone(), key)
+    }
+    index.lists[key].push(Posting { slot, freq })
+}
+
+priv fn index_text(mut index: Inverted, slot: u64, mut doc: SearchDoc) {
+    let terms = term_counts(doc.text)
+    for token in terms.keys_view() {
+        let freq = terms.lookup(token) ?? 0
+        add_term(mut index, token, slot, freq)
+        doc.tokens += freq
+    }
+    index.tokens += doc.tokens
+    index.docs += 1
+    let grams = trigrams(doc.text)
+    doc.grams = grams.len()
+    for code in grams.items_view() {
+        let key = index.grams.lookup(code) ?? index.gram_lists.len()
+        if key == index.gram_lists.len() {
+            if (try index.free_grams.pop()) is .Ok(reuse) { key = reuse }
+            else { index.gram_lists.push([]) }
+            index.grams.insert(code, key)
+        }
+        index.gram_lists[key].push(slot)
+    }
+}
+
+priv fn bm25(index: Inverted, docs: Vec<SearchDoc>, text: str) -> Map<u64, f64> {
+    let scores: Map<u64, f64> = Map.new()
+    if index.tokens == 0 { return scores }
+    let terms = term_counts(text)
+    let avg = index.tokens.to_f64() / index.docs.to_f64()
+    for word in terms.keys_view() {
+        let .Some(term) = index.terms.lookup(word) else { continue }
+        let df = index.lists[term].len().to_f64()
+        let idf = std.f64.ln(1.0 + (index.docs.to_f64() - df + 0.5) / (df + 0.5))
+        for posting in index.lists[term] {
+            let row = posting.slot
+            let tf = posting.freq.to_f64()
+            let normalized = 0.25 + 0.75 * docs[row].tokens.to_f64() / avg
+            let extra = idf * tf * 2.2 / (tf + 1.2 * normalized)
+            let score = scores.lookup(row) ?? 0.0
+            scores.insert(row, score + extra)
+        }
+    }
+    scores
+}
+
+priv fn lexical_scores(index: Inverted, docs: Vec<SearchDoc>, query: str, mode: TextMatch)
+    -> Map<u64, f64> fails { Error } {
+    let text = folded_text(query)?
+    if mode == .Words { return bm25(index, docs, text) }
+    let scores: Map<u64, f64> = Map.new()
+    let grams = trigrams(text)
+    if grams.len() == 0 {
+        // Short keys have no trigrams. Search literally.
+        for i in 0..docs.len() {
+            if docs[i].text.contains(text) { scores.insert(i, 1.0) }
+        }
+        return scores
+    }
+    let counts: Map<u64, u64> = Map.new()
+    for gram in grams.items_view() {
+        let .Some(key) = index.grams.lookup(gram) else { continue }
+        for row in index.gram_lists[key] {
+            let old = counts.lookup(row) ?? 0
+            counts.insert(row, old + 1)
+        }
+    }
+    for row in counts.keys_view() {
+        let intersect = counts.lookup(row) ?? 0
+        if mode == .Substring {
+            if intersect == grams.len() && docs[row].text.contains(text) { scores.insert(row, 1.0) }
+        } else {
+            let union = grams.len() + docs[row].grams - intersect
+            scores.insert(row, intersect.to_f64() / union.to_f64())
+        }
+    }
+    scores
+}

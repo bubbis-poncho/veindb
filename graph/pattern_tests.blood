@@ -1,0 +1,67 @@
+namespace vein
+
+test "Cypher prepares bounded paths and reuses named bindings" {
+    let literal = r#"MATCH p = (a:Person)-[:Knows*0..3]->(b:Person) WHERE a.age >= $age AND b.age > $age RETURN a.name, b.name, length(p) AS depth ORDER BY depth LIMIT 5"#
+    let p = Pattern.prepare(literal)?
+    assert p.parameters.len() == 1
+    assert p.min_hops == 0 && p.max_hops == 3 && p.direction == .Out
+    let values: Map<str, SqlValue> = Map.new()
+    values.insert("age", .UInt(7))
+    let bound = p.bind_named(values)?
+    assert bound.filters[1].value == .UInt(7)
+    assert bound.columns[2] == "depth"
+    assert (try p.bind([])).is_err()
+    assert (try Pattern.prepare("MATCH (a:A)-[:L*]->(b:B) RETURN b.id")).is_err()
+    assert (try Pattern.prepare("MATCH (a:A)-[:L*2..1]->(b:B) RETURN b.id")).is_err()
+    assert (try Pattern.prepare("MATCH (a:A)-[:L*1..65]->(b:B) RETURN b.id")).is_err()
+    assert (try Pattern.prepare("MATCH (a:A)-[:L]->(b:B) RETURN b.id; DROP TABLE A")).is_err()
+}
+
+test "directed MATCH traverses cycles once per relationship and preserves distinct paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-pattern")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [
+                Vertex { id: 1, kind: "Person", name: "Ada" },
+                Vertex { id: 2, kind: "Person", name: "Bob", props: r#"{"age":30}"# },
+                Vertex { id: 3, kind: "Person", name: "Cat" },
+                Vertex { id: 4, kind: "Org", name: "Lab" },
+            ],
+            edges: [
+                Edge { src: 1, dst: 2, label: "Knows", props: r#"{"since":2020}"# },
+                Edge { src: 2, dst: 1, label: "Knows" },
+                Edge { src: 1, dst: 3, label: "Knows", props: r#"{"since":2024}"# },
+                Edge { src: 2, dst: 3, label: "Knows" },
+                Edge { src: 3, dst: 4, label: "Knows" },
+                Edge { src: 1, dst: 2, label: "Other" },
+            ],
+        })?
+        let budget = QueryBudget {}
+        let paths = Pattern.prepare(r#"MATCH p = (a:Person)-[:Knows*0..4]->(b:Person) WHERE a.name = $person RETURN b.name, length(p) AS depth ORDER BY depth"#)?
+        let results = db.pattern(paths.bind([.Text("Ada")])?, budget)?
+        assert results.stats.plan == .Name
+        // A, AB, AC, ABA, ABC, ABAC. ABAB would repeat AB.
+        assert results.rows.len() == 6
+        assert results.rows[0][0] == .Text("Ada") && results.rows[0][1] == .UInt(0)
+        assert results.rows[5][0] == .Text("Cat") && results.rows[5][1] == .UInt(3)
+        let reverse = Pattern.prepare(r#"MATCH (a:Person)<-[r:Knows]-(b:Person) WHERE a.id = $key AND r.since >= 2020 RETURN b.id, r.src, r.dst, r.since"#)?
+        let back = db.pattern(reverse.bind([.UInt(3)])?, budget)?
+        assert back.stats.plan == .Primary
+        assert back.rows.len() == 1
+        assert back.rows[0][0] == .UInt(1) && back.rows[0][1] == .UInt(1)
+        assert back.rows[0][2] == .UInt(3) && back.rows[0][3] == .UInt(2024)
+        let by_age = Pattern.prepare("MATCH (a:Person)-[:Knows]->(b:Person) WHERE a.id = 1 AND b.age = 30 RETURN b.name")?
+        assert db.pattern(by_age, budget)?.rows[0][0] == .Text("Bob")
+        let across = Pattern.prepare("MATCH p = (a:Person)-[:Knows*2..4]->(b:Org) WHERE a.id=1 RETURN length(p) AS hops ORDER BY hops DESC LIMIT 1")?
+        let longest = db.pattern(across, budget)?
+        assert longest.rows.len() == 1 && longest.rows[0][0] == .UInt(4)
+        let capped: Option<QueryResult> = try db.pattern(across, QueryBudget { max_examined: 2 })
+        assert capped.is_none()
+        let invalid = Pattern.prepare("MATCH (a:Person)-[:Knows]->(b:Person) RETURN unknown.name")?
+        let bad: Option<QueryResult> = try db.pattern(invalid, budget)
+        assert bad.is_none()
+    }
+}

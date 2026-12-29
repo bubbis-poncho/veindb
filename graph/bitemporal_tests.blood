@@ -1,0 +1,171 @@
+namespace vein
+
+priv fn temporal_fact(id: u64, price: u64, begin: i64, end: i64) -> Vertex {
+    let props = "{\"price\":$price,\"valid_from\":$begin,\"valid_to\":$end}"
+    Vertex { id, kind: "Fact", props }
+}
+
+test "bitemporal SQL separates transaction history from signed application time" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("time")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let budget = QueryBudget {}
+        db.commit(Batch { vertices: [temporal_fact(1, 25, -8, 8)] })?
+        let before = db.revision()?
+        db.name_snapshot("initial")?
+        db.commit(Batch { vertices: [temporal_fact(1, 35, -10, -2)] })?
+        let sql = "SELECT price FROM Fact WHERE id=? VALID AT ? AS OF REVISION ?"
+        let old = db.read(sql, [.UInt(1), .Int(-2), .UInt(before)], budget)?
+        assert old.rows.len() == 1 && old.rows[0][0] == .UInt(25)
+        let head = db.revision()?
+        assert db.read(sql, [.UInt(1), .Int(-2), .UInt(head)], budget)?.rows.is_empty()
+        assert db.read("SELECT price FROM Fact VALID AT -10", [], budget)?.rows[0][0] == .UInt(35)
+        assert db.read("SELECT price FROM Fact VALID AT -10 AS OF initial", [], budget)?.rows.is_empty()
+        assert db.read("SELECT price FROM Fact AS OF REVISION 2", [], budget)?.rows[0][0] == .UInt(25)
+    }
+}
+
+test "bitemporal SQL compares two experiments across a conflict, reopen and retention" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("time")?
+        defer tmp.close_quiet()
+        let path = tmp.join("source")?
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [temporal_fact(1, 25, -8, 8)] })?
+            db.name_snapshot("origin")?
+            db.branch("proposal", "origin")?
+            db.branch("alternate", "origin")?
+            db.edit_branch("proposal", Batch { vertices: [temporal_fact(1, 40, -15, 3)] })?
+            db.edit_branch("alternate", Batch { vertices: [temporal_fact(1, 30, -10, 4)] })?
+            db.merge("alternate")?
+            assert db.conflicts("proposal")?.len() == 1
+            let rejected: Option<()> = try db.merge("proposal")
+            assert rejected.is_none()
+        }
+        db.close()?
+        let reopened = Database.open(path)?
+        defer reopened.close_quiet()
+        let budget = QueryBudget {}
+        let sql = "SELECT price FROM Fact VALID AT ? AS OF ?"
+        let view = reopened.view("proposal")?
+        assert reopened.read(sql, [.Int(-9), .Text("origin")], budget)?.rows.is_empty()
+        let proposal = reopened.read(sql, [.Int(-9), .Text("proposal")], budget)?
+        assert proposal.rows[0][0] == .UInt(40)
+        assert reopened.read("SELECT price FROM Fact VALID AT -9", [], budget)?.rows[0][0] == .UInt(30)
+        let head = reopened.revision()?
+        reopened.drop_reference("origin")?
+        let pinned: Option<()> = try reopened.retain_from(head)
+        assert pinned.is_none()
+        reopened.drop_reference("proposal")?
+        reopened.retain_from(head)?
+        let expired: Option<QueryResult> = try reopened.read("SELECT id FROM Fact VALID AT -9 AS OF REVISION 2", [], budget)
+        assert expired.is_none()
+        let old = view.query_at(Query.prepare("SELECT price FROM Fact")?, ValidTime { instant: -9 }, budget)?
+        assert old.rows[0][0] == .UInt(40)
+        assert reopened.read("SELECT price FROM Fact VALID AT -9 AS OF REVISION ?", [.UInt(head)], budget)?.rows[0][0] == .UInt(30)
+    }
+}
+
+test "bitemporal SQL filters before order and limit, including signed endpoints and custom fields" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("time")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Rate", props: r#"{"start":-9223372036854775808,"end":0,"price":90}"# },
+            Vertex { id: 2, kind: "Rate", props: r#"{"start":0,"end":9223372036854775807,"price":25}"# },
+            Vertex { id: 3, kind: "Rate", props: r#"{"start":-10,"end":20,"price":20}"# },
+            Vertex { id: 4, kind: "Other" },
+        ] })?
+        db.name_snapshot("revision")?
+        let sql = "SELECT id, price FROM Rate ORDER BY price DESC LIMIT 1 VALID AT ? USING (start, end) AS OF revision;"
+        let budget = QueryBudget { max_buffered_rows: 1 }
+        let current = db.read(sql, [.UInt(0)], budget)?
+        assert current.stats.examined == 4 && current.stats.matched == 2 && current.rows.len() == 1
+        assert current.rows[0][0] == .UInt(2) && current.rows[0][1] == .UInt(25)
+        assert db.read(sql, [.Int(std.i64.MIN)], budget)?.rows[0][0] == .UInt(1)
+        assert db.read(sql, [.Int(std.i64.MAX)], budget)?.rows.is_empty()
+        let too_few: Option<QueryResult> = try db.read(sql, [.Int(0)], QueryBudget { max_examined: 3 })
+        let too_small: Option<QueryResult> = try db.read(sql, [.Int(0)], QueryBudget { max_bytes: 10 })
+        assert too_few.is_none() && too_small.is_none()
+    }
+}
+
+test "bitemporal SQL rejects malformed bounds, unsupported clauses and wrong parameter types" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("time")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [temporal_fact(1, 12, 0, 10)] })?
+        let budget = QueryBudget {}
+        let invalid: Vec<str> = [
+            "SELECT id FROM Fact VALID AT 9223372036854775808",
+            "SELECT id FROM Fact VALID AT '0'",
+            "SELECT id FROM Fact VALID AT 1 USING (start, start)",
+            "SELECT id FROM Fact VALID AT 0 AS OF REVISION 0",
+            "SELECT id FROM Fact VALID AT 0 AS OF REVISION -1",
+            "SELECT id FROM Fact VALID AT 0 AS OF REVISION 99",
+            "SELECT id FROM Fact VALID AT 0 AS OF REVISION 1; SELECT id FROM Fact",
+            "EXPLAIN SELECT id FROM Fact VALID AT 1",
+        ]
+        for sql in invalid {
+            let refused: Option<QueryResult> = try db.read(sql, [], budget)
+            assert refused.is_none()
+        }
+        let sql = "SELECT id FROM Fact VALID AT ? AS OF REVISION ?"
+        let missing: Option<QueryResult> = try db.read(sql, [.Int(0)], budget)
+        let extra: Option<QueryResult> = try db.read(sql, [.Int(0),.UInt(2),.UInt(1)], budget)
+        let wrong: Option<QueryResult> = try db.read(sql, [.UInt(0),.Text("origin")], budget)
+        assert missing.is_none() && extra.is_none() && wrong.is_none()
+        assert (try Query.prepare(sql)).is_err()
+        let malformed: Vec<str> = [
+            r#"{"valid_from":0}"#, r#"{"valid_from":1,"valid_to":1}"#,
+            r#"{"valid_from":2,"valid_to":1}"#, r#"{"valid_from":null,"valid_to":2}"#,
+            r#"{"valid_from":0,"valid_to":9223372036854775808}"#,
+        ]
+        for props in malformed {
+            db.commit(Batch { vertices: [Vertex { kind: "Fact", id: 2, props: props.clone() }] })?
+            let invalid_bounds: Option<QueryResult> = try db.read("SELECT id FROM Fact WHERE id=1 LIMIT 1 VALID AT 0", [], budget)
+            assert invalid_bounds.is_none()
+        }
+    }
+}
+
+test "detached migration experiments validate the resulting rows and keep both heads unchanged" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("time")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [temporal_fact(1, 20, -8, 5)] })?
+        db.name_snapshot("base")?
+        db.branch("proposal", "base")?
+        db.edit_branch("proposal", Batch { vertices: [temporal_fact(2, 20, -8, 5)] })?
+        let base = db.view("proposal")?
+        let before = db.backup()?
+        let next = Catalog {
+            version: 1,
+            columns: [Column { kind: "Fact", field: "price", datatype: "int", required: true }],
+            indexes: [Index { name: "unique_price", kind: "Fact", fields: ["price"], unique: true }],
+        }
+        assert (try base.preview(next)).is_err()
+        let first = base.experiment(next, Batch { vertices: [temporal_fact(2, 30, -5, 5)] })?
+        let second = base.experiment(next, Batch { vertices: [temporal_fact(2, 40, -2, 5)] })?
+        let q = Query.prepare("SELECT price FROM Fact WHERE id=2")?
+        let instant = ValidTime { instant: -3 }
+        let budget = QueryBudget {}
+        assert first.query_at(q, instant, budget)?.rows[0][0] == .UInt(30)
+        assert second.query_at(q, instant, budget)?.rows.is_empty()
+        assert base.query_at(q, instant, budget)?.rows[0][0] == .UInt(20)
+        assert first.catalog == next && first.revision == base.revision
+        assert base.catalog.version == 0 && db.catalog()?.version == 0
+        assert db.view("proposal")?.vertex(2) == .Some(temporal_fact(2, 20, -8, 5))
+        assert db.vertex(2)?.is_none() && db.backup()? == before
+    }
+}

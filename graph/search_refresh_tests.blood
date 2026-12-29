@@ -1,0 +1,197 @@
+namespace vein
+
+priv fn refresh_rows() -> Batch {
+    Batch { vertices: [
+        Vertex { id: 1, kind: "Doc", props: r#"{"t":"tree green green","v":[1,2]}"# },
+        Vertex { id: 2, kind: "Doc", props: r#"{"t":"tree yellow"}"# },
+        Vertex { id: 3, kind: "Doc", props: r#"{"t":"","v":[1,-2]}"# },
+        Vertex { id: 4, kind: "Doc", props: r#"{"v":[1,3]}"# },
+        Vertex { id: 6, kind: "Doc", props: r#"{"t":"green tree","v":[3,4]}"# },
+        Vertex { id: 7, kind: "Other", props: r#"{"t":1,"v":true}"# },
+    ] }
+}
+
+priv fn check_refreshed(mut db: Database, index: SearchIndex) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let fresh = db.search_index(index.options)?
+    assert fresh.len() == index.len() && index.by_id.len() == index.len()
+    assert fresh.inverted.tokens == index.inverted.tokens && fresh.inverted.docs == index.inverted.docs
+    assert fresh.inverted.terms.len() == index.inverted.terms.len()
+    assert fresh.inverted.grams.len() == index.inverted.grams.len()
+    assert fresh.graph.nodes.len() == index.graph.nodes.len()
+    let queries: Vec<SearchQuery> = [
+        SearchQuery { text: "tree red green blue" },
+        SearchQuery { text: "green", mode: .Fuzzy },
+        SearchQuery { text: "tree", mode: .Substring },
+        SearchQuery { text: "ee", mode: .Substring },
+        SearchQuery { vector: [1.0, 2.0] },
+        SearchQuery { vector: [1.0, 0.0], text: "tree green red", ids: .Some([1, 2, 4, 6, 8]) },
+    ]
+    if linked(index.options.storage) { queries.push(SearchQuery { vector: [1.0, 2.0], limit: 3, ef: 4 }) }
+    for q in queries {
+        let expected = fresh.search(q)?
+        let actual = db.search_current(index, q)?
+        assert actual.len() == expected.len()
+        for i in 0..actual.len() {
+            assert actual[i].id == expected[i].id && actual[i].score == expected[i].score
+            assert actual[i].cosine == expected[i].cosine && actual[i].lexical == expected[i].lexical
+        }
+    }
+}
+
+test "incremental search equals a fresh build for insert, replace, type change, removal and empty corpus" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("search-refresh")?
+        defer tmp.close_quiet()
+        let modes: Vec<VectorStorage> = [.Flat, .Packed, .Hnsw, .HnswPacked]
+        for i in 0..modes.len() {
+            let mode = modes[i]
+            let db = Database.create(tmp.join("case-$i")?)?
+            defer db.close_quiet()
+            let index = db.search_index(SearchOptions {
+                kind: "Doc", text_field: "t", vector_field: "v", dimensions: 2, storage: mode,
+            })?
+            db.commit(refresh_rows())?
+            let inserted = db.refresh_search(mut index)?
+            assert inserted.touched == 6 && inserted.replaced == 5 && !inserted.rebuilt_graph
+            check_refreshed(mut db, index)?
+            db.commit(Batch { vertices: [
+                Vertex { id: 8, kind: "Doc", props: r#"{"t":"red red red","v":[-2,1]}"# },
+                Vertex { id: 2, kind: "Doc", props: r#"{"t":"red tree yellow"}"# },
+            ] })?
+            let appended = db.refresh_search(mut index)?
+            assert !appended.rebuilt_graph && appended.replaced == 2 && appended.vector_reads == 0
+            check_refreshed(mut db, index)?
+            db.remove(3, .Restrict)?
+            db.commit(Batch { vertices: [
+                Vertex { id: 1, kind: "Doc", props: r#"{"t":"blue red","v":[-3,2]}"# },
+                Vertex { id: 5, kind: "Doc", props: r#"{"v":[9,10]}"# },
+                Vertex { id: 4, kind: "Other" },
+            ] })?
+            let changed = db.refresh_search(mut index)?
+            assert changed.removed == 2 && changed.replaced == 2 && changed.rebuilt_graph == linked(mode)
+            if mode == .HnswPacked { assert changed.vector_reads == 2 }
+            else { assert changed.vector_reads == 0 }
+            check_refreshed(mut db, index)?
+            let ids: Vec<u64> = [2, 1, 8, 6, 5]
+            for id in ids {
+                db.remove(id, .Restrict)?
+                let _ = db.refresh_search(mut index)?
+                check_refreshed(mut db, index)?
+            }
+            assert index.len() == 0
+            assert db.refresh_search(mut index)?.touched == 0
+        }
+    }
+}
+
+test "failed refresh is atomic, coalesces repaired values and rejects lost history and foreign handles" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("search-refresh")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        db.commit(refresh_rows())?
+        other.commit(refresh_rows())?
+        let index = db.search_index(SearchOptions {
+            kind: "Doc", text_field: "t", vector_field: "v", dimensions: 2, storage: .Packed,
+        })?
+        let head = index.revision()
+        let foreign: Option<SearchRefresh> = try other.refresh_search(mut index)
+        assert foreign.is_none() && head == index.revision()
+        let q = SearchQuery { text: "green" }
+        let old = index.search(q)?
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Doc", props: r#"{"t":"blue red","v":[2,1]}"# },
+            Vertex { id: 6, kind: "Doc", props: r#"{"t":1}"# },
+        ] })?
+        let bad: Option<SearchRefresh> = try db.refresh_search(mut index)
+        assert bad.is_none() && head == index.revision()
+        db.commit(Batch { vertices: [Vertex { id: 6, kind: "Doc", props: r#"{"t":"green","v":[1]}"# }] })?
+        let wrong: Option<SearchRefresh> = try db.refresh_search(mut index)
+        assert wrong.is_none() && head == index.revision()
+        let after = index.search(q)?
+        assert old.len() == after.len()
+        for i in 0..old.len() { assert after[i].id == old[i].id && after[i].score == old[i].score }
+        for _ in 0..34 {
+            db.commit(Batch { vertices: [Vertex { id: 6, kind: "Doc", props: r#"{"t":"yellow","v":[1,1]}"# }] })?
+        }
+        let fixed = db.refresh_search(mut index)?
+        assert fixed.touched == 2 && fixed.replaced == 2
+        assert fixed.from_revision == head && fixed.revision == db.revision()?
+        check_refreshed(mut db, index)?
+        db.remove(1, .Restrict)?
+        db.retain_from(db.revision()?)?
+        let gap: Option<SearchRefresh> = try db.refresh_search(mut index)
+        assert gap.is_none() && index.revision() == fixed.revision
+    }
+}
+
+test "text-only refresh reuses posting lists, ignores edges and rejects persistent word caches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("search-refresh")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        db.commit(refresh_rows())?
+        let options = SearchOptions { kind: "Doc", text_field: "t" }
+        let index = db.search_index(options)?
+        db.commit(Batch { edges: [Edge { label: "sees", src: 1, dst: 2 }] })?
+        db.migrate(Catalog { version: 1, indexes: [
+            Index { name: "t", kind: "Doc", fields: ["t"], full_text: true },
+        ] })?
+        let only = db.refresh_search(mut index)?
+        assert only.touched == 0 && only.revision == db.revision()?
+        let cache = db.word_index("t")?
+        let unsupported: Option<SearchRefresh> = try db.refresh_search(mut cache)
+        assert unsupported.is_none()
+        let base = index.inverted.lists.len()
+        for i in 0..32 {
+            let props = "{\"t\":\"color$i\"}"
+            db.commit(Batch { vertices: [Vertex { id: 6, kind: "Doc", props }] })?
+            let report = db.refresh_search(mut index)?
+            assert report.touched == 1 && report.replaced == 1
+            assert index.inverted.lists.len() <= base + 1
+            let q = SearchQuery { text: "color$i" }
+            let actual = db.search_current(index, q)?
+            assert actual.len() == 1 && actual[0].id == 6
+            assert db.search_postings("t", q)?[0].score == actual[0].score
+        }
+    }
+}
+
+test "bounded HNSW refresh hides retired nodes, ranks fresh vectors and consolidates on pressure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hnsw-tail")?
+        defer tmp.close_quiet()
+        let modes: Vec<VectorStorage> = [.Hnsw, .HnswPacked]
+        for j in 0..modes.len() {
+            let db = Database.create(tmp.join("case-$j")?)?
+            defer db.close_quiet()
+            db.commit(refresh_rows())?
+            let index = db.search_index(SearchOptions {
+                kind: "Doc", text_field: "t", vector_field: "v", dimensions: 2, storage: modes[j],
+            })?
+            let q = SearchQuery { vector: [0.0,1.0], ef: 10 }
+            for i in 0..12 {
+                db.remove(1,.Restrict)?
+                let deleted = db.refresh_search_bounded(mut index,4)?
+                assert deleted.recent + deleted.retired <= 4
+                for hit in index.search(q)? { assert hit.id != 1 }
+                db.commit(Batch { vertices: [
+                    Vertex { id: 1, kind: "Doc", props: r#"{"t":"tree","v":[0,1]}"# },
+                ] })?
+                let added = db.refresh_search_bounded(mut index,4)?
+                assert added.recent + added.retired <= 4
+                if i == 0 { assert !added.rebuilt_graph && added.vector_reads == 0 && added.recent == 1 }
+                let results = index.search(q)?
+                assert results.len() == 4 && results[0].id == 1
+                let full = index.search(SearchQuery { vector: q.vector.clone() })?
+                for n in 0..4 { assert results[n].id == full[n].id && results[n].score == full[n].score }
+            }
+            let _ = db.refresh_search(mut index)?
+            check_refreshed(mut db,index)?
+        }
+    }
+}

@@ -1,0 +1,130 @@
+{
+  "versions": {
+    "sqlite": "3.45.1",
+    "duckdb": "2.0.1",
+    "kuzu": "0.11.3",
+    "python": "3.12.3"
+  },
+  "trials": {
+    "sqlite": [
+      {
+        "open_ns": 64723,
+        "count": 1024,
+        "sum": 1571328,
+        "reads_ns": 6934338
+      },
+      {
+        "open_ns": 108075,
+        "count": 1024,
+        "sum": 1571328,
+        "reads_ns": 7318618
+      },
+      {
+        "open_ns": 68581,
+        "count": 1024,
+        "sum": 1571328,
+        "reads_ns": 6956640
+      }
+    ],
+    "duckdb": [
+      {
+        "open_ns": 8057793,
+        "count": 1024,
+        "sum": 1571328,
+        "reads_ns": 213664564
+      },
+      {
+        "open_ns": 8250839,
+        "count": 1024,
+        "sum": 1571328,
+        "reads_ns": 212774589
+      },
+      {
+        "open_ns": 8132294,
+        "count": 1024,
+        "sum": 1571328,
+        "reads_ns": 214743508
+      }
+    ],
+    "kuzu": [
+      {
+        "open_ns": 3404690,
+        "count": 1024,
+        "sum": 1571328,
+        "reads_ns": 163225469
+      },
+      {
+        "open_ns": 3383139,
+        "count": 1024,
+        "sum": 1571328,
+        "reads_ns": 162633031
+      },
+      {
+        "open_ns": 3448053,
+        "count": 1024,
+        "sum": 1571328,
+        "reads_ns": 168137650
+      }
+    ],
+    "blood": [
+      {
+        "count": 1024,
+        "sum": 1571328,
+        "open_ns": 473680,
+        "reads_ns": 162258,
+        "named_ns": 464492,
+        "sql_reads_ns": 502876,
+        "idle_rss_kib": 3488
+      },
+      {
+        "count": 1024,
+        "sum": 1571328,
+        "open_ns": 483819,
+        "reads_ns": 161687,
+        "named_ns": 430408,
+        "sql_reads_ns": 533283,
+        "idle_rss_kib": 3568
+      },
+      {
+        "count": 1024,
+        "sum": 1571328,
+        "open_ns": 482757,
+        "reads_ns": 167208,
+        "named_ns": 424647,
+        "sql_reads_ns": 496734,
+        "idle_rss_kib": 3580
+      }
+    ],
+    "blood_python_abi": [
+      {
+        "count": 1024,
+        "sum": 1571328,
+        "reads_ns": 502230074,
+        "batch_ns": 1817134
+      },
+      {
+        "count": 1024,
+        "sum": 1571328,
+        "reads_ns": 501499269,
+        "batch_ns": 1692967
+      },
+      {
+        "count": 1024,
+        "sum": 1571328,
+        "reads_ns": 505839149,
+        "batch_ns": 1667830
+      }
+    ]
+  },
+  "binary_sha256": "448dbfa15f443e039c7550da2e647532fbe6ee95d7f5c10316e4724f93f7706a",
+  "abi_sha256": "4342a9d4b72876dd0c026d79bab095621248f929f0e44fc2cb93570efcf90dd4",
+  "median_ns_per_read": {
+    "sqlite": 6793.59375,
+    "duckdb": 208656.80078125,
+    "kuzu": 159399.8720703125,
+    "blood": 158.455078125,
+    "blood_python_abi": 490459.056640625,
+    "blood_prepared_sql": 491.08984375,
+    "blood_python_batch": 1653.2880859375
+  }
+}

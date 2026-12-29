@@ -1,0 +1,45 @@
+namespace vein
+
+priv fn fixture_vector(seed: u64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    let input = std.bytes.Bytes.new()
+    input.push_u64_be(seed)
+    for i in 0..8 {
+        let n = std.hash.xxh64(input, i + 17) % 2001
+        v.push(n.to_f64() - 1000.0)
+    }
+    v
+}
+
+test "packed HNSW recall against exhaustive uncompressed top five" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-recall")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("store")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..256 {
+            let vec = std.json.encode(fixture_vector(i))
+            batch.vertices.push(Vertex { id: i, kind: "Sample", props: "{\"v\":$vec}" })
+        }
+        db.commit(batch)?
+        let options = SearchOptions { kind: "Sample", vector_field: "v", dimensions: 8 }
+        let exact = db.search_index(options)?
+        options.storage = .HnswPacked
+        let approx = db.search_index(options)?
+        let matches: u64 = 0
+        for seed in 256..276 {
+            let q = SearchQuery { vector: fixture_vector(seed), limit: 5 }
+            let expected = exact.search(q)?
+            q.ef = 32
+            let observed = approx.search(q)?
+            assert expected.len() == 5 && observed.len() == 5
+            for hit in observed {
+                for target in expected {
+                    if hit.id == target.id { matches += 1 }
+                }
+            }
+        }
+        assert matches >= 90
+    }
+}

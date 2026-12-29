@@ -1,0 +1,115 @@
+namespace vein
+
+test "mixed direction MATCH filters intermediate aliases before opening the next adjacency" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("chain")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [
+                Vertex { id: 1, kind: "Person", name: "Ada" },
+                Vertex { id: 2, kind: "Org", name: "Lab" },
+                Vertex { id: 3, kind: "Org", name: "Shop" },
+                Vertex { id: 4, kind: "Person", name: "Bob" },
+                Vertex { id: 5, kind: "City", name: "Oslo" },
+            ],
+            edges: [
+                Edge { src: 1, dst: 2, label: "Works", props: r#"{"since":2018}"# },
+                Edge { src: 1, dst: 3, label: "Works", props: r#"{"since":2017}"# },
+                Edge { src: 4, dst: 2, label: "Works", props: r#"{"since":2022}"# },
+                Edge { src: 4, dst: 3, label: "Works", props: r#"{"since":2016}"# },
+                Edge { src: 4, dst: 5, label: "Lives" },
+            ],
+        })?
+        let sql = r#"MATCH p = (a:Person)-[x:Works]->(b:Org)<-[y:Works]-(c:Person)-[:Lives]->(d:City) WHERE a.id=1 AND b.name=$org AND x.since <= $year AND y.since >= $year AND length(p)=3 RETURN a.name, x.since, b.name, y.src, y.dst, y.since, c.name, d.name, length(p) AS depth ORDER BY depth"#
+        let stmt = Pattern.prepare(sql)?
+        assert stmt.continuation.len() == 2 && stmt.parameters.len() == 2
+        let result = db.read(sql, [.Text("Lab"), .UInt(2020)], QueryBudget { max_examined: 6 })?
+        assert result.stats.plan == .Primary && result.stats.examined == 6
+        assert result.rows.len() == 1
+        let expected: Vec<SqlValue> = [.Text("Ada"), .UInt(2018), .Text("Lab"), .UInt(4), .UInt(2),
+            .UInt(2022), .Text("Bob"), .Text("Oslo"), .UInt(3)]
+        assert result.rows[0] == expected
+        let rejected = stmt.bind([.Text("Other"), .UInt(2020)])?
+        assert db.pattern(rejected, QueryBudget { max_examined: 3 })?.rows.is_empty()
+        let bad = Pattern.prepare("MATCH (a:A)-[:L]->(b:B)-[a:M]->(c:C) RETURN c.id")?
+        let duplicate: Option<QueryResult> = try db.pattern(bad, QueryBudget {})
+        assert duplicate.is_none()
+        assert (try Pattern.prepare("MATCH (a:A)-[:L*1..64]->(b:B)-[:M]->(c:C) RETURN a.id")).is_err()
+        assert (try Pattern.prepare("MATCH (a:A)-[:L]->(b:B)-[r:M*1..2]->(c:C) RETURN a.id")).is_err()
+    }
+}
+
+test "chain uses stored edge identity across directions, labels and zero-length segments" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("chain")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [Vertex { id: 1, kind: "P" }, Vertex { id: 2, kind: "P" }, Vertex { id: 3, kind: "P" }],
+            edges: [
+                Edge { src: 1, dst: 2, label: "L" }, Edge { src: 1, dst: 2, label: "K" },
+                Edge { src: 2, dst: 3, label: "L" }, Edge { src: 3, dst: 1, label: "L" },
+            ],
+        })?
+        let budget = QueryBudget {}
+        let reuse = db.read("MATCH (a:P)-[:L]->(b:P)-[:L*0]->(c:P)<-[:L]-(d:P) WHERE a.id=1 RETURN d.id", [], budget)?
+        assert reuse.rows.is_empty()
+        let parallel = db.read("MATCH (a:P)-[:L]->(b:P)<-[:K]-(c:P) WHERE a.id=1 RETURN c.id", [], budget)?
+        assert parallel.rows.len() == 1 && parallel.rows[0][0] == .UInt(1)
+        let chain = Pattern.prepare("MATCH p = (a:P)-[:L*0..2]->(b:P)-[:L*0..2]->(c:P) WHERE a.id=1 AND b.id=3 RETURN b.id,c.id,length(p) AS n ORDER BY n")?
+        let result = db.pattern(chain, budget)?
+        // The rejected first and second endpoints still allow a match at
+        // depth two. The second segment may then stay on 3 or return to 1.
+        assert result.rows.len() == 2
+        assert result.rows[0][0] == .UInt(3) && result.rows[0][1] == .UInt(3) && result.rows[0][2] == .UInt(2)
+        assert result.rows[1][1] == .UInt(1) && result.rows[1][2] == .UInt(3)
+        let capped: Option<QueryResult> = try db.pattern(chain, QueryBudget { max_bytes: 64 })
+        assert capped.is_none()
+    }
+}
+
+test "MATCH cancellation reaches rejected roots, adjacency fanout and ordered results" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("chain-stop")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch { vertices: [Vertex { id: 1, kind: "P" }] }
+        for i in 2..162 {
+            batch.vertices.push(Vertex { id: i, kind: "P" })
+            batch.edges.push(Edge { src: 1, dst: i, label: "L" })
+        }
+        db.commit(batch)?
+        let budget = QueryBudget {}
+        let root = Pattern.prepare("MATCH (a:Missing)-[:L]->(b:P) RETURN b.id")?
+        let count: u64 = 0
+        let halted: Option<QueryResult> = try db.pattern_until(root, budget, { stats =>
+            count = stats.examined
+            count == 5
+        })
+        assert halted.is_none() && count == 5
+        let rejected = Pattern.prepare("MATCH (a:P)-[:L]->(b:Missing)-[:L]->(c:P) WHERE a.id=1 RETURN c.id")?
+        let stopped = db.pattern_until(rejected, QueryBudget { max_examined: 8 }, { stats =>
+            stats.examined == 8
+        }) catch {
+            QueryCancelled { stats } => {
+                count = stats.examined
+                assert stats.matched == 0 && stats.returned == 0 && stats.plan == .Primary
+                QueryResult { columns: [], rows: [], stats }
+            }
+            _ => fail Error.Conflict
+        }
+        assert count == 8 && stopped.stats.examined == 8
+        let stmt = Pattern.prepare("MATCH (a:P)-[:L]->(b:P) WHERE a.id=1 RETURN b.id ORDER BY b.id DESC LIMIT 1")?
+        let calls: u64 = 0
+        let sorted: Option<QueryResult> = try db.pattern_until(stmt, budget, { stats =>
+            if stats.matched == 160 { calls += 1 }
+            calls == 2
+        })
+        assert sorted.is_none() && calls == 2
+        assert db.pattern(stmt, budget)?.rows[0][0] == .UInt(161)
+    }
+}

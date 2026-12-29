@@ -1,0 +1,228 @@
+namespace vein
+
+@derive(std.Eq, std.Show, Copy)
+priv enum CrashTarget { Commit, Migrate, Flush, Compact, Restore }
+
+// Run one operation on a fresh instance. Capture an acknowledged prefix with
+// a replacement spread across two immutable tables before compaction.
+priv fn power_case(target: CrashTarget, at: u64, before: bool, seed: u64) -> (u64, bool)
+    needs { std.sim.Disk, std.r#test.Asserts } fails { Error, kv.Error, std.sys.IoError } {
+    let events: u64 = 0
+    let acknowledged = false
+    let wal = ""
+    let original: Vec<u8> = []
+    let setup: Vec<u8> = []
+    let expected = product(1, "X", 21, true)
+    provide { std.sys.SimFs } {
+        let db = Database.create("/source")?
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [product(1, "X", 20, true)] })?
+            db.flush()?
+            db.commit(Batch { vertices: [expected.clone()] })?
+            if target != .Flush { db.flush()? }
+            setup = db.backup()?
+            wal = db.raw.active_wal_path()
+            original = std.sys.Fs.read(wal)?
+            let _ = std.sim.Disk.run(.Cut { at, before })?
+            match target {
+                .Commit => {
+                    let result: Option<()> = try db.commit(Batch {
+                        vertices: [product(2, "Y", 30, true)], edges: [imports(1, 2)],
+                    })
+                    acknowledged = result.is_some()
+                }
+                .Migrate => {
+                    let result: Option<()> = try db.migrate(products())
+                    acknowledged = result.is_some()
+                }
+                .Flush => acknowledged = (try db.flush()).is_ok()
+                .Compact => acknowledged = (try db.raw.compact()).is_ok()
+                .Restore => {
+                    let result: Option<Database> = try Database.restore("/copy", setup)
+                    if move result is .Some(copy) {
+                        acknowledged = true
+                        copy.close_quiet()
+                    }
+                }
+            }
+            let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.InvalidRecord }
+            events = edges
+            assert hit == (at != 0)
+            if at == 0 { assert acknowledged && events > 0 }
+            let _ = std.sim.Disk.run(.CutCrash { seed })?
+        }
+        db.close_quiet()
+    }
+    provide { std.sys.SimFs } {
+        // An interior sector hole is outside the kv torn-tail model.
+        // Confirm the exact media pattern, fail closed without modifying
+        // the WAL, then restore the acknowledged state separately.
+        if target == .Commit || target == .Migrate {
+            let damaged = std.sys.Fs.read(wal)?
+            if damaged.len() > 512 && damaged[32] == 0 && damaged[512] == 165 {
+                assert !acknowledged && original.len() == 32
+                assert damaged.slice(0, 32) == original
+                for pos in 32..512 { assert damaged[pos] == 0 }
+                let refused = try kv.KvDb.open("/source")
+                match move refused {
+                    .Ok(db) => {
+                        db.close_quiet()
+                        fail Error.InvalidRecord
+                    }
+                    .Err(e) => { assert e == kv.Error.Corrupt }
+                }
+                assert std.sys.Fs.read(wal)? == damaged
+                let copy = Database.restore("/safe", setup)?
+                defer copy.close_quiet()
+                assert copy.backup()? == setup
+                return (events, true)
+            }
+        }
+        let db = Database.open("/source")?
+        defer db.close_quiet()
+        let count = db.verify()?
+        let head = db.revision()?
+        assert db.vertex(1)? == .Some(expected.clone())
+        assert db.as_of(2)?.vertex(1) == .Some(product(1, "X", 20, true))
+        assert db.as_of(3)?.vertex(1) == .Some(expected.clone())
+        assert db.changes(0, 5)?.len() == head
+        if head == 3 {
+            assert db.backup()? == setup
+            if target == .Commit || target == .Migrate { assert !acknowledged }
+        } else {
+            assert head == 4
+            if target == .Commit {
+                assert count == Counts { vertices: 2, edges: 1 }
+                assert db.vertex(2)? == .Some(product(2, "Y", 30, true))
+                assert db.edge(1, "Imports", 2)? == .Some(imports(1, 2))
+            } else {
+                assert target == .Migrate
+                assert count == Counts { vertices: 1, edges: 0 }
+                assert db.catalog()? == products()
+                assert db.index_range("sku", [r#""X""#], .None, .None, 1)?[0].id == 1
+            }
+        }
+        if target == .Restore {
+            let copy: Option<Database> = try Database.open("/copy")
+            match move copy {
+                .None => { assert !acknowledged }
+                .Some(restored) => {
+                    defer restored.close_quiet()
+                    assert restored.backup()? == setup
+                }
+            }
+        }
+    }
+    (events, false)
+}
+
+test "power loss immediately before and after each storage mutation" {
+    let targets: Vec<CrashTarget> = [.Commit, .Migrate, .Flush, .Compact, .Restore]
+    for target in targets {
+        let edges: u64 = 0
+        provide { std.sim.SimDisk } {
+            let (n, gap) = power_case(target, 0, false, 1)?
+            assert !gap
+            edges = n
+        }
+        let gaps: u64 = 0
+        for at in 1..=edges {
+            for before in [true, false] {
+                for seed in 0..4 {
+                    provide { std.sim.SimDisk } {
+                        let (_, gap) = power_case(target, at, before, seed)?
+                        if gap { gaps += 1 }
+                    }
+                }
+            }
+        }
+        if target == .Commit || target == .Migrate { assert gaps > 0 }
+        else { assert gaps == 0 }
+    }
+}
+
+// A paged copy publishes its identity only after writing and verifying all
+// live keys. Exercise that boundary with tables, an unflushed replacement,
+// a retained checkpoint, two indexes, an edge and a pending branch edit.
+priv fn copy_power_case(at: u64, before: bool, seed: u64) -> (u64, bool, bool)
+    needs { std.sim.Disk, std.r#test.Asserts } fails { Error, kv.Error, std.sys.IoError } {
+    let events: u64 = 0
+    let acknowledged = false
+    let visible = false
+    let original: Vec<u8> = []
+    let expected = Counts { vertices: 2, edges: 1 }
+    provide { std.sys.SimFs } {
+        let db = Database.create("/source")?
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch {
+                vertices: [product(1,"X",20,true), product(2,"Y",30,true)],
+                edges: [imports(1,2)],
+            })?
+            db.retain_from(2)?
+            db.migrate(products())?
+            db.name_snapshot("base")?
+            db.branch("proposal", "base")?
+            db.edit_branch("proposal", Batch { vertices: [product(2,"Y",31,true)] })?
+            db.flush()?
+            db.commit(Batch { vertices: [product(1,"X",21,true)] })?
+            original = db.backup()?
+            let _ = std.sim.Disk.run(.Cut { at, before })?
+            let result: Option<Counts> = try db.copy_to("/copy", ScrubBudget { max_keys: 1 })
+            if result is .Some(counts) {
+                assert counts == expected
+                acknowledged = true
+            }
+            let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.InvalidRecord }
+            events = edges
+            assert hit == (at != 0)
+            if at == 0 { assert acknowledged && events > 0 }
+            let _ = std.sim.Disk.run(.CutCrash { seed })?
+        }
+        db.close_quiet()
+    }
+    provide { std.sys.SimFs } {
+        let source = Database.open("/source")?
+        defer source.close_quiet()
+        assert source.backup()? == original
+        let destination: Option<Database> = try Database.open("/copy")
+        match move destination {
+            .None => { assert !acknowledged }
+            .Some(copy) => {
+                defer copy.close_quiet()
+                visible = true
+                // Even an unacknowledged destination must be complete if visible.
+                assert copy.backup()? == original
+            }
+        }
+    }
+    (events, acknowledged, visible)
+}
+
+test "power loss at every paged copy mutation preserves source and publishes only complete copies" {
+    let edges: u64 = 0
+    provide { std.sim.SimDisk } {
+        let (n, acknowledged, visible) = copy_power_case(0, false, 1)?
+        assert acknowledged && visible
+        edges = n
+    }
+    let complete: u64 = 0
+    let ack: u64 = 0
+    for at in 1..=edges {
+        for before in [true, false] {
+            for seed in 0..4 {
+                provide { std.sim.SimDisk } {
+                    let (_, acknowledged, visible) = copy_power_case(at, before, seed)?
+                    if acknowledged { ack += 1 }
+                    if visible { complete += 1 }
+                }
+            }
+        }
+    }
+    assert ack <= complete
+    assert complete > 0 && complete < edges * 8
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("copy_edges=$edges cuts=${edges * 8} visible=$complete acknowledged=$ack\n")?
+    }
+}

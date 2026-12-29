@@ -1,0 +1,150 @@
+namespace vein
+
+test "ordered composite ranges stream with residual filters, page boundaries and cancellation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ordered")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..180 {
+            batch.vertices.push(product(i,"sku-$i", (i % 40).to_i64() - 20, true))
+        }
+        batch.vertices.push(product(std.u64.MAX,"tail",-10,false))
+        db.commit(batch)?
+        let q = Query.prepare("select id, price from Product where active=true and group='book' and price>=-10 and price<17 and id>39 order by props.price limit 71")?
+        let full = q.clone()
+        full.limit = std.u64.MAX
+        let expected = db.query(full, QueryBudget {})?
+        assert db.explain(full)?.ordering == .Sort
+        db.migrate(products())?
+        let path = db.explain(q)?
+        assert path.ordering == .Source && path.index_name == "price"
+        let actual = db.query(q, QueryBudget { max_buffered_rows: 71, max_bytes: 71*64 })?
+        assert actual.rows == expected.rows.slice(0,71)
+        assert actual.stats.examined < expected.stats.examined && actual.stats.matched == 71
+        let stop = db.query_each(q, QueryBudget { max_buffered_rows: 0, max_examined: 2, max_bytes: 64 }, { row =>
+            assert row == expected.rows[0]
+            false
+        })?
+        assert stop.examined == 2 && stop.matched == 1 && stop.returned == 1 && stop.stopped
+        let bad: Option<QueryResult> = try db.query(q, QueryBudget { max_examined: 1 })
+        assert bad.is_none()
+        let explain = db.read("EXPLAIN ANALYZE SELECT id FROM Product WHERE active=true AND group='book' ORDER BY price LIMIT 2", [], QueryBudget { max_examined: 2 })?
+        assert explain.columns[9] == "ordering" && explain.rows[0][9] == .Text("Source")
+        assert explain.stats.examined == 2 && explain.stats.returned == 2
+        let desc = q.clone()
+        desc.descending = true
+        assert db.explain(desc)?.ordering == .TopK
+        let stream = Query.prepare("select id from Product order by id limit 1")?
+        assert db.explain(stream)?.ordering == .Source
+        assert db.query(stream, QueryBudget { max_examined: 1 })?.rows[0][0] == .UInt(0)
+    }
+}
+
+test "nullable index needs a non-null guarantee and preserves mixed type and tie ordering" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ordered")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "X", props: r#"{"p":true}"# },
+            Vertex { id: 2, kind: "X", props: r#"{"p":null}"# },
+            Vertex { id: 3, kind: "X", props: r#"{"p":-9223372036854775808}"# },
+            Vertex { id: 4, kind: "X", props: r#"{"p":18446744073709551615}"# },
+            Vertex { id: 5, kind: "X", props: r#"{"p":"a\u0000b"}"# },
+            Vertex { id: 6, kind: "X", props: r#"{"p":"a"}"# },
+            Vertex { id: 7, kind: "X", props: r#"{"p":false}"# },
+            Vertex { id: 8, kind: "X", props: r#"{"p":0}"# },
+            Vertex { id: 9, kind: "X", props: r#"{"p":0}"# },
+            Vertex { id: std.u64.MAX, kind: "X" },
+        ] })?
+        let all = Query.prepare("select id,p from X order by p")?
+        let present = Query.prepare("select id,p from X where props.p is not null order by p")?
+        let sorted = db.query(present, QueryBudget {})?
+        let nullable = db.query(all, QueryBudget {})?
+        db.migrate(Catalog { version: 1, indexes: [Index { kind: "X", name: "values", fields: ["p"] }] })?
+        assert db.explain(all)?.plan == .Scan
+        assert db.explain(present)?.ordering == .Source
+        assert db.query(present, QueryBudget {})?.rows == sorted.rows
+        assert db.query(all, QueryBudget {})?.rows == nullable.rows
+        let eq = Query.prepare("select id from X where p=0 order by p desc limit 1")?
+        assert db.explain(eq)?.ordering == .Source
+        assert db.query(eq, QueryBudget { max_examined: 1 })?.rows[0][0] == .UInt(8)
+        let desc = Query.prepare("select id,p from X order by p desc")?
+        let orders: Vec<Query> = [all.clone(), desc]
+        for request in orders {
+            let baseline = db.query(request, QueryBudget {})?
+            for k in 1..=10 {
+                let limited = request.clone()
+                limited.limit = k
+                let result = db.query(limited, QueryBudget { max_buffered_rows: k })?
+                assert result.rows == baseline.rows.slice(0,k)
+                assert result.stats.examined == 10 && result.stats.matched == 10
+            }
+        }
+    }
+}
+
+test "top K heap replaces worst candidates within a live byte budget and reports full input work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ordered")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..177 { batch.vertices.push(product(i,"$i",((i*37)%59).to_i64(),true)) }
+        db.commit(batch)?
+        let q = Query.prepare("select id from Product order by price desc limit 5")?
+        let expected = q.clone()
+        expected.limit = std.u64.MAX
+        let sorted = db.query(expected, QueryBudget {})?
+        let budget = QueryBudget { max_buffered_rows: 5, max_bytes: 320 }
+        let top = db.query(q,budget)?
+        assert top.rows == sorted.rows.slice(0,5)
+        assert top.stats.examined == 177 && top.stats.matched == 177 && top.stats.returned == 5
+        let old = db.as_of(db.revision()?)?
+        assert old.query(q,budget)?.rows == top.rows
+        let failed: Option<QueryResult> = try db.query(q, QueryBudget { max_bytes: 319 })
+        let rows: Option<QueryResult> = try db.query(q, QueryBudget { max_buffered_rows: 4 })
+        assert failed.is_none() && rows.is_none()
+        let stop = db.query_each(q, budget, { _ => false })?
+        assert stop.stopped && stop.examined == 177 && stop.returned == 1
+        let explain = db.read("EXPLAIN SELECT id FROM Product ORDER BY price DESC LIMIT 5", [], budget)?
+        assert explain.rows[0][9] == .Text("TopK") && explain.stats.examined == 0
+        let zero = Query.prepare("select id from Product order by price limit 0")?
+        assert db.query(zero, QueryBudget { max_bytes: 0, max_buffered_rows: 0 })?.rows.is_empty()
+    }
+}
+
+test "ordering reduces sampled work and top K refunds discarded text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ordered")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            product(1,"zzz",10,true), product(2,"bb",11,true), product(3,"a",12,true),
+            product(4,"longer than the buffer",13,false),
+        ] })?
+        let q = Query.prepare("select sku from Product order by sku limit 1")?
+        let best = db.query(q, QueryBudget { max_bytes: 70, max_buffered_rows: 1 })?
+        assert best.rows[0][0] == .Text("a") && best.stats.examined == 4
+        let schema = Catalog { version: 1, indexes: [
+            Index { name: "books", kind: "Product", fields: ["group","active"] },
+            Index { name: "price", kind: "Product", fields: ["price"] },
+        ] }
+        db.migrate(schema)?
+        let ordered = Query.prepare("select id from Product where group='book' and active=true and price>0 order by price limit 1")?
+        let path = db.explain(ordered)?
+        assert path.ordering == .Source && path.index_name == "price"
+        assert path.sampled_paths == 2 && path.estimated_rows == .Some(4)
+        assert db.query(ordered, QueryBudget { max_examined: 1 })?.rows[0][0] == .UInt(1)
+        let all = ordered.clone()
+        all.limit = std.u64.MAX
+        let other = db.explain(all)?
+        assert other.ordering == .Sort && other.index_name == "books"
+        assert db.query(all, QueryBudget {})?.rows.len() == 3
+    }
+}

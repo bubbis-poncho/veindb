@@ -1,0 +1,159 @@
+namespace vein
+
+test "workload advisor aggregates shapes and distinguishes observed from unobserved indexes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-advisor")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let advisor = Advisor.new(db, 2)
+        db.migrate(products())?
+        let batch = Batch {}
+        for id in 0..12 { batch.vertices.push(product(id, "sku-$id", id.to_i64(), true)) }
+        advisor.commit(mut db, batch)?
+        let policy = AdvicePolicy {
+            min_calls: 2, min_examined: 10, slow_ns: 0, memtable_warn_bytes: 1,
+            level_zero_warn_files: 1, kv_ops_per_change_warn: 2,
+        }
+        let plain = Query.prepare("select id from Product where price=?")?
+        let keyed = Query.prepare("select id from Product where sku='sku-1'")?
+        let budget = QueryBudget {}
+        for i in 0..2 {
+            let result = advisor.query(mut db, plain.bind([.UInt(i)])?, budget)?
+            assert result.stats.plan == .Scan
+        }
+        let _ = advisor.query(mut db, keyed, budget)?
+        let report = advisor.report(mut db, policy)?
+        assert report.samples.len() == 2 && report.samples[0].calls == 2
+        assert report.samples[0].examined == 24 && report.samples[0].matched == 2
+        assert report.samples[0].total_ns >= report.samples[0].longest_ns
+        assert report.storage.memtable_pressure && report.storage.high_fanout
+        assert report.storage.observed_mutations == 12 && report.storage.observed_kv_operations > 24
+        assert report.storage.flushed_space_ratio.is_none()
+        assert report.missing.len() == 1 && report.missing[0].fields[0] == "price"
+        assert report.slow.len() == 2 && report.low_yield.len() == 1
+        assert report.unobserved.len() == 1 && report.unobserved[0] == "price"
+        db.flush()?
+        let _ = advisor.query(mut db, Query.prepare("select id from Product")?, budget)?
+        let flushed = advisor.report(mut db, policy)?
+        assert flushed.dropped == 1 && flushed.unobserved.is_empty()
+        assert flushed.storage.flushed_space_ratio.is_some() && flushed.storage.check_compaction
+        assert flushed.storage.table_bytes > 0 && flushed.storage.live_bytes > 0
+    }
+}
+
+test "opt in tuning checks budgets preserves rows and refuses stale rollback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-optimize")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let advisor = Advisor.new(db, 10)
+        let batch = Batch {}
+        for id in 0..30 { batch.vertices.push(product(id, "sku-$id", id.to_i64(), true)) }
+        db.commit(batch)?
+        let q = Query.prepare("select id from Product where price=10")?
+        let policy = AdvicePolicy { min_calls: 1, min_examined: 10 }
+        let budget = MaintenanceBudget {}
+        let _ = advisor.query(mut db, q, QueryBudget {})?
+        assert advisor.optimize(mut db, policy, budget)?.is_none()
+        db.migrate(products())?
+        let prior = db.revision()?
+        let before = advisor.query(mut db, q, QueryBudget {})?
+        assert before.stats.plan == .Scan
+        let tiny: Vec<MaintenanceBudget> = [
+            MaintenanceBudget { max_bytes: 10 },
+            MaintenanceBudget { max_vertices: 29 },
+            MaintenanceBudget { max_index_entries: 80 },
+        ]
+        for cap in tiny {
+            let refused: Option<Option<Optimization>> = try advisor.optimize(mut db, policy, cap)
+            assert refused.is_none() && db.revision()? == prior
+        }
+        let change = advisor.optimize(mut db, policy, budget)? ?? fail Error.InvalidRecord
+        assert change.added().fields[0] == "price"
+        let after = advisor.query(mut db, q, QueryBudget {})?
+        assert before.rows == after.rows && after.stats.examined == 1
+        assert after.stats.plan == .Secondary
+        assert advisor.optimize(mut db, policy, budget)?.is_none()
+        db.commit(Batch { vertices: [product(100, "sku-100", 10, true)] })?
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        let wrong: Option<()> = try change.undo(mut other, budget)
+        assert wrong.is_none()
+        change.undo(mut db, budget)?
+        let stale: Option<()> = try change.undo(mut db, budget)
+        assert stale.is_none()
+        assert db.catalog()?.version == 3 && db.catalog()?.indexes == products().indexes
+        let restored = db.query(q, QueryBudget {})?
+        assert restored.stats.plan == .Scan && restored.rows.len() == 2
+        assert db.verify()?.vertices == 31
+    }
+}
+
+test "post-migration review measures the triggering shape and rolls back only under an explicit budget" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("review-tuning")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.migrate(products())?
+        let batch = Batch {}
+        for id in 0..30 { batch.vertices.push(product(id, "sku-$id", id.to_i64(), true)) }
+        db.commit(batch)?
+        let a = Advisor.new(db, 10)
+        let q = Query.prepare("select id from Product where price=?")?
+        let query = q.bind([.UInt(10)])?
+        let policy = AdvicePolicy { min_calls: 1, min_examined: 10 }
+        let budget = MaintenanceBudget {}
+        let _ = a.query(mut db, query, QueryBudget {})?
+        let trial = a.optimize(mut db, policy, budget)? ?? fail Error.Corrupt
+        let min = TrialPolicy { min_calls: 2 }
+        let _ = a.query(mut db, Query.prepare("select price from Product where price=10")?, QueryBudget {})?
+        let _ = a.query(mut db, query, QueryBudget {})?
+        assert a.review(mut db, trial, min, budget)?.decision == .Collect
+        let _ = a.query(mut db, q.bind([.UInt(11)])?, QueryBudget {})?
+        let result = a.review(mut db, trial, min, budget)?
+        assert result.decision == .Keep && result.calls == 2 && result.index_calls == 2
+        assert result.baseline_per_call == 30.0 && result.measured_per_call == 1.0
+        let strict = TrialPolicy { min_calls: 2, min_reduction: 0.99 }
+        assert a.review(mut db, trial, strict, budget)?.decision == .Revert
+        strict.auto_undo = true
+        let prior = db.revision()?
+        let rejected: Option<TrialReport> = try a.review(mut db, trial, strict, MaintenanceBudget { max_bytes: 1 })
+        assert rejected.is_none() && db.revision()? == prior
+        assert a.review(mut db, trial, strict, budget)?.decision == .Reverted
+        assert db.catalog()?.indexes == products().indexes
+        let stale: Option<TrialReport> = try a.review(mut db, trial, strict, budget)
+        assert stale.is_none() && db.verify()?.vertices == 30
+    }
+}
+
+test "trial requires matching workload counters, measures latency and rejects excessive write fan-out" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("measured-advice")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.migrate(products())?
+        let batch = Batch {}
+        for id in 0..30 { batch.vertices.push(product(id, "sku-$id", id.to_i64(), true)) }
+        let a = Advisor.new(db, 10)
+        a.commit(mut db, batch)?
+        let q = Query.prepare("select id from Product where price=10")?
+        let _ = a.query(mut db,q,QueryBudget {})?
+        let budget = MaintenanceBudget {}
+        let trial = a.optimize(mut db, AdvicePolicy { min_calls: 1, min_examined: 10 }, budget)? ?? fail Error.Corrupt
+        let policy = TrialPolicy { min_calls: 1, max_operations_per_mutation: .Some(1), auto_undo: true }
+        let _ = a.query(mut db,q,QueryBudget {})?
+        assert a.review(mut db,trial,policy,budget)?.decision == .Collect
+        let other = Advisor.new(db,10)
+        let foreign: Option<TrialReport> = try other.review(mut db,trial,policy,budget)
+        assert foreign.is_none()
+        a.commit(mut db,Batch { vertices: [product(101,"sku-101",10,true)] })?
+        let report = a.review(mut db,trial,policy,budget)?
+        assert report.operations_per_mutation > 1.0 && report.mutations == 1
+        assert report.decision == .Reverted && report.measured_per_call == 1.0
+        assert db.catalog()?.indexes == products().indexes && db.verify()?.vertices == 31
+    }
+}

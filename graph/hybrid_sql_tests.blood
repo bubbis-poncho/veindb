@@ -1,0 +1,157 @@
+namespace vein
+
+priv fn example_hybrid_sql() -> str {
+    r#"SELECT d.id, d.title, a.name, hybrid_score(d) AS relevance
+FROM documents d
+JOIN authors a ON d.author_id = a.id
+WHERE d.year >= 2024
+  AND text_match(d.content, 'renewable energy')
+  AND vector_similarity(d.embedding, $query) > 0.8
+  AND graph_distance(a, $organisation) <= 3
+ORDER BY relevance DESC
+LIMIT 20"#
+}
+
+test "prepared hybrid SQL parses named parameters" {
+    let stmt = HybridSql.prepare(example_hybrid_sql())?
+    assert stmt.parameters().len() == 2
+    assert stmt.parameters()[0] == "query"
+    assert stmt.parameters()[1] == "organisation"
+}
+
+priv fn hybrid_fixture(mut db: Database) -> SearchIndex needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.commit(Batch {
+        vertices: [
+            Vertex { id: 1, kind: "documents", props: r#"{"title":"boundary","year":2024,"author_id":7,"content":"renewable energy renewable energy","embedding":[4,3]}"# },
+            Vertex { id: 2, kind: "documents", props: r#"{"title":"winner","year":2025,"author_id":8,"content":"renewable energy for winter homes","embedding":[1,0]}"# },
+            Vertex { id: 3, kind: "documents", props: r#"{"year":2023,"author_id":7,"content":"renewable energy","embedding":[1,0]}"# },
+            Vertex { id: 4, kind: "documents", props: r#"{"year":2025,"author_id":9,"content":"renewable energy","embedding":[1,0]}"# },
+            Vertex { id: 5, kind: "documents", props: r#"{"year":2025,"author_id":11,"content":"renewable energy","embedding":[1,0]}"# },
+            Vertex { id: 6, kind: "documents", props: r#"{"year":2025,"author_id":8,"content":"solar","embedding":[1,0]}"# },
+            Vertex { id: 7, kind: "authors", name: "Anne" },
+            Vertex { id: 8, kind: "authors", name: "Luis" },
+            Vertex { id: 9, kind: "authors", name: "Kai" },
+            Vertex { id: 10, kind: "org" }, Vertex { id: 11, kind: "department" },
+        ],
+        edges: [imports(7, 10), imports(8, 11), imports(11, 10)],
+    })?
+    db.search_index(SearchOptions {
+        kind: "documents", text_field: "content", vector_field: "embedding", dimensions: 2,
+    })?
+}
+
+priv fn hybrid_example_args() -> HybridArgs {
+    let values: Map<str, HybridValue> = Map.new()
+    values.insert("query", .Vector([1.0, 0.0]))
+    values.insert("organisation", .Scalar(.UInt(10)))
+    HybridArgs { values, label: "Imports", text_weight: 1.0 }
+}
+
+test "prepared hybrid SQL executes P3 and filters before top k" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hybrid-query")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let index = hybrid_fixture(mut db)?
+        let stmt = HybridSql.prepare(example_hybrid_sql())?
+        let args = hybrid_example_args()
+        let result = db.hybrid_sql(index, stmt, args, QueryBudget {})?
+        assert result.revision == db.revision()?
+        assert result.columns[3] == "relevance"
+        assert result.rows.len() == 1
+        let .Scalar(id) = result.rows[0][0] else { fail Error.Corrupt }
+        let .Scalar(title) = result.rows[0][1] else { fail Error.Corrupt }
+        let .Scalar(author) = result.rows[0][2] else { fail Error.Corrupt }
+        let .Score(score) = result.rows[0][3] else { fail Error.Corrupt }
+        assert id == .UInt(2) && title == .Text("winner") && author == .Text("Luis") && score > 0.0
+    }
+}
+
+priv fn hybrid_bound_statement(op: str) -> HybridSql fails { Error } {
+    let sql = r#"SELECT x.id AS doc, y.name, hybrid_score(x) AS total,
+    vector_score(x) AS cosine, text_score(x) AS bm25
+FROM documents AS x JOIN authors AS y ON x.author_id = y.id
+WHERE x.year >= $year AND x.year >= $year AND y.name != $excluded
+  AND graph_distance(y, $organisation) <= $hops
+  AND text_match(x.content, $words)
+  AND vector_similarity(x.embedding, $query) "#
+    sql.push(op)
+    sql.push(r#" $threshold ORDER BY total DESC LIMIT $limit;"#)
+    HybridSql.prepare(sql)?
+}
+
+test "prepared hybrid SQL strict comparison runs before limit and joined predicates rebind" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hybrid-query")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let index = hybrid_fixture(mut db)?
+        let strict = hybrid_bound_statement(">")?
+        let inclusive = hybrid_bound_statement(">=")?
+        let args = hybrid_example_args()
+        let budget = QueryBudget {}
+        args.values.insert("year", .Scalar(.UInt(2024)))
+        args.values.insert("excluded", .Scalar(.Text("Kai")))
+        args.values.insert("hops", .Scalar(.UInt(3)))
+        args.values.insert("words", .Scalar(.Text("renewable energy")))
+        args.values.insert("threshold", .Score(0.8))
+        args.values.insert("limit", .Scalar(.UInt(1)))
+        assert strict.parameters().len() == args.values.len()
+        // The exact-boundary document ranks first by text. With k = 1 a
+        // post-filter would lose document 2 altogether.
+        let first = db.hybrid_sql(index, inclusive, args, budget)?
+        assert first.rows.len() == 1
+        let .Scalar(boundary) = first.rows[0][0] else { fail Error.Corrupt }
+        let .Score(boundary_cosine) = first.rows[0][3] else { fail Error.Corrupt }
+        assert boundary == .UInt(1) && boundary_cosine == 0.8
+        let next = db.hybrid_sql(index, strict, args, budget)?
+        assert next.rows.len() == 1
+        let .Scalar(selected) = next.rows[0][0] else { fail Error.Corrupt }
+        let .Score(cosine) = next.rows[0][3] else { fail Error.Corrupt }
+        let .Score(lexical) = next.rows[0][4] else { fail Error.Corrupt }
+        assert selected == .UInt(2) && cosine == 1.0 && lexical > 0.0
+        args.values.insert("excluded", .Scalar(.Text("Anne")))
+        assert db.hybrid_sql(index, inclusive, args, budget)?.rows.len() == 1
+        args.values.insert("hops", .Scalar(.UInt(1)))
+        assert db.hybrid_sql(index, inclusive, args, budget)?.rows.is_empty()
+        args.values.insert("hops", .Scalar(.UInt(3)))
+        args.values.insert("threshold", .Score(1.0))
+        assert db.hybrid_sql(index, strict, args, budget)?.rows.is_empty()
+        assert db.hybrid_sql(index, inclusive, args, budget)?.rows.len() == 1
+    }
+}
+
+test "prepared hybrid SQL rejects invalid syntax, bindings, fields, budgets and stale indexes" {
+    let chained = example_hybrid_sql()
+    chained.push("; DROP TABLE x")
+    assert (try HybridSql.prepare(chained)).is_err()
+    assert (try hybrid_bound_statement("<")).is_err()
+    assert (try HybridSql.prepare("SELECT x.id FROM D x JOIN A y ON x.id = y.code")).is_err()
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hybrid-query")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let index = hybrid_fixture(mut db)?
+        let stmt = HybridSql.prepare(example_hybrid_sql())?
+        let args = hybrid_example_args()
+        let budget = QueryBudget {}
+        let missing: Option<HybridRows> = try db.hybrid_sql(index, hybrid_bound_statement(">")?, args, budget)
+        assert missing.is_none()
+        let wrong = db.search_index(SearchOptions {
+            kind: "documents", text_field: "other", vector_field: "embedding", dimensions: 2,
+        })?
+        let mismatch: Option<HybridRows> = try db.hybrid_sql(wrong, stmt, args, budget)
+        assert mismatch.is_none()
+        let small: Option<HybridRows> = try db.hybrid_sql(index, stmt, args, QueryBudget { max_bytes: 64 })
+        assert small.is_none()
+        args.values.insert("query", .Scalar(.UInt(8)))
+        let bad_type: Option<HybridRows> = try db.hybrid_sql(index, stmt, args, budget)
+        assert bad_type.is_none()
+        db.remove(2, .Cascade)?
+        let stale: Option<HybridRows> = try db.hybrid_sql(index, stmt, hybrid_example_args(), budget)
+        assert stale.is_none()
+    }
+}

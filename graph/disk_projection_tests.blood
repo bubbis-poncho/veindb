@@ -1,0 +1,152 @@
+namespace vein
+
+test "packed adjacency survives standalone reopen and agrees across chunks and scan pages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("disk")?
+        defer tmp.close_quiet()
+        let path = tmp.join("adjacency")?
+        let db = Database.create(tmp.join("source")?)?
+        let expected = Walk {}
+        let rev: u64 = 0
+        {
+            errdefer db.close_quiet()
+            let batch = Batch { vertices: [named(0,"root"), named(std.u64.MAX,"max"), named(999,"isolated")] }
+            for i in 1..=600 {
+                batch.vertices.push(named(i,"v-$i"))
+                batch.edges.push(imports(0,i))
+            }
+            batch.edges.push(imports(0,std.u64.MAX))
+            batch.edges.push(imports(0,0))
+            batch.edges.push(imports(600,0))
+            batch.edges.push(imports(std.u64.MAX,1))
+            batch.edges.push(Edge { src: 0, label: "ignored", dst: 999 })
+            db.commit(batch)?
+            rev = db.revision()?
+            expected = db.walk([0], "Imports", .Out, 3, 1000)?
+            let p = db.project_disk(path,"Imports",.Out)?
+            {
+                errdefer p.close_quiet()
+                assert p.verify()? == (Counts { vertices: 603, edges: 604 })
+                assert p.walk([0],3,1000)? == expected
+                let partial = p.walk([0],2,257)?
+                assert partial.truncated && partial.rows.len() == 257 && partial.rows[256].id == 256
+                assert !p.walk([0],2,602)?.truncated
+                assert p.walk([999],5,1)?.rows.len() == 1
+                assert p.walk([0,0,999],0,2)?.rows.len() == 2
+                let missing: Option<Walk> = try p.walk([888],0,1)
+                let zero: Option<Walk> = try p.walk([0],1,0)
+                assert missing.is_none() && zero.is_none()
+            }
+            p.close()?
+            let reverse = db.project_disk(tmp.join("inverse")?, "Imports", .In)?
+            defer reverse.close_quiet()
+            assert reverse.direction() == .In && reverse.verify()?.edges == 604
+            assert reverse.walk([1,0],4,1000)? == db.walk([1,0],"Imports",.In,4,1000)?
+            db.remove(0,.Cascade)?
+        }
+        db.close()?
+        let standalone = DiskProjection.open(path)?
+        defer standalone.close_quiet()
+        assert standalone.label() == "Imports" && standalone.direction() == .Out
+        assert standalone.revision() == rev
+        assert standalone.walk([0],3,1000)? == expected
+        assert standalone.verify()?.vertices == 603
+    }
+}
+
+test "packed adjacency rejects existing destinations and incomplete builds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("disk")?
+        defer tmp.close_quiet()
+        let path = tmp.join("source")?
+        let db = Database.create(path)?
+        defer db.close_quiet()
+        let exists: Option<DiskProjection> = try db.project_disk(path,"Imports",.Out)
+        if move exists is .Some(other) {
+            other.close_quiet()
+            assert false
+        }
+        let empty = db.project_disk(tmp.join("empty")?, "Imports", .Out)?
+        defer empty.close_quiet()
+        assert empty.verify()? == (Counts { vertices: 0, edges: 0 })
+        assert empty.walk([],1,1)?.rows.is_empty()
+        db.commit(Batch { vertices: [named(1,"a"), named(2,"b")], edges: [imports(1,2)] })?
+        db.raw.delete(vertex_key(2))?
+        let partial = tmp.join("partial")?
+        let failed: Option<DiskProjection> = try db.project_disk(partial, "Imports", .Out)
+        if move failed is .Some(other) {
+            other.close_quiet()
+            assert false
+        }
+        let raw = kv.KvDb.open(partial)?
+        {
+            errdefer raw.close_quiet()
+            assert raw.contains(vertex_key(1))? && !raw.contains(b"!")?
+        }
+        raw.close()?
+        let reopened: Option<DiskProjection> = try DiskProjection.open(partial)
+        if move reopened is .Some(other) {
+            other.close_quiet()
+            assert false
+        }
+    }
+}
+
+test "packed adjacency checksums bind chunks to their source and reject damaged headers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("disk")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a"), named(2,"b")], edges: [imports(1,2), imports(2,1)] })?
+        let path = tmp.join("copy")?
+        let p = db.project_disk(path, "Imports", .Out)?
+        {
+            errdefer p.close_quiet()
+            let prior = p.walk([1],2,10)?
+            let .Some(chunk) = p.raw.get(disk_chunk_key(2,0))? else { fail Error.Corrupt }
+            p.raw.put(disk_chunk_key(1,0), chunk)?
+            let invalid: Option<Walk> = try p.walk([1],1,10)
+            let damaged: Option<Counts> = try p.verify()
+            assert invalid.is_none() && damaged.is_none()
+            assert prior.rows[1].id == 2 && !prior.truncated
+            p.raw.put(b"!", b"EP01damaged marker")?
+        }
+        p.close()?
+        let reopened: Option<DiskProjection> = try DiskProjection.open(path)
+        if move reopened is .Some(other) {
+            other.close_quiet()
+            assert false
+        }
+    }
+}
+
+test "packed adjacency validates target membership and numeric order even with a recomputed checksum" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("disk")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a"), named(2,"b"), named(3,"c")], edges: [imports(1,2), imports(1,3)] })?
+        let p = db.project_disk(tmp.join("copy")?, "Imports", .Out)?
+        defer p.close_quiet()
+        let key = disk_chunk_key(1,0)
+        let invalid: Vec<u64> = [2,1,4]
+        for target in invalid {
+            let packed = std.bytes.Bytes.new()
+            packed.push_u64_be(2)
+            packed.push_u64_be(target)
+            let sum = disk_checksum(key,packed)
+            packed.push_u64_be(sum)
+            p.raw.put(key, packed)?
+            let result: Option<Walk> = try p.walk([1],1,10)
+            assert result.is_none()
+        }
+        p.raw.delete(key)?
+        let missing: Option<Walk> = try p.walk([1],1,10)
+        assert missing.is_none()
+        p.raw.put(vertex_key(1), b"bad")?
+        let broken: Option<Walk> = try p.walk([1],0,1)
+        assert broken.is_none()
+    }
+}

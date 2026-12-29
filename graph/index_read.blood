@@ -1,0 +1,104 @@
+namespace vein
+
+priv fn projection_spec(mut db: Database, name: str, method: str) -> Index
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let c = db.catalog()?
+    for ix in c.indexes {
+        if ix.name != name || !ix.projected() { continue }
+        check_projection(ix)?
+        if ix.fields[1] == method { return ix.clone() }
+    }
+    fail Error.InvalidRecord
+}
+
+// Read only covered fragments for this definition. Never scan the vertex
+// namespace or load unrelated properties to build an acceleration structure.
+priv fn read_fragments(db: Database, ix: Index, each: (u64, [u8]) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let p = projected_prefix(ix)?
+    let bad = false
+    let _ = db.raw.scan_prefix_each_while(p, { k, data =>
+        if k.len() != p.len() + 8 || data.len() < 32 || !binary_vertex(data) {
+            bad = true
+        } else {
+            let id = std.bytes.load_u64_be(k, p.len())
+            bad = !each(id, data)
+        }
+        !bad
+    })?
+    if bad { fail Error.Corrupt }
+}
+
+pub fn Database.stored_spatial(mut db: Database, name: str) -> SpatialIndex
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let ix = projection_spec(mut db, name, "spatial")?
+    let index = SpatialIndex { generation: db.revision()?, instance: db.instance, source: ix.clone() }
+    read_fragments(db, ix, { id, data =>
+        let count = index.rows.len()
+        (try spatial_row(mut index, ix.kind, ix.fields[2], id, data)).is_ok() && index.rows.len() > count
+    })?
+    pack_spatial(mut index)
+    index
+}
+
+pub fn Database.stored_intervals(mut db: Database, name: str) -> IntervalIndex
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let ix = projection_spec(mut db, name, "interval")?
+    let index = IntervalIndex { generation: db.revision()?, instance: db.instance, source: ix.clone() }
+    read_fragments(db, ix, { id, data =>
+        let count = index.entries.len()
+        (try index_interval(mut index, ix.kind, ix.fields[2], ix.fields[3], id, data)).is_ok() &&
+            index.entries.len() > count
+    })?
+    pack_intervals(mut index)
+    index
+}
+
+pub fn Database.stored_search(mut db: Database, name: str, storage: VectorStorage) -> SearchIndex
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let ix = projection_spec(mut db, name, "search")?
+    let index = SearchIndex {
+        generation: db.revision()?, instance: db.instance, options: search_spec(ix, storage)?,
+    }
+    read_fragments(db, ix, { id, data =>
+        let count = index.len()
+        (try add_search_document(mut index, id, data)).is_ok() && index.len() > count
+    })?
+    index
+}
+
+// One seek for the first trigram followed by exact verification. Two
+// different texts can contain the same trigrams in a different order.
+pub fn Database.substring_ids(mut db: Database, name: str, needle: str, max_candidates: u64) -> Roaring
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if max_candidates == 0 { fail Error.InvalidLimit }
+    let ix = projection_spec(mut db, name, "search")?
+    let options = search_spec(ix, .Flat)?
+    if needle.is_empty() || options.text_field.is_empty() { fail Error.InvalidRecord }
+    let term = folded_text(needle)?
+    let base = projected_prefix(ix)?
+    let grams = trigrams(term)
+    let p = if grams.len() > 0 { gram_prefix(ix, grams.items_view()[0])? } else { base.clone() }
+    let ids: Vec<u64> = []
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(p, { k, data =>
+        if k.len() != p.len() + 8 || (grams.len() > 0 && !data.is_empty()) {
+            fault = .Some(.Corrupt)
+        } else if ids.len() == max_candidates { fault = .Some(.TooLarge) }
+        else { ids.push(std.bytes.load_u64_be(k, p.len())) }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    let hits: Vec<u64> = []
+    for id in ids {
+        let key = base.clone()
+        key.push_u64_be(id)
+        let .Some(data) = db.raw.get(key)? else { fail Error.Corrupt }
+        let raw = vertex_field_json(data, id, options.text_field)?
+        if raw is .Some(value) {
+            let .String(s) = typed_value(value, .String)? else { fail Error.Corrupt }
+            if folded_text(s)?.contains(term) { hits.push(id) }
+        } else if grams.len() > 0 { fail Error.Corrupt }
+    }
+    group_ids(move hits)
+}

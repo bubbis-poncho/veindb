@@ -1,0 +1,206 @@
+"""Standard-library Python bindings to libvein.so with v1 calls and v2 sessions."""
+import ctypes as c
+import json
+
+
+class Error(RuntimeError):
+    def __init__(self, status):
+        super().__init__(f"VeinDB status {status}")
+        self.status = status
+
+
+def _check(status):
+    if status <= 0:
+        raise Error(status)
+    return status
+
+
+class Store:
+    def __init__(self, library, path):
+        self.lib = c.CDLL(str(library))
+        self.path = str(path).encode("utf-8")
+        span = [c.c_char_p, c.c_size_t]
+        out = [c.c_void_p, c.c_size_t]
+        for op, args in {
+            "version": [],
+            "create": span,
+            "batch": span * 2,
+            "get": span + [c.c_uint64] + out,
+            "query": span * 3 + out,
+            "query_many": span * 3 + out,
+        }.items():
+            if op == "query_many" and not hasattr(self.lib, "vein_v1_query_many"):
+                continue
+            f = getattr(self.lib, f"vein_v1_{op}")
+            f.argtypes = args
+            f.restype = c.c_uint32 if op == "version" else c.c_int64
+        if self.lib.vein_v1_version() != 1:
+            raise RuntimeError("unsupported VeinDB ABI")
+
+    def create(self):
+        _check(self.lib.vein_v1_create(self.path, len(self.path)))
+
+    def batch(self, *, vertices=(), edges=(), unlinks=()):
+        payload = json.dumps(dict(vertices=vertices, edges=edges, unlinks=unlinks),
+                             allow_nan=False).encode()
+        _check(self.lib.vein_v1_batch(self.path, len(self.path), payload, len(payload)))
+
+    def _read(self, fn, *args, capacity=512):
+        buf = c.create_string_buffer(capacity)
+        for _ in range(4):
+            n = _check(fn(self.path, len(self.path), *args, buf, len(buf)))
+            if n <= len(buf):
+                return json.loads(buf.raw[:n])
+            if n > 128 * 1024 * 1024:
+                raise Error(-12)
+            buf = c.create_string_buffer(n)
+        raise Error(-13)
+
+    def get(self, vertex_id):
+        if type(vertex_id) is not int or not 0 <= vertex_id < 2**64:
+            raise ValueError("vertex_id must be an unsigned 64-bit integer")
+        return self._read(self.lib.vein_v1_get, vertex_id)
+
+    def query(self, sql, args=()):
+        stmt = sql.encode()
+        bindings = json.dumps(args, allow_nan=False).encode()
+        return self._read(self.lib.vein_v1_query, stmt, len(stmt), bindings, len(bindings))
+
+    def query_many(self, sql, arg_sets):
+        """Use one mapped read and one prepared SELECT per attempt."""
+        stmt = sql.encode()
+        bindings = json.dumps(arg_sets, allow_nan=False).encode()
+        return self._read(self.lib.vein_v1_query_many, stmt, len(stmt), bindings, len(bindings),
+                          capacity=max(512, 64 * min(4096, len(arg_sets))))
+
+    def connect(self):
+        """Open a persistent writer. Use as a context manager."""
+        span = [c.c_char_p, c.c_size_t]
+        self.lib.vein_v2_open.argtypes = span
+        self.lib.vein_v2_open.restype = c.c_int64
+        self.lib.vein_v2_call.argtypes = [c.c_uint64] * 3 + span * 2 + [c.c_void_p, c.c_size_t]
+        self.lib.vein_v2_call.restype = c.c_int64
+        return Session(self.lib, _check(self.lib.vein_v2_open(self.path, len(self.path))))
+
+
+class Session:
+    """One writer or immutable reader. Give each optimistic client its own transaction."""
+
+    def __init__(self, library, token):
+        import threading
+        self.lib, self.token = library, token
+        self.lock = threading.RLock()
+        self.generation = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        with self.lock:
+            if self.token:
+                try:
+                    self._call(3)
+                finally:
+                    self.token = 0
+
+    def _call(self, op, arg=0, data=b"", params=b""):
+        if type(arg) is not int or not 0 <= arg < 2**64:
+            raise ValueError("expected an unsigned 64-bit integer")
+        with self.lock:
+            if not self.token:
+                raise Error(-1)
+            out = c.create_string_buffer(512)
+            n = _check(self.lib.vein_v2_call(self.token, op, arg, data, len(data),
+                                               params, len(params), out, len(out)))
+            if op not in (8, 9, 11, 15):
+                return n
+            if n > len(out):
+                out = c.create_string_buffer(n)
+                copied = _check(self.lib.vein_v2_call(self.token, 13, 0, None, 0, None, 0, out, n))
+                if copied != n:
+                    raise Error(-13)
+            return json.loads(out.raw[:n])
+
+    def snapshot(self):
+        return Session(self.lib, self._call(12))
+
+    def reserve_writes(self, size):
+        """Reserve WAL bytes on an idle writer before starting transactions."""
+        self._call(19, size)
+
+    def optimistic(self):
+        """Begin a pinned point transaction. Uncommitted work rolls back on scope exit."""
+        return Optimistic(self, self._call(14))
+
+    def begin(self):
+        self._call(4)
+
+    def stage(self, *, vertices=(), edges=(), unlinks=()):
+        payload = json.dumps(dict(vertices=vertices, edges=edges, unlinks=unlinks),
+                             allow_nan=False).encode()
+        self._call(5, data=payload)
+
+    def commit(self):
+        self._call(6)
+
+    def rollback(self):
+        self._call(7)
+
+    def get(self, vertex_id):
+        return self._call(8, vertex_id)
+
+    def query(self, sql, args=()):
+        return self._call(9, data=sql.encode(), params=json.dumps(args, allow_nan=False).encode())
+
+    def rows(self, sql, args=(), page_size=256):
+        """Iterate in ascending ID order. Each connection supports one cursor."""
+        if type(page_size) is not int or not 1 <= page_size <= 10000:
+            raise ValueError("page_size must be between 1 and 10000")
+        with self.lock:
+            self._call(10, data=sql.encode(), params=json.dumps(args, allow_nan=False).encode())
+            self.generation += 1
+            cursor = self.generation
+        while True:
+            with self.lock:
+                if self.generation != cursor:
+                    raise Error(-13)
+                rows = self._call(11, page_size)["rows"]
+            yield from rows
+            if len(rows) < page_size:
+                break
+
+
+class Optimistic:
+    """One client's point reads and writes. The session serializes publication."""
+
+    def __init__(self, owner, token):
+        self.owner = owner
+        self.token = token
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.token and self.owner.token:
+            self.rollback()
+
+    def get(self, vertex_id):
+        if type(vertex_id) is not int or not 0 <= vertex_id < 2**64:
+            raise ValueError("vertex_id must be an unsigned 64-bit integer")
+        return self.owner._call(15, self.token, str(vertex_id).encode())
+
+    def stage(self, *, vertices=(), edges=(), unlinks=()):
+        payload = json.dumps(dict(vertices=vertices, edges=edges, unlinks=unlinks),
+                             allow_nan=False).encode()
+        self.owner._call(16, self.token, payload)
+
+    def commit(self):
+        self.owner._call(17, self.token)
+        self.token = 0
+
+    def rollback(self):
+        self.owner._call(18, self.token)
+        self.token = 0

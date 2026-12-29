@@ -1,0 +1,85 @@
+namespace vein
+
+// Preserve the original field order and exact byte representation of B03
+// and D03. In particular a historical D03 authenticates the rebuilt B03.
+@derive(std.Json)
+priv struct Change03 {
+    pub revision: u64,
+    pub batch: Batch,
+    pub removed: Option<u64>,
+    pub schema: Option<Catalog>,
+}
+
+@derive(std.Json)
+priv struct Reference03 {
+    pub name: str,
+    pub base: u64,
+    pub writable: bool,
+    pub delta: Batch,
+}
+
+@derive(std.Json)
+priv struct Archive03 {
+    pub events: Vec<Change03> = [],
+    pub marks: Vec<Reference03> = [],
+}
+
+@derive(std.Json)
+priv struct Delta03 {
+    pub floor: u64,
+    pub revision: u64,
+    pub base: u64,
+    pub result: u64,
+    pub events: Vec<Change03>,
+    pub marks: Vec<Reference03>,
+}
+
+priv fn legacy_mark(mark: Reference) -> Reference03 {
+    Reference03 {
+        name: mark.name.clone(), base: mark.base, writable: mark.writable, delta: mark.delta.clone(),
+    }
+}
+
+priv fn legacy_event(event: Change) -> Change03 {
+    Change03 {
+        revision: event.revision, batch: event.batch.clone(),
+        removed: event.removed, schema: event.schema.clone(),
+    }
+}
+
+priv fn legacy_archive(events: Vec<Change>, marks: Vec<Reference>) -> Archive03 {
+    let saved = Archive03 {}
+    for event in events { saved.events.push(legacy_event(event)) }
+    for mark in marks { saved.marks.push(legacy_mark(mark)) }
+    saved
+}
+
+priv fn needs_extension(events: Vec<Change>, marks: Vec<Reference>) -> bool {
+    for event in events { if event.merge_deletes.is_some() { return true } }
+    for mark in marks { if extended(mark) { return true } }
+    false
+}
+
+priv fn delta_payload(delta: DeltaArchive, newer: bool) -> str {
+    if newer { return std.json.encode(delta) }
+    let old = legacy_archive(delta.events, delta.marks)
+    std.json.encode(Delta03 {
+        floor: delta.floor, revision: delta.revision, base: delta.base, result: delta.result,
+        events: old.events, marks: old.marks,
+    })
+}
+
+// A distinct prefix prevents an older reader from silently interpreting
+// extended branch state as an ordinary upsert-only reference or event.
+priv fn encode_reference(mark: Reference) -> str {
+    if !extended(mark) { return std.json.encode(legacy_mark(mark)) }
+    "EH04${std.json.encode(mark)}"
+}
+
+priv fn decode_reference(text: str) -> Reference fails { Error } {
+    let newer = text.starts_with("EH04")
+    let start: u64 = if newer { 4 } else { 0 }
+    let mark = std.json.decode<Reference>(text[start..]) catch { _ => fail Error.Corrupt }
+    if extended(mark) != newer || (newer && !mark.writable) { fail .Corrupt }
+    mark
+}

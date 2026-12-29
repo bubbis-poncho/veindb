@@ -1,0 +1,37 @@
+namespace web_explorer
+
+test "web explorer routes handle SQL, Cypher, Spatial+Interval, Hybrid SQL, and CoW branches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-web-explorer")?
+        defer { tmp.close() ?? () }
+        let db = init_atlas(std.path.join(tmp.path(), "atlas"))?
+        {
+            errdefer db.close_quiet()
+
+            // GET / returns embedded dark-mode HTML
+            let (s0, ct0, html) = handle_http_route(mut db, "GET", "/", "")?
+            assert s0 == 200 && ct0.contains("text/html") && html.contains("Vein<span>DB</span>")
+
+            // GET /api/overview
+            let (s1, _, ov) = handle_http_route(mut db, "GET", "/api/overview", "")?
+            assert s1 == 200 && ov.contains("\"vertices\":12")
+
+            // POST /api/query (Cypher MATCH + Historical AS OF)
+            let (s2, _, cy) = handle_http_route(mut db, "POST", "/api/query", r#"{"sql":"MATCH (p:Project)-[:Uses]->(t:Tech) RETURN p.name, t.name LIMIT 5"}"#)?
+            assert s2 == 200 && cy.contains("VeinDB")
+
+            // POST /api/spatial (2D R-tree + Interval bitmap intersection)
+            let (s3, _, sp) = handle_http_route(mut db, "POST", "/api/spatial", r#"{"min_x":0,"min_y":0,"max_x":6,"max_y":6,"start":2024,"end":2027}"#)?
+            assert s3 == 200 && sp.contains("VeinDB") && !sp.contains("AtlasSQL")
+
+            // POST /api/hybrid (BM25 + HNSW + Graph Distance)
+            let (s4, _, hy) = handle_http_route(mut db, "POST", "/api/hybrid", r#"{"text":"embedded"}"#)?
+            assert s4 == 200 && hy.contains("VeinDB")
+
+            // POST /api/branch (discard leaves live stars at 420)
+            let (s5, _, br) = handle_http_route(mut db, "POST", "/api/branch", r#"{"branch":"test_b","stars":999,"merge":false}"#)?
+            assert s5 == 200 && br.contains("\"diff_vertices\":1") && br.contains("\"live_veindb_stars\":420")
+        }
+        db.close()?
+    }
+}

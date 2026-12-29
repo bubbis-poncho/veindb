@@ -1,0 +1,142 @@
+namespace vein
+
+/// Scalar keys are ordered by type then value. Missing and null values are sparse.
+@derive(std.Json, std.Eq)
+pub struct Index {
+    pub name: str,
+    pub kind: str,
+    pub fields: Vec<str>,
+    pub unique: bool = false,
+    pub where_true: str = "",
+    pub include: Vec<str> = [],
+    pub full_text: bool = false,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Column {
+    pub kind: str,
+    pub field: str,
+    pub datatype: str,
+    pub required: bool = false,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Catalog {
+    pub version: u64 = 0,
+    pub columns: Vec<Column> = [],
+    pub indexes: Vec<Index> = [],
+}
+
+pub fn Database.catalog(mut db: Database) -> Catalog needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(data) = db.raw.get(b"C")? else { return Catalog {} }
+    decode_catalog(data)?
+}
+
+priv fn decode_catalog(data: [u8]) -> Catalog fails { Error } {
+    let text = std.text.from_utf8_slice(data) catch { _ => fail Error.Corrupt }
+    std.json.decode<Catalog>(text) catch { _ => fail Error.Corrupt }
+}
+
+priv fn check_catalog(c: Catalog) fails { Error } {
+    if c.version == 0 && (!c.columns.is_empty() || !c.indexes.is_empty()) { fail .InvalidRecord }
+    let seen: Set<str> = Set.new()
+    let types: Vec<str> = ["int", "uint", "float", "text", "bool", "array", "object", "decimal", "timestamp", "uuid", "bytes", "vector"]
+    for col in c.columns {
+        if col.kind.is_empty() || col.field.is_empty() || !types.contains(col.datatype) { fail .InvalidRecord }
+        if !seen.insert("${col.kind.len()}:${col.kind}${col.field}") { fail .Duplicate }
+    }
+    let names: Set<str> = Set.new()
+    for ix in c.indexes {
+        if ix.name.is_empty() || ix.name.len() > 1024 || ix.kind.is_empty() || ix.fields.is_empty() {
+            fail .InvalidRecord
+        }
+        if ix.full_text && (ix.fields.len() != 1 || ix.unique || !ix.include.is_empty() || !ix.where_true.is_empty()) {
+            fail .InvalidRecord
+        }
+        if !names.insert(ix.name.clone()) { fail .Duplicate }
+        if ix.projected() {
+            check_projection(ix)?
+            continue
+        }
+        let fields: Set<str> = Set.new()
+        for field in ix.fields {
+            if field.is_empty() || !fields.insert(field.clone()) { fail .InvalidRecord }
+        }
+        for field in ix.include {
+            if field.is_empty() || !fields.insert(field.clone()) { fail .InvalidRecord }
+        }
+    }
+}
+
+priv fn property_json(props: str, field: str) -> Option<str> fails { Error } {
+    let root = std.json.Cursor.new(props)
+    let opt = root.get_field(field) catch { _ => fail Error.InvalidRecord }
+    let .Some(val) = opt else { return .None }
+    let data = val.raw() catch { _ => fail Error.InvalidRecord }
+    .Some(std.text.from_utf8_slice(data) catch { _ => fail Error.InvalidRecord })
+}
+
+priv fn validate_columns(c: Catalog, v: Vertex) fails { Error } {
+    for col in c.columns {
+        if col.kind != v.kind { continue }
+        let raw = property_json(v.props, col.field)? ?? "null"
+        if raw == "null" {
+            if col.required { fail .InvalidRecord }
+            continue
+        }
+        let valid = match col.datatype {
+            "text" => (try std.json.decode<str>(raw)).is_ok()
+            "int" => (try std.json.decode<i64>(raw)).is_ok()
+            "uint" => (try std.json.decode<u64>(raw)).is_ok()
+            "float" => (try typed_value(raw, .Float)).is_ok()
+            "decimal" => (try typed_value(raw, .Decimal)).is_ok()
+            "timestamp" => (try typed_value(raw, .Timestamp)).is_ok()
+            "uuid" => (try typed_value(raw, .Uuid)).is_ok()
+            "bytes" => (try typed_value(raw, .Bytes)).is_ok()
+            "vector" => (try typed_value(raw, .Vector)).is_ok()
+            "bool" => raw == "true" || raw == "false"
+            "array" => raw.starts_with("[")
+            "object" => raw.starts_with("{")
+            _ => false
+        }
+        if !valid { fail .InvalidRecord }
+    }
+}
+
+/// A schema change validates all existing rows and publishes the rebuilt
+/// indexes, catalog and change event in one stable batch.
+pub fn Database.migrate(mut db: Database, next: Catalog)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let current = db.catalog()?
+    if current.version == std.u64.MAX || next.version != current.version + 1 { fail Error.InvalidRecord }
+    check_catalog(next)?
+    let batch = kv.WriteBatch.new()
+    let _ = db.raw.scan_prefix_each(b"X", { k, _ => batch.delete(k) })?
+    let seen: Set<Vec<u8>> = Set.new()
+    let totals: Map<str, Corpus> = Map.new()
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, data =>
+        let outcome = try rebuild_row(next, k, data, mut batch, mut seen, mut totals)
+        if outcome is .Err(e) { fault = .Some(e) }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    stage_corpora(mut db, mut batch, next, totals, Map.new(), true)?
+    batch.put(b"C", std.json.encode(next))
+    record_change(mut db, mut batch, Change { schema: .Some(next.clone()) })?
+    db.raw.write_batch(batch)?
+}
+
+priv fn rebuild_row(c: Catalog, k: [u8], data: [u8], mut batch: kv.WriteBatch, mut seen: Set<Vec<u8>>,
+    mut totals: Map<str, Corpus>)
+    fails { Error } {
+    if k.len() != 9 { fail Error.Corrupt }
+    let row = decode_vertex(data, std.bytes.load_u64_be(k, 1))?
+    validate_columns(c, row)?
+    for ix in c.indexes {
+        for entry in index_entries(ix, row, mut totals)? {
+            batch.put(entry.key, entry.value)
+            if ix.unique && !seen.insert(entry.key.clone()) { fail .Duplicate }
+        }
+    }
+}

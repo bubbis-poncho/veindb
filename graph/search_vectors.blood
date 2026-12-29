@@ -1,0 +1,189 @@
+namespace vein
+
+@derive(std.Eq, Copy, std.Json)
+pub enum VectorStorage { Flat, Packed, Hnsw, HnswPacked }
+
+priv fn linked(mode: VectorStorage) -> bool { mode == .Hnsw || mode == .HnswPacked }
+
+priv struct VectorNode {
+    retired: bool = false,
+    slot: u64,
+    full: Vec<f64> = [],
+    packed: Vec<u8> = [],
+    gain: f64 = 0.0,
+    links: Vec<Vec<u64>> = [],
+}
+
+priv struct VectorGraph {
+    retired: u64 = 0,
+    recent: u64 = 0,
+    nodes: Vec<VectorNode> = [],
+    entry: u64 = 0,
+}
+
+priv fn unit_vector(vector: Vec<f64>) -> Vec<f64> fails { Error } {
+    // Scale before squaring to avoid overflow on finite inputs.
+    let scale: f64 = 0.0
+    for v in vector {
+        if !v.is_finite() { fail Error.InvalidRecord }
+        if v.abs() > scale { scale = v.abs() }
+    }
+    if scale == 0.0 { fail Error.InvalidRecord }
+    let out: Vec<f64> = Vec.with_capacity(vector.len())
+    let sq: f64 = 0.0
+    for v in vector {
+        let scaled = v / scale
+        out.push(scaled)
+        sq += scaled * scaled
+    }
+    let norm = sq.sqrt()
+    for i in 0..out.len() { out[i] = out[i] / norm }
+    out
+}
+
+priv fn pack_vector(mut node: VectorNode, unit: Vec<f64>) {
+    let peak: f64 = 0.0
+    for x in unit { if x.abs() > peak { peak = x.abs() } }
+    let sq: f64 = 0.0
+    for x in unit {
+        let level = std.f64.round(x / peak * 127.0)
+        node.packed.push((level + 128.0).to_u8())
+        sq += level * level
+    }
+    node.gain = 1.0 / sq.sqrt()
+}
+
+priv fn component(node: VectorNode, i: u64) -> f64 {
+    if node.full.is_empty() { return (node.packed[i].to_f64() - 128.0) * node.gain }
+    node.full[i]
+}
+
+priv fn cosine(node: VectorNode, query: Vec<f64>) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..query.len() { sum += component(node, i) * query[i] }
+    std.num.clamp<f64>(sum, -1.0, 1.0)
+}
+
+@derive(Copy)
+priv struct Neighbor { idx: u64, score: f64 }
+
+priv fn better(a: Neighbor, b: Neighbor) -> bool {
+    a.score > b.score || (a.score == b.score && a.idx < b.idx)
+}
+
+priv fn insert_nearest(mut list: Vec<Neighbor>, n: Neighbor, limit: u64) -> bool {
+    let size = list.len()
+    if size == limit && !better(n, list[size - 1]) { return false }
+    if size < limit { list.push(n) }
+    let i = list.len() - 1
+    while i > 0 && better(n, list[i - 1]) {
+        list[i] = list[i - 1]
+        i -= 1
+    }
+    list[i] = n
+    true
+}
+
+// Greedy descent on upper layers, bounded best-first expansion on layer zero.
+// Two queues: the best ef nodes discovered, and the candidates left to explore.
+priv fn search_layer(g: VectorGraph, query: Vec<f64>, start: u64, layer: u64, ef: u64) -> Vec<Neighbor> {
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(start)
+    let seed = Neighbor { idx: start, score: cosine(g.nodes[start], query) }
+    let nearest: Vec<Neighbor> = [seed]
+    let pending: Vec<Neighbor> = [seed]
+    while !pending.is_empty() {
+        let best: u64 = 0
+        for i in 1..pending.len() {
+            if better(pending[i], pending[best]) { best = i }
+        }
+        let current = pending[best]
+        if nearest.len() == ef && better(nearest[ef - 1], current) { break }
+        let tail = pending.pop() ?? seed
+        if best < pending.len() { pending[best] = tail }
+        for j in g.nodes[current.idx].links[layer] {
+            if !seen.insert(j) { continue }
+            let candidate = Neighbor { idx: j, score: cosine(g.nodes[j], query) }
+            if insert_nearest(mut nearest, candidate, ef) { pending.push(candidate) }
+        }
+    }
+    nearest
+}
+
+priv fn find_neighbors(g: VectorGraph, query: Vec<f64>, ef: u64) -> Vec<Neighbor> {
+    if g.nodes.len() == g.recent { return [] }
+    let entry = g.entry
+    let layer = g.nodes[entry].links.len() - 1
+    while layer > 0 {
+        entry = search_layer(g, query, entry, layer, 1)[0].idx
+        layer -= 1
+    }
+    search_layer(g, query, entry, 0, ef)
+}
+
+priv fn height(id: u64) -> u64 {
+    let input = std.bytes.Bytes.new()
+    input.push_u64_be(id)
+    let bits = std.hash.xxh64(input, 41)
+    let levels: u64 = 1
+    while levels < 12 && (bits & 7) == 0 {
+        levels += 1
+        bits = bits >> 3
+    }
+    levels
+}
+
+priv fn prune_links(mut g: VectorGraph, from: u64, layer: u64, dims: u64) {
+    if g.nodes[from].links[layer].len() <= 8 { return }
+    let best: Vec<Neighbor> = []
+    for dst in g.nodes[from].links[layer] {
+        let score: f64 = 0.0
+        for i in 0..dims {
+            score += component(g.nodes[from], i) * component(g.nodes[dst], i)
+        }
+        let _ = insert_nearest(mut best, Neighbor { idx: dst, score }, 8)
+    }
+    g.nodes[from].links[layer].clear()
+    for n in best { g.nodes[from].links[layer].push(n.idx) }
+}
+
+priv fn append_vector(mut g: VectorGraph, mode: VectorStorage, slot: u64,
+    id: u64, vector: Vec<f64>) fails { Error } {
+    append_unit(mut g, mode, slot, id, unit_vector(vector)?)
+}
+
+priv fn append_unit(mut g: VectorGraph, mode: VectorStorage, slot: u64,
+    id: u64, move unit: Vec<f64>) {
+    let dimensions = unit.len()
+    let node = VectorNode { slot }
+    let index = g.nodes.len()
+    let levels = if linked(mode) { height(id) } else { 0 }
+    for _i in 0..levels { node.links.push([]) }
+    let previous = if index > 0 { g.nodes[g.entry].links.len() } else { 0 }
+    if index > 0 && levels > 0 {
+        let entry = g.entry
+        let layer = previous
+        while layer > 0 {
+            layer -= 1
+            let ef: u64 = if layer >= levels { 1 } else { 32 }
+            let candidates = search_layer(g, unit, entry, layer, ef)
+            entry = candidates[0].idx
+            if layer >= levels { continue }
+            for n in candidates {
+                node.links[layer].push(n.idx)
+                if node.links[layer].len() == 8 { break }
+            }
+        }
+    }
+    if mode == .Packed || mode == .HnswPacked { pack_vector(mut node, unit) }
+    else { node.full = move unit }
+    g.nodes.push(node)
+    if levels > previous { g.entry = index }
+    for layer in 0..levels {
+        let back = g.nodes[index].links[layer].clone()
+        for other in back {
+            g.nodes[other].links[layer].push(index)
+            prune_links(mut g, other, layer, dimensions)
+        }
+    }
+}

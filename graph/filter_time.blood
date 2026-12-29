@@ -1,0 +1,102 @@
+namespace vein
+
+@derive(Copy)
+priv struct IntervalEntry {
+    id: u64,
+    start: i64,
+    stop: i64,
+    max_stop: i64,
+}
+
+pub struct IntervalIndex {
+    priv instance: u64,
+    priv generation: u64,
+    priv source: Index = Index { name: "", kind: "", fields: [] },
+    priv overlay: Map<u64, Option<IntervalEntry>> = Map.new(),
+    priv entries: Vec<IntervalEntry> = [],
+}
+
+pub fn IntervalIndex.revision(index: IntervalIndex) -> u64 { index.generation }
+
+priv fn interval_endpoint(props: str, field: str) -> Option<i64> fails { Error } {
+    let .Some(raw) = property_json(props, field)? else { return .None }
+    if raw == "null" { return .None }
+    let .Timestamp(value) = typed_value(raw, .Timestamp)? else { fail Error.InvalidRecord }
+    .Some(value)
+}
+
+priv fn index_interval(mut index: IntervalIndex, kind: str, start_field: str, end_field: str,
+    id: u64, bytes: [u8]) fails { Error } {
+    let v = decode_vertex(bytes, id)?
+    if v.kind != kind { return }
+    let a = interval_endpoint(v.props, start_field)?
+    let b = interval_endpoint(v.props, end_field)?
+    if a.is_none() && b.is_none() { return }
+    let .Some(start) = a else { fail Error.InvalidRecord }
+    let .Some(stop) = b else { fail Error.InvalidRecord }
+    if start >= stop { fail Error.InvalidRecord }
+    index.entries.push(IntervalEntry { id, start, stop, max_stop: stop })
+}
+
+/// Half-open intervals with signed epoch microsecond endpoints.
+pub fn Database.interval_index(mut db: Database, kind: str, start_field: str, end_field: str)
+    -> IntervalIndex needs { std.sys.Fs } fails { Error, kv.Error } {
+    if kind.is_empty() || start_field.is_empty() || end_field.is_empty() || start_field == end_field {
+        fail Error.InvalidRecord
+    }
+    let index = IntervalIndex { instance: db.instance, generation: db.revision()?,
+        source: Index.interval("", kind, IntervalFields { begin: start_field.clone(), end: end_field.clone() }) }
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, data =>
+        if k.len() != 9 { fault = .Some(.Corrupt) }
+        else {
+            let id = std.bytes.load_u64_be(k, 1)
+            if (try index_interval(mut index, kind, start_field, end_field, id, data)) is .Err(e) {
+                fault = .Some(e)
+            }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    pack_intervals(mut index)
+    index
+}
+
+priv fn pack_intervals(mut index: IntervalIndex) {
+    index.entries.sort_by { a, b =>
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal }
+    }
+    let high = std.i64.MIN
+    for i in 0..index.entries.len() {
+        if index.entries[i].stop > high { high = index.entries[i].stop }
+        index.entries[i].max_stop = high
+    }
+}
+
+pub fn IntervalIndex.overlap(index: IntervalIndex, begin: i64, end: i64) -> Roaring fails { Error } {
+    if begin >= end { fail Error.InvalidRecord }
+    let lo: u64 = 0
+    let hi = index.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if index.entries[mid].start < end { lo = mid + 1 } else { hi = mid }
+    }
+    let hits: Vec<u64> = []
+    while lo > 0 {
+        lo -= 1
+        if index.entries[lo].max_stop <= begin { break }
+        if !index.overlay.contains(index.entries[lo].id) && index.entries[lo].stop > begin { hits.push(index.entries[lo].id) }
+    }
+    index.overlay.for_each { _, value =>
+        if value is .Some(row) {
+            if row.start < end && row.stop > begin { hits.push(row.id) }
+        }
+    }
+    group_ids(move hits)
+}
+
+pub fn Database.interval_current(mut db: Database, index: IntervalIndex, begin: i64, end: i64)
+    -> Roaring needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != index.instance || db.revision()? != index.generation { fail Error.InvalidRecord }
+    index.overlap(begin, end)?
+}

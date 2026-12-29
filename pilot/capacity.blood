@@ -1,0 +1,87 @@
+namespace pilot
+
+/// Bounded transactions fill a data set larger than the caller's address
+/// space limit. Read it again after close through the streaming column path.
+priv fn capacity(path: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let count: u64 = 16384
+    let size: u64 = 8192
+    let text = ""
+    for i in 0..size { text.push(if i % 2 == 0 { "u" } else { "v" }) }
+    let db = vein.Database.create(path)?
+    {
+        errdefer db.close_quiet()
+        for i in 0..count / 32 {
+            let changes = vein.Batch {}
+            for j in 0..32 {
+                let id = i * 32 + j
+                changes.vertices.push(vein.Vertex {
+                    id, kind: "Row", props: "{\"value\":$id,\"padding\":\"$text\"}",
+                })
+            }
+            db.commit(changes)?
+        }
+        db.flush()?
+    }
+    db.close()?
+    let replica = "$path-copy"
+    let reader = vein.Database.open(path)?
+    {
+        errdefer reader.close_quiet()
+        let cursor = reader.scrub()?
+        let pages: u64 = 0
+        let peak: u64 = 0
+        let budget = vein.ScrubBudget { max_keys: 128, max_bytes: 1048576 }
+        while !cursor.done() {
+            let page = reader.scrub_page(mut cursor, budget)?
+            if page.keys > budget.max_keys || page.bytes > budget.max_bytes { fail Failure.WrongResult }
+            peak = std.num.max(peak, page.bytes)
+            pages += 1
+        }
+        let totals = cursor.counts()
+        if totals.vertices != count || totals.edges != 0 || cursor.keys() != count + 515 {
+            fail Failure.WrongResult
+        }
+        std.sys.Stdio.write_out("scrub_pages=$pages scrub_keys=${cursor.keys()} max_page_bytes=$peak\n")?
+        let next = count
+        let sort = reader.spill_each("$path-sort", "SELECT id,padding FROM Row ORDER BY value DESC", [],
+            vein.SpillBudget { max_page_rows: 32, max_page_bytes: 1048576 },
+            { _ => false }, { row =>
+                if next == 0 || row[0] != .UInt(next - 1) { false }
+                else if row[1] is .Text(value) {
+                    if value != text { false }
+                    else {
+                        next -= 1
+                        true
+                    }
+                } else { false }
+            }) catch {
+                vein.QueryCancelled { .. } => fail Failure.WrongResult
+                e => fail e
+            }
+        if next != 0 || sort.stats.stopped || sort.stats.returned != count ||
+            sort.written_bytes < size * count || std.sys.Fs.exists("$path-sort")? { fail Failure.WrongResult }
+        std.sys.Stdio.write_out("sort_rows=$count sort_bytes=${sort.written_bytes} page_rows=32 verified=descending\n")?
+        if reader.copy_to(replica, budget)? != totals { fail Failure.WrongResult }
+        let cache = vein.ColumnCache.new()
+        let query = vein.ColumnQuery { kind: "Row", measure: "value", mode: .Streaming }
+        let answer = reader.analyze_int(mut cache, query, vein.ColumnBudget { batch_rows: 128, cache_bytes: 0 })?
+        if answer.count != count || answer.sum != (count * (count - 1) / 2).to_i64() {
+            fail Failure.WrongResult
+        }
+        std.sys.Stdio.write_out("rows=$count payload_bytes=${size * count} sum=${answer.sum} batches=${answer.batches}\n")?
+    }
+    reader.close()?
+    let restored = vein.Database.open(replica)?
+    {
+        errdefer restored.close_quiet()
+        let cache = vein.ColumnCache.new()
+        let query = vein.ColumnQuery { kind: "Row", measure: "value", mode: .Streaming }
+        let answer = restored.analyze_int(mut cache, query, vein.ColumnBudget { batch_rows: 128, cache_bytes: 0 })?
+        if answer.count != count || answer.sum != (count * (count - 1) / 2).to_i64() {
+            fail Failure.WrongResult
+        }
+        std.sys.Stdio.write_out("copy_rows=$count copy_sum=${answer.sum}\n")?
+    }
+    restored.close()?
+}

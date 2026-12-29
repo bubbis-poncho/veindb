@@ -1,0 +1,149 @@
+namespace vein
+
+priv fn plan_cell(report: HybridRows, label: str) -> SqlValue fails { Error } {
+    if report.rows.len() != 1 || report.rows[0].len() != report.columns.len() { fail .Corrupt }
+    for i in 0..report.columns.len() {
+        if report.columns[i] == label {
+            let .Scalar(value) = report.rows[0][i] else { fail Error.Corrupt }
+            return value.clone()
+        }
+    }
+    fail Error.Corrupt
+}
+
+priv fn planned_hybrid(prefix: str) -> HybridSql fails { Error } {
+    let source = prefix.clone()
+    source.push(example_hybrid_sql())
+    HybridSql.prepare(source)?
+}
+
+test "hybrid EXPLAIN plans without executing and ANALYZE observes the actual prepared SELECT" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hybrid-report")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let index = hybrid_fixture(mut db)?
+        let args = hybrid_example_args()
+        let budget = QueryBudget {}
+        let plain = planned_hybrid("explain ")?
+        let analyze = planned_hybrid("EXPLAIN ANALYZE ")?
+        assert plain.parameters() == analyze.parameters()
+        let report = db.hybrid_sql(index, plain, args, QueryBudget { max_examined: 0 })?
+        assert plan_cell(report, "executed")? == .Bool(false)
+        assert plan_cell(report, "route")? == .Text("Text")
+        assert plan_cell(report, "estimated_candidates")? == .UInt(6)
+        assert plan_cell(report, "text_estimate")? == .UInt(6)
+        assert plan_cell(report, "vector_count")? == .UInt(6)
+        assert plan_cell(report, "actual_route")? == .Null
+        assert plan_cell(report, "graph_visited")? == .Null
+        assert plan_cell(report, "returned")? == .Null
+        let live = db.hybrid_sql(index, planned_hybrid("")?, args, budget)?
+        let stats = db.hybrid_sql(index, analyze, args, budget)?
+        assert stats.start == live.start && stats.candidates == live.candidates
+        assert plan_cell(stats, "executed")? == .Bool(true)
+        assert plan_cell(stats, "actual_route")? == .Text("Text")
+        assert plan_cell(stats, "graph_visited")? == .UInt(4)
+        assert plan_cell(stats, "related_ids")? == .UInt(2)
+        assert plan_cell(stats, "scalar_examined")? == .UInt(0)
+        assert plan_cell(stats, "input_ids")? == .UInt(5)
+        assert plan_cell(stats, "document_checks")? == .UInt(5)
+        assert plan_cell(stats, "candidates")? == .UInt(2)
+        assert plan_cell(stats, "lexical_matches")? == .UInt(5)
+        assert plan_cell(stats, "cosines")? == .UInt(2)
+        assert plan_cell(stats, "qualified")? == .UInt(1)
+        assert plan_cell(stats, "returned")? == .UInt(live.rows.len())
+        assert plan_cell(stats, "revision")? == .UInt(live.revision)
+        let low: Option<HybridRows> = try db.hybrid_sql(index, analyze, args, QueryBudget { max_bytes: 64 })
+        assert low.is_none()
+        args.values.insert("organisation", .Scalar(.UInt(999)))
+        assert plan_cell(db.hybrid_sql(index, plain, args, budget)?, "executed")? == .Bool(false)
+        let missing: Option<HybridRows> = try db.hybrid_sql(index, analyze, args, budget)
+        assert missing.is_none()
+        args.values.insert("query", .Vector([0.0,0.0]))
+        let invalid: Option<HybridRows> = try db.hybrid_sql(index, plain, args, budget)
+        assert invalid.is_none()
+        db.remove(6, .Restrict)?
+        let stale: Option<HybridRows> = try db.hybrid_sql(index, plain, hybrid_example_args(), budget)
+        assert stale.is_none()
+    }
+    assert (try planned_hybrid("ANALYZE ")).is_err()
+    assert (try planned_hybrid("EXPLAIN EXPLAIN ")).is_err()
+}
+
+test "hybrid EXPLAIN reports scalar and sparse vector alternatives with identical filtered hits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hybrid-report")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let original = hybrid_fixture(mut db)?
+        let args = hybrid_example_args()
+        let budget = QueryBudget {}
+        let analyze = planned_hybrid("EXPLAIN ANALYZE ")?
+        let select = planned_hybrid("")?
+        db.commit(Batch { vertices: [
+            Vertex { id: 20, kind: "documents", props: r#"{"author_id":8,"content":"renewable energy","year":2024}"# },
+            Vertex { id: 21, kind: "documents", props: r#"{"author_id":8,"content":"renewable energy","year":2022}"# },
+        ] })?
+        let sparse = db.search_index(original.options)?
+        let vector = db.hybrid_sql(sparse, analyze, args, budget)?
+        assert plan_cell(vector, "route")? == .Text("Vectors")
+        assert plan_cell(vector, "estimated_candidates")? == .UInt(6)
+        assert plan_cell(vector, "input_ids")? == .UInt(6)
+        assert plan_cell(vector, "candidates")? == .UInt(3)
+        assert plan_cell(vector, "cosines")? == .UInt(2)
+        assert plan_cell(vector, "returned")? == .UInt(1)
+        let expected = db.hybrid_sql(sparse, select, args, budget)?
+        db.migrate(Catalog { version: 1, indexes: [Index { name: "years", kind: "documents", fields: ["year"] }] })?
+        let indexed = db.search_index(original.options)?
+        let scalar = db.hybrid_sql(indexed, analyze, args, budget)?
+        assert plan_cell(scalar, "actual_route")? == .Text("Records")
+        assert plan_cell(scalar, "scalar_index")? == .Text("years")
+        assert plan_cell(scalar, "scalar_examined")? == .UInt(6)
+        assert plan_cell(scalar, "document_checks")? == .UInt(6)
+        assert plan_cell(scalar, "candidates")? == .UInt(4)
+        assert plan_cell(scalar, "cosines")? == .UInt(2)
+        assert plan_cell(scalar, "returned")? == .UInt(1)
+        let result = db.hybrid_sql(indexed, select, args, budget)?
+        let .Scalar(a) = expected.rows[0][0] else { fail Error.Corrupt }
+        let .Scalar(b) = result.rows[0][0] else { fail Error.Corrupt }
+        let .Score(x) = expected.rows[0][3] else { fail Error.Corrupt }
+        let .Score(y) = result.rows[0][3] else { fail Error.Corrupt }
+        assert a == .UInt(2) && a == b && x == y
+    }
+}
+
+test "direct hybrid graph chooses smaller actual neighborhood and respects strict and inclusive thresholds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hybrid-report")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let index = hybrid_fixture(mut db)?
+        let args = hybrid_example_args()
+        args.values.insert("organisation", .Scalar(.UInt(1)))
+        let direct = HybridSql.prepare(r#"EXPLAIN ANALYZE SELECT d.id, hybrid_score(d) AS score
+            FROM documents d JOIN documents a ON d.id = a.id
+            WHERE text_match(d.content, 'energy') AND vector_similarity(d.embedding, $query) >= 0.8
+            AND graph_distance(a, $organisation) <= 1 ORDER BY score DESC LIMIT 1"#)?
+        let graph = db.hybrid_sql(index, direct, args, QueryBudget {})?
+        assert plan_cell(graph, "route")? == .Text("Text")
+        assert plan_cell(graph, "actual_route")? == .Text("Graph")
+        assert plan_cell(graph, "input_ids")? == .UInt(1)
+        assert plan_cell(graph, "cosines")? == .UInt(1)
+        assert plan_cell(graph, "returned")? == .UInt(1)
+        let q = HybridQuery {
+            kind: "documents", min_cosine: 0.8,
+            predicates: [Predicate { field: "id", op: .Eq, value: .UInt(1) }],
+            ranking: SearchQuery { text: "energy", vector: [1.0,0.0], min_cosine: 0.5, strict_cosine: true },
+        }
+        let hit = db.hybrid(index, q, QueryBudget {})?
+        assert hit.start == .Lookup && hit.rows.len() == 1 && hit.rows[0].hit.cosine == 0.8
+        q.ranking.min_cosine = 0.8
+        assert db.hybrid(index, q, QueryBudget {})?.rows.is_empty()
+        q.ranking.strict_cosine = false
+        q.ranking.ids = .Some([])
+        assert db.hybrid(index, q, QueryBudget {})?.rows.is_empty()
+    }
+}

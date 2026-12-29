@@ -1,0 +1,38 @@
+namespace vein
+
+test "typed fields preserve decimal precision, UUID bytes, binary and timestamp" {
+    let kind: FieldType = .Decimal
+    assert std.json.decode<FieldType>(std.json.encode(kind))? == kind
+    let .Decimal(price) = typed_value(r#""123456789012345678.00200""#, .Decimal)? else { fail Error.InvalidRecord }
+    assert price == "123456789012345678.00200"
+    let .Uuid(id) = typed_value(r#""A0010203-0405-0607-0809-0a0b0c0d0eff""#, .Uuid)? else { fail Error.InvalidRecord }
+    assert id[0] == 160 && id[15] == 255
+    let .Bytes(data) = typed_value("[0,1,255]", .Bytes)? else { fail Error.InvalidRecord }
+    assert data.len() == 3 && data[2] == 255
+    let .Timestamp(t) = typed_value("-1", .Timestamp)? else { fail Error.InvalidRecord }
+    assert t == -1
+    let .Vector(vector) = typed_value("[0.5,-1,2.50]", .Vector)? else { fail Error.InvalidRecord }
+    assert vector[2] == 2.5
+}
+
+test "nested field decoding and shape checks" {
+    let .Object(map) = typed_value(r#"{"x":[1,2.00,true,null,{"a":"b"}]}"#, .Object)? else { fail Error.InvalidRecord }
+    let .Some(items) = map.get_view("x") else { fail Error.InvalidRecord }
+    let .Array(xs) = items else { fail Error.InvalidRecord }
+    assert xs.len() == 5
+    assert xs[0] is .Integer(_)
+    assert xs[1] is .Decimal(_)
+    assert xs[2] is .Bool(_)
+    assert xs[3] is .Null
+    assert xs[4] is .Object(_)
+    assert (try typed_value("[]", .Object)).is_err()
+    assert (try typed_value("1 2", .Integer)).is_err()
+    assert (try typed_value("-1", .Unsigned)).is_err()
+    assert (try typed_value("1.2", .Timestamp)).is_err()
+    assert (try typed_value("[256]", .Bytes)).is_err()
+    assert (try typed_value("[1e999]", .Vector)).is_err()
+    assert (try typed_value("[]", .Vector)).is_err()
+    assert (try typed_value(r#""00000000-0000-0000-0000-00000000000G""#, .Uuid)).is_err()
+    assert (try typed_value(r#""1 2""#, .Decimal)).is_err()
+    assert (try typed_value(r#"{"a":1,"a":2}"#, .Object)).is_err()
+}

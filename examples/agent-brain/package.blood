@@ -1,0 +1,9 @@
+Package {
+    name: "agent_brain"
+    entry: "agent_brain.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "vein", caps: [.Fs] }
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
+    ]
+}

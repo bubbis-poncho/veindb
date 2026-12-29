@@ -1,0 +1,183 @@
+namespace vein
+
+// Each chunk stores up to 256 ordered target IDs and an 8-byte checksum
+// covering both the chunk's key and its payload.
+priv const DISK_TARGETS: u64 = 256
+priv const DISK_SCAN_ROWS: u64 = 512
+
+@derive(std.Json, std.Eq)
+priv struct DiskHeader {
+    label: str,
+    incoming: bool,
+    revision: u64,
+    vertices: u64 = 0,
+    edges: u64 = 0,
+    chunks: u64 = 0,
+}
+
+/// Detached, immutable adjacency for one relation and direction. An open
+/// projection has its own linear owner, independent of the source database.
+pub linear struct DiskProjection { priv raw: kv.KvDb, priv header: DiskHeader }
+
+pub fn DiskProjection.label(p: DiskProjection) -> str { p.header.label.clone() }
+pub fn DiskProjection.direction(p: DiskProjection) -> Direction { if p.header.incoming { .In } else { .Out } }
+pub fn DiskProjection.revision(p: DiskProjection) -> u64 { p.header.revision }
+pub fn DiskProjection.counts(p: DiskProjection) -> Counts {
+    Counts { vertices: p.header.vertices, edges: p.header.edges }
+}
+
+pub fn DiskProjection.close(move p: DiskProjection) needs { std.sys.Fs } fails { kv.Error } {
+    let DiskProjection { raw, .. } = move p
+    raw.close()?
+}
+
+pub fn DiskProjection.close_quiet(move p: DiskProjection) needs { std.sys.Fs } {
+    let DiskProjection { raw, .. } = move p
+    raw.close_quiet()
+}
+
+priv fn disk_chunk_key(id: u64, chunk: u64) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.with_capacity(17)
+    key.push_str("P")
+    key.push_u64_be(id)
+    key.push_u64_be(chunk)
+    key
+}
+
+priv fn disk_checksum(key: [u8], data: [u8]) -> u64 {
+    std.hash.xxh64(data, std.hash.xxh64(key, 0))
+}
+
+priv fn disk_degree_entry(mut batch: kv.WriteBatch, id: u64, degree: u64) {
+    let key = vertex_key(id)
+    let data = std.bytes.Bytes.with_capacity(16)
+    data.push_u64_be(degree)
+    let sum = disk_checksum(key, data)
+    data.push_u64_be(sum)
+    batch.put(key, data)
+}
+
+priv fn disk_marker(header: DiskHeader) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_str("EP01")
+    data.push_str(std.json.encode(header))
+    let sum = disk_checksum(b"!", data)
+    data.push_u64_be(sum)
+    data
+}
+
+priv fn disk_read_header(mut raw: kv.KvDb) -> DiskHeader needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(data) = raw.get(b"!")? else { fail Error.WrongFormat }
+    if data.len() < 12 || !std.bytes.eq(data.view_of()[..4], b"EP01") { fail Error.WrongFormat }
+    let end = data.len() - 8
+    if disk_checksum(b"!", data.view_of()[..end]) != std.bytes.load_u64_be(data, end) { fail Error.Corrupt }
+    let text = std.text.from_utf8_slice(data.view_of()[4..end]) catch { _ => fail Error.Corrupt }
+    let h = std.json.decode<DiskHeader>(text) catch { _ => fail Error.Corrupt }
+    if h.label.is_empty() || h.label.len() > 1024 || h.chunks > h.edges ||
+        (h.edges > 0 && (h.vertices == 0 || h.chunks == 0)) { fail Error.Corrupt }
+    let n = raw.count()?
+    if n <= h.vertices || n - h.vertices - 1 != h.chunks { fail Error.Corrupt }
+    h
+}
+
+/// Reject unfinished directories. Verify encountered rows during traversal,
+/// or call verify to check every source and chunk before serving queries.
+pub fn DiskProjection.open(path: str) -> DiskProjection
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(std.path.join(path, "CURRENT"))? { fail Error.MissingStore }
+    let raw = kv.KvDb.open_with(path, config())?
+    errdefer raw.close_quiet()
+    let header = disk_read_header(mut raw)?
+    DiskProjection { raw: move raw, header }
+}
+
+priv fn disk_degree(mut p: DiskProjection, id: u64) -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    let key = vertex_key(id)
+    let .Some(data) = p.raw.get(key)? else { fail Error.Corrupt }
+    if data.len() != 16 || disk_checksum(key, data.view_of()[..8]) != std.bytes.load_u64_be(data, 8) {
+        fail Error.Corrupt
+    }
+    let degree = std.bytes.load_u64_be(data, 0)
+    if degree > p.header.vertices || degree > p.header.edges { fail Error.Corrupt }
+    degree
+}
+
+priv fn disk_neighbors(mut p: DiskProjection, id: u64, degree: u64, visit: (u64) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let remaining = degree
+    let chunk: u64 = 0
+    let last: Option<u64> = .None
+    while remaining > 0 {
+        let n = std.num.min(remaining, DISK_TARGETS)
+        let key = disk_chunk_key(id, chunk)
+        let .Some(data) = p.raw.get(key)? else { fail Error.Corrupt }
+        if data.len() != 8 * n + 8 ||
+            disk_checksum(key, data.view_of()[..8 * n]) != std.bytes.load_u64_be(data, 8 * n) {
+            fail Error.Corrupt
+        }
+        for i in 0..n {
+            let target = std.bytes.load_u64_be(data, i * 8)
+            if last is .Some(before) { if target <= before { fail Error.Corrupt } }
+            last = .Some(target)
+            let _ = disk_degree(mut p, target)?
+            if !visit(target) { return }
+        }
+        remaining -= n
+        chunk += 1
+    }
+}
+
+/// Owned multi-source BFS. Seed order breaks ties, then numeric target order.
+/// Only the result, its visited IDs and one packed chunk are needed for a walk.
+pub fn DiskProjection.walk(mut p: DiskProjection, roots: [u64], depth: u64, limit: u64)
+    -> Walk needs { std.sys.Fs } fails { Error, kv.Error } {
+    if limit == 0 { fail Error.InvalidLimit }
+    let result = Walk {}
+    let seen: Set<u64> = Set.new()
+    for id in roots {
+        if !seen.insert(id) { continue }
+        if !p.raw.contains(vertex_key(id))? { fail Error.MissingVertex }
+        let _ = disk_degree(mut p, id)?
+        if result.rows.len() == limit { fail Error.InvalidLimit }
+        result.rows.push(Visit { id, depth: 0 })
+    }
+    let at: u64 = 0
+    while at < result.rows.len() {
+        let current = result.rows[at]
+        if current.depth == depth { break }
+        let degree = disk_degree(mut p, current.id)?
+        disk_neighbors(mut p, current.id, degree, { target =>
+            if seen.insert(target) {
+                if result.rows.len() == limit { result.truncated = true }
+                else { result.rows.push(Visit { id: target, depth: current.depth + 1 }) }
+            }
+            !result.truncated
+        })?
+        if result.truncated { break }
+        at += 1
+    }
+    result
+}
+
+pub fn DiskProjection.verify(mut p: DiskProjection) -> Counts needs { std.sys.Fs } fails { Error, kv.Error } {
+    let h = disk_read_header(mut p.raw)?
+    if h != p.header { fail Error.Corrupt }
+    let vertices: u64 = 0
+    let edges: u64 = 0
+    let chunks: u64 = 0
+    let cursor = vertex_cursor()
+    loop {
+        let page = disk_key_page(p.raw, mut cursor)?
+        for item in page {
+            let n = disk_degree(mut p, item.id)?
+            if n > h.edges - edges { fail Error.Corrupt }
+            disk_neighbors(mut p, item.id, n, { _ => true })?
+            vertices += 1
+            edges += n
+            if n > 0 { chunks += 1 + (n - 1) / DISK_TARGETS }
+        }
+        if page.len() < DISK_SCAN_ROWS { break }
+    }
+    if vertices != h.vertices || edges != h.edges || chunks != h.chunks { fail Error.Corrupt }
+    p.counts()
+}

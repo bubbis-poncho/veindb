@@ -1,0 +1,246 @@
+namespace vein
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ColumnMode { Adaptive, Rows, Streaming }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ColumnPlan { Rows, Streaming, Build, Cached }
+
+/// Bounds are inclusive at low, exclusive at high. With no filter field
+/// the predicate applies to the measure. Both are top-level JSON keys.
+pub struct ColumnQuery {
+    pub kind: str,
+    pub measure: str,
+    pub filter: str = "",
+    pub low: Option<i64> = .None,
+    pub high: Option<i64> = .None,
+    pub mode: ColumnMode = .Adaptive,
+}
+
+@derive(Copy)
+pub struct ColumnBudget {
+    pub batch_rows: u64 = 512,
+    pub cache_bytes: u64 = 8388608,
+    pub max_record_bytes: u64 = 16777216,
+    pub max_examined: u64 = 10000000,
+    pub promote_rows: u64 = 128,
+}
+
+pub struct ColumnStats {
+    pub plan: ColumnPlan,
+    pub revision: u64,
+    pub examined: u64 = 0,
+    pub row_reads: u64 = 0,
+    pub matched: u64 = 0,
+    pub count: u64 = 0,
+    pub sum: i64 = 0,
+    pub min: Option<i64> = .None,
+    pub max: Option<i64> = .None,
+    pub average: Option<f64> = .None,
+    pub batches: u64 = 0,
+    pub pruned: u64 = 0,
+    pub cache_bytes: u64 = 0,
+}
+
+priv struct ColumnBatch {
+    measures: Vec<i64>,
+    filters: Vec<i64>,
+    valid: Vec<u8>,
+    smallest: i64 = std.i64.MAX,
+    largest: i64 = std.i64.MIN,
+}
+
+pub struct ColumnCache {
+    priv instance: u64 = 0,
+    priv generation: u64 = 0,
+    priv kind: str = "",
+    priv measure: str = "",
+    priv filter: str = "",
+    priv batch_rows: u64 = 0,
+    priv observed: u64 = 0,
+    priv bytes: u64 = 0,
+    priv max_size: u64 = 0,
+    priv pages: Vec<ColumnBatch> = [],
+}
+
+pub fn ColumnCache.new() -> ColumnCache { ColumnCache {} }
+pub fn ColumnCache.clear(mut cache: ColumnCache) { cache = ColumnCache {} }
+pub fn ColumnCache.bytes(cache: ColumnCache) -> u64 { cache.bytes }
+
+priv fn fresh_batch(n: u64) -> ColumnBatch {
+    ColumnBatch {
+        measures: Vec.with_capacity(n),
+        filters: Vec.with_capacity(n),
+        valid: Vec.with_capacity(n),
+    }
+}
+
+priv fn range_hit(query: ColumnQuery, low: i64, high: i64) -> bool {
+    if query.low.is_none() && query.high.is_none() { return true }
+    if low > high { return false }
+    if query.low is .Some(bound) { if high < bound { return false } }
+    if query.high is .Some(bound) { if low >= bound { return false } }
+    true
+}
+
+priv fn aggregate_int(mut stats: ColumnStats, measure: i64, flags: u8) fails { Error } {
+    stats.matched += 1
+    if (flags & 1) == 0 { return }
+    stats.count += 1
+    let next = stats.sum.checked_add(measure) catch { _ => fail Error.TooLarge }
+    stats.sum = next
+    if measure <= (stats.min ?? std.i64.MAX) { stats.min = .Some(measure) }
+    if measure >= (stats.max ?? std.i64.MIN) { stats.max = .Some(measure) }
+}
+
+priv fn evaluate_batch(mut stats: ColumnStats, query: ColumnQuery, block: ColumnBatch)
+    fails { Error } {
+    stats.batches += 1
+    if !range_hit(query, block.smallest, block.largest) {
+        stats.pruned += 1
+        return
+    }
+    let low = query.low ?? std.i64.MIN
+    let high = query.high ?? std.i64.MAX
+    let bounded = query.low.is_some() || query.high.is_some()
+    // One bit per predicate lane. Bounds are evaluated over a contiguous
+    // filter vector. Only the matching measure lanes enter the reduction.
+    let base: u64 = 0
+    while base < block.valid.len() {
+        let n = std.num.min<u64>(64, block.valid.len() - base)
+        let mask: u64 = 0
+        for lane in 0..n {
+            let at = base + lane
+            let x = block.filters[at]
+            if !bounded || ((block.valid[at] & 2) != 0 && x >= low && (query.high.is_none() || x < high)) {
+                mask = mask | (1 << lane)
+            }
+        }
+        while mask != 0 {
+            let at = base + mask.trailing_zeros()
+            aggregate_int(mut stats, block.measures[at], block.valid[at])?
+            mask = mask & (mask - 1)
+        }
+        base += n
+    }
+}
+
+priv fn column_integer(bytes: [u8], id: u64, field: str) -> Option<i64> fails { Error } {
+    let .Some(value) = vertex_typed_field(bytes, id, field, .Integer, true)? else { return .None }
+    let .Integer(x) = value else { fail Error.InvalidRecord }
+    .Some(x)
+}
+
+priv fn column_kind(bytes: [u8], id: u64, kind: str) -> bool fails { Error } {
+    if !binary_vertex(bytes) {
+        return decode_vertex(bytes, id)?.kind == kind
+    }
+    let layout = vertex_layout(bytes, id)?
+    std.bytes.eq(bytes[24..layout.name], kind)
+}
+
+priv fn consume_int(mut stats: ColumnStats, mut page: ColumnBatch, query: ColumnQuery,
+    id: u64, data: [u8]) fails { Error } {
+    if !column_kind(data, id, query.kind)? { return }
+    stats.examined += 1
+    let value = column_integer(data, id, query.measure)?
+    let key = if query.filter.is_empty() || query.filter == query.measure {
+        value
+    } else { column_integer(data, id, query.filter)? }
+    let flags: u8 = if value.is_some() { 1 } else { 0 }
+    let x = key ?? 0
+    if key.is_some() { flags += 2 }
+    if stats.plan == .Rows {
+        if query.low.is_none() && query.high.is_none() || (key.is_some() && range_hit(query, x, x)) {
+            aggregate_int(mut stats, value ?? 0, flags)?
+        }
+        return
+    }
+    page.valid.push(flags)
+    page.measures.push(value ?? 0)
+    page.filters.push(x)
+    if key.is_some() {
+        if x < page.smallest { page.smallest = x }
+        if x > page.largest { page.largest = x }
+    }
+}
+
+priv fn page_cost(rows: u64) -> u64 { 17 * rows + 192 }
+
+priv fn choose_columns(cache: ColumnCache, query: ColumnQuery, budget: ColumnBudget,
+    instance: u64, generation: u64) -> ColumnPlan {
+    if query.mode == .Streaming { return .Streaming }
+    if query.mode == .Rows || cache.instance != instance || cache.generation != generation ||
+       cache.kind != query.kind || cache.measure != query.measure || cache.filter != query.filter ||
+       cache.batch_rows != budget.batch_rows || cache.observed < budget.promote_rows ||
+       cache.observed == 0 || cache.max_size > budget.max_record_bytes {
+        return .Rows
+    }
+    let pages = 1 + (cache.observed - 1) / budget.batch_rows
+    if pages > budget.cache_bytes / page_cost(budget.batch_rows) { return .Rows }
+    if cache.pages.is_empty() { return .Build }
+    .Cached
+}
+
+/// A single-entry cache belongs to the caller. Only a successful build
+/// publishes pages. A change to instance, revision or projection evicts them.
+pub fn Database.analyze_int(mut db: Database, mut cache: ColumnCache, query: ColumnQuery,
+    budget: ColumnBudget) -> ColumnStats needs { std.sys.Fs } fails { Error, kv.Error } {
+    if budget.batch_rows == 0 || budget.batch_rows > 65536 || budget.max_record_bytes == 0 ||
+       budget.max_examined == 0 { fail Error.InvalidLimit }
+    if query.kind.is_empty() || query.measure.is_empty() { fail Error.InvalidRecord }
+    if query.low is .Some(a) {
+        if query.high is .Some(b) { if a >= b { fail Error.InvalidRecord } }
+    }
+    let revision = db.revision()?
+    let plan = choose_columns(cache, query, budget, db.instance, revision)
+    let stats = ColumnStats { plan, revision }
+    if plan == .Cached {
+        stats.examined = cache.observed
+        if stats.examined > budget.max_examined { fail Error.InvalidLimit }
+        for page in cache.pages { evaluate_batch(mut stats, query, page)? }
+    } else {
+        cache.clear()
+        let next = ColumnCache {
+            instance: db.instance, generation: revision, kind: query.kind.clone(),
+            measure: query.measure.clone(), filter: query.filter.clone(), batch_rows: budget.batch_rows,
+        }
+        let page = fresh_batch(if plan == .Rows { 0 } else { budget.batch_rows })
+        let fault: Option<Error> = .None
+        let _ = db.raw.scan_prefix_each_while(b"V", { key, data =>
+            if key.len() != 9 { fault = .Some(.Corrupt) }
+            else if stats.row_reads == budget.max_examined || data.len() > budget.max_record_bytes {
+                fault = .Some(.InvalidLimit)
+            } else {
+                stats.row_reads += 1
+                let id = std.bytes.load_u64_be(key, 1)
+                if data.len() > next.max_size { next.max_size = data.len() }
+                if (try consume_int(mut stats, mut page, query, id, data)) is .Err(e) {
+                    fault = .Some(e)
+                } else {
+                    if page.valid.len() == budget.batch_rows {
+                        if (try evaluate_batch(mut stats, query, page)) is .Err(e) {
+                            fault = .Some(e)
+                        } else {
+                            let full = std.mem.replace(mut page, fresh_batch(budget.batch_rows))
+                            if plan == .Build { next.pages.push(full) }
+                        }
+                    }
+                }
+            }
+            fault.is_none()
+        })?
+        if fault is .Some(e) { fail e }
+        if !page.valid.is_empty() {
+            evaluate_batch(mut stats, query, page)?
+            if plan == .Build { next.pages.push(page) }
+        }
+        next.observed = stats.examined
+        next.bytes = next.pages.len() * page_cost(budget.batch_rows)
+        if next.bytes > budget.cache_bytes { fail Error.InvalidLimit }
+        if query.mode == .Adaptive { cache = move next }
+    }
+    if stats.count > 0 { stats.average = .Some(stats.sum.to_f64() / stats.count.to_f64()) }
+    stats.cache_bytes = cache.bytes
+    stats
+}

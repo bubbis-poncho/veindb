@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Build the minimal consumer and one independent entry point per feature.
+set -euo pipefail
+ulimit -c 0
+cd "$(dirname "$0")/.."
+features=(sql graph full_text vector geospatial history columnar reactive)
+if (( $# > 0 )); then
+    selected=()
+    for feature in "$@"; do
+        if [[ ! " ${features[*]} " == *" $feature "* || $feature == *" "* ]]; then
+            printf 'Unknown feature %s. Choose from %s\n' "$feature" "${features[*]}" >&2
+            exit 2
+        fi
+        if [[ " ${selected[*]} " == *" $feature "* ]]; then
+            printf 'Repeated feature %s\n' "$feature" >&2
+            exit 2
+        fi
+        selected+=("$feature")
+    done
+    features=("${selected[@]}")
+fi
+work=$(mktemp -d "$PWD/.feature-check.XXXXXXXX")
+trap 'rm -r -- "$work"' EXIT
+source_hash() {
+    sha256sum workspace.blood package.lock graph/*.blood profiles/*.blood | sha256sum | cut -d ' ' -f1
+}
+start=$(source_hash)
+for feature in minimal "${features[@]}"; do
+    blood --frozen build "profiles.$feature.main" --release -o "$work/$feature" >&2
+    output=$("$work/$feature" "$work/$feature-run")
+    if [[ $output != "$feature ok" ]]; then
+        printf 'Unexpected response for %s: %s\n' "$feature" "$output" >&2
+        exit 1
+    fi
+    printf '%s\n' "$output" >&2
+done
+if [[ $(source_hash) != "$start" ]]; then
+    echo "Source changed while measuring. Rerun against a stable workspace." >&2
+    exit 1
+fi
+python3 - "$work" "$start" "$(blood --version)" "${features[@]}" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import platform
+import sys
+
+root = Path(sys.argv[1])
+baseline = (root / "minimal").stat().st_size
+results = {}
+for name in ["minimal", *sys.argv[4:]]:
+    binary = root / name
+    size = binary.stat().st_size
+    results[name] = {
+        "entry": f"profiles.{name}.main",
+        "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "bytes": size,
+        "delta_from_minimal_bytes": size - baseline,
+        "smoke_passed": True,
+    }
+print(json.dumps({
+    "platform": f"{platform.system()} {platform.machine()}",
+    "toolchain": sys.argv[3],
+    "source_sha256": sys.argv[2],
+    "mode": "release",
+    "features": results,
+}, indent=2))
+PY

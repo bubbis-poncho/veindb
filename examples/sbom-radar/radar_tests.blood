@@ -1,0 +1,32 @@
+namespace sbom_radar
+
+test "lockfile parser reads Blood package.lock, Rust Cargo.lock, and Go go.mod" {
+    let cargo = r#"
+[[package]]
+name = "veindb"
+version = "0.1.0"
+"#
+    let c_deps = parse_lockfile("Cargo.lock", cargo)
+    assert c_deps.len() == 1 && c_deps[0].name == "veindb" && c_deps[0].version == "0.1.0"
+
+    let gomod = "module github.com/bubbis-poncho/veindb/bindings/go\nrequire (\n  golang.org/x/sys v0.20.0\n)\n"
+    let g_deps = parse_lockfile("go.mod", gomod)
+    assert g_deps.len() == 2 && g_deps[1].name == "golang.org/x/sys"
+}
+
+test "full supply-chain CVE drill exercises V2 walk_into, hybrid SQL, CoW branch, reactive sub, and historical audit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-sbom-radar")?
+        defer { tmp.close() ?? () }
+        let s = run_incident_drill(std.path.join(tmp.path(), "sbom"))?
+        // libcrypto@1.4.2 -> auth-sdk, http-router -> edge-gateway, checkout-api, billing-worker (6 nodes total)
+        assert s.blast_nodes == 6
+        assert s.hybrid_matches >= 1
+        assert s.branch_diff_vertices == 3
+        assert s.reactive_events >= 1
+        // Pre-hotfix risk: 90 + 85 + 40 + 15 = 230; post-hotfix: 15 + 15 + 40 + 15 = 85
+        assert s.exposure_before_hotfix == 230
+        assert s.exposure_after_hotfix == 85
+        assert s.columnar_risk_total == 85
+    }
+}

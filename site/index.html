@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VeinDB — Yet another database that no-one asked for.</title>
+  <meta name="description" content="An embedded multi-model database written in Blood. SQL, Cypher graph, BM25, HNSW vectors, spatial R-tree, CoW branches, bitemporal time travel, and reactive SUBSCRIBE in a 1.93 MiB binary." />
+  <meta property="og:title" content="VeinDB — Yet another database that no-one asked for." />
+  <meta property="og:description" content="1.93 MiB full binary. 158 ns mapped reads. 5,127 durable fdatasync/s. 0.189 ms for 128 live graph walks. Built in Blood with C, C++, Python, Go, and Rust bindings." />
+  <meta property="og:image" content="https://bubbis-poncho.github.io/veindb/assets/og-image.png" />
+  <meta property="og:type" content="website" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="VeinDB — Yet another database that no-one asked for." />
+  <meta name="twitter:description" content="Embedded multi-model DB in 1.93 MiB of Blood. 158 ns reads. 5,127 sync/s. Zero daemon." />
+  <meta name="twitter:image" content="https://bubbis-poncho.github.io/veindb/assets/og-image.png" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <meta name="theme-color" content="#fbf5e9" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="VeinDB, an embedded multi-model database written in Blood. Poncho flies toward three leaf-shaped constellations." />
+  <meta name="twitter:image:alt" content="VeinDB, an embedded multi-model database written in Blood. Poncho flies toward the stars." />
+  <script>
+    // Resolve the requested palette before styles load. A shared link overrides the saved preference.
+    (() => {
+      const valid = (value) => ["day", "night", "blood"].includes(value);
+      let theme = new URLSearchParams(location.search).get("theme");
+      if (!valid(theme)) {
+        try {
+          theme = localStorage.getItem("veindb.theme");
+        } catch {
+          // Storage is optional in private windows and offline previews.
+        }
+      }
+      document.documentElement.dataset.theme = valid(theme) ? theme : "day";
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip" href="#top">Skip to content</a>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a href="#top" class="brand" aria-label="VeinDB home">
+        <svg aria-hidden="true" class="leaf" viewBox="0 0 100 100"><path d="M0 5C29 8 44 24 46 53C15 45 4 28 0 5ZM100 5C71 8 56 24 54 53C85 45 96 28 100 5ZM6 40Q18 55 50 65Q82 55 94 40Q82 81 50 95Q18 81 6 40Z"/></svg>
+        VeinDB
+      </a>
+      <nav class="nav-links" aria-label="Primary" id="navigation">
+        <a href="#models">Models</a>
+        <a href="#size">Binary size</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#why-blood">Why Blood</a>
+        <a href="#examples">Examples</a>
+      </nav>
+      <div class="theme-picker" role="group" aria-label="Color theme">
+        <button type="button" data-mode="day" title="Daylight" aria-label="Daylight" aria-pressed="true">
+          <svg fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24" stroke-linecap="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4.3"/>
+            <path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2.2 2.2m11.6 11.6L20 20M4 20l2.2-2.2M17.8 6.2 20 4"/>
+          </svg>
+        </button>
+        <button type="button" data-mode="night" title="Night" aria-label="Night" aria-pressed="false">
+          <svg fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.8 15.1A9.2 9.2 0 1 1 9.2 3.2a9.3 9.3 0 0 0 11.6 11.9Z"/>
+            <path d="m17 2 1.15 3.85L22 7l-3.85 1.15L17 12l-1.15-3.85L12 7l1.15-3.85Z" fill="currentColor" stroke="none"/>
+          </svg>
+        </button>
+        <button type="button" data-mode="blood" title="Blood" aria-label="Blood" aria-pressed="false">
+          <svg fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1C9 7 4 11 4 15a8 8 0 0 0 16 0C20 11 15 7 12 1Z"/></svg>
+        </button>
+      </div>
+      <a href="https://github.com/bubbis-poncho/veindb" class="repo-link">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.24c-3.34.73-4.04-1.42-4.04-1.42-.54-1.39-1.33-1.76-1.33-1.76-1.09-.75.09-.73.09-.73 1.21.09 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.49.99.11-.78.42-1.3.76-1.6-2.66-.3-5.46-1.33-5.46-5.93 0-1.31.47-2.38 1.24-3.22-.12-.31-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.29-1.23 3.29-1.23.66 1.66.25 2.87.12 3.18a4.65 4.65 0 0 1 1.24 3.22c0 4.61-2.81 5.62-5.48 5.92.43.37.81 1.1.81 2.23v3.3c0 .32.22.7.83.58A12 12 0 0 0 12 .5Z"/>
+        </svg>
+        GitHub <span aria-hidden="true">↗</span>
+      </a>
+      <button class="menu" type="button" aria-controls="navigation" aria-expanded="false" aria-label="Toggle navigation">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 8h20M2 16h20"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <img class="heavens" src="stars.svg" alt="" />
+      <div class="container hero-inner">
+        <div class="hero-copy">
+          <div class="kicker">
+            <svg width="14" height="19" viewBox="0 0 20 29" fill="currentColor" aria-hidden="true"><path d="M10 0C8 6 0 12 0 19A10 10 0 1 0 20 19C20 12 12 6 10 0Z"/></svg>
+            Built in Blood <span aria-hidden="true">/</span> v0.1.0 pre-alpha
+          </div>
+          <h1>Yet another database<br />that <em>no-one</em> asked for.</h1>
+          <p>VeinDB is an embedded database written in Blood. Query tables, traverse graphs and search text and vectors in one process. No server required.</p>
+          <div class="actions">
+            <a class="btn-primary" href="#quickstart">Get started <span aria-hidden="true">↓</span></a>
+            <a class="btn-secondary" href="https://github.com/bubbis-poncho/veindb#documentation-map">Read the docs <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+        <div class="atlas">
+          <img class="chart" src="orbits.svg" alt="" />
+          <img class="painting" src="star-chart.webp" alt="Poncho the corgi astronaut flying toward three constellations shaped like leaves." width="1374" height="1145" fetchpriority="high" />
+        </div>
+      </div>
+    </section>
+
+    <div class="metrics">
+      <dl class="container stat-grid">
+        <div><dt>Full binary</dt><dd>1.93 <span>MiB</span></dd></div>
+        <div><dt>Mapped field read</dt><dd>158 <span>ns</span></dd></div>
+        <div><dt>Durable updates</dt><dd>5,127 <span>/s</span></dd></div>
+        <div><dt>128 warm graph walks</dt><dd>0.189 <span>ms</span></dd></div>
+      </dl>
+    </div>
+
+    <section id="quickstart" class="section">
+      <div class="container quickstart">
+        <div class="section-head">
+          <span class="eyebrow">Quickstart</span>
+          <h2>Run it locally.</h2>
+          <p>Install <a href="https://blood-lang.org/">Blood 0.0.25</a> and try the demo on Linux. For Python, start in the cloned repository.</p>
+        </div>
+        <div class="command-box">
+          <div class="command-tabs" role="tablist" aria-label="Quickstart method">
+            <button class="cmd-tab active" data-cmd-tab="terminal" role="tab" aria-selected="true">Terminal</button>
+            <button class="cmd-tab" data-cmd-tab="agent" role="tab" aria-selected="false">Coding agent</button>
+            <button class="cmd-tab" data-cmd-tab="python" role="tab" aria-selected="false">Python</button>
+          </div>
+          <div class="command-body">
+            <pre id="cmd-display"><code>git clone https://github.com/bubbis-poncho/veindb.git &amp;&amp; cd veindb
+blood pkg fetch &amp;&amp; scripts/check
+./vein-pilot demo "$(mktemp -d)/sample"</code></pre>
+            <button class="copy-btn" id="copy-hero-cmd" type="button">Copy</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE CODE MODELS -->
+    <section id="models" class="section section-bordered">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Query models</span>
+          <h2>One snapshot, many ways to query.</h2>
+          <p>Combine a relational join, BM25 text search, HNSW vectors and graph distance in one query. Every model shares the same transaction log and snapshot.</p>
+        </div>
+
+        <div class="code-shell">
+          <div class="code-tabs" role="tablist" aria-label="Model examples">
+            <button class="code-tab active" data-code="hybrid">Hybrid SQL</button>
+            <button class="code-tab" data-code="branches">Branches &amp; history</button>
+            <button class="code-tab" data-code="graph">Graph walks</button>
+            <button class="code-tab" data-code="reactive">Subscriptions</button>
+            <button class="code-tab" data-code="effects">Crash tests</button>
+            <button class="code-tab" data-code="ffi">Language bindings</button>
+          </div>
+          <div class="code-meta-bar">
+            <span id="code-caption">JOIN, BM25, vector similarity and graph distance in a single snapshot</span>
+            <button class="copy-btn small" id="copy-model-code" type="button">Copy</button>
+          </div>
+          <pre class="code-pre"><code id="code-block"></code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE BINARY SIZE COMPOSER -->
+    <section id="size" class="section section-bordered">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Binary size</span>
+          <h2>Pay only for the models you call.</h2>
+          <p>Blood’s compiler removes unreachable code. The modularity check verifies <strong>912</strong> API exclusions in LLVM IR. Pick a profile or toggle features to estimate the size of your build.</p>
+        </div>
+
+        <div class="composer-grid">
+          <div class="composer-toggles" id="feature-toggles">
+            <!-- Populated by app.js -->
+          </div>
+          <div class="composer-readout">
+            <div class="readout-top">
+              <span class="readout-label">Linux x86-64 release binary</span>
+              <span class="readout-preset" id="size-preset-badge">Minimal Core</span>
+            </div>
+            <div class="readout-bytes" aria-live="polite">
+              <span id="size-mib">1.38</span><span class="unit">MiB</span>
+            </div>
+            <div class="readout-exact" id="size-exact">1,449,560 bytes exact (measured)</div>
+            <div class="budget-track">
+              <div class="budget-fill" id="size-bar" style="width: 7%;"></div>
+            </div>
+            <div class="budget-labels">
+              <span>0 MiB</span>
+              <span>20 MiB budget</span>
+            </div>
+            <div class="composer-presets">
+              <button type="button" class="preset-btn" data-preset="minimal">Minimal (1.38 MiB)</button>
+              <button type="button" class="preset-btn" data-preset="standard">SQL + Graph (1.53 MiB)</button>
+              <button type="button" class="preset-btn" data-preset="full">Full (1.93 MiB)</button>
+            </div>
+            <p class="readout-note">
+              Features share storage and validation code. The three presets and single-feature builds use measured sizes. Other combinations are estimates.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- BENCHMARKS / THE RECEIPTS -->
+    <section id="benchmarks" class="section section-bordered">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">The receipts</span>
+          <h2>How fast is it?</h2>
+          <p>Compare reads, graph walks and synchronized updates on Linux x86-64 with Blood 0.0.25. See the <a href="https://github.com/bubbis-poncho/veindb/tree/main/evidence">benchmark notes</a> for test conditions and scripts.</p>
+        </div>
+
+        <div class="bench-tabs" role="tablist" aria-label="Benchmark workload">
+          <button class="bench-tab active" data-bench="reads">Point reads</button>
+          <button class="bench-tab" data-bench="graph">Graph walks</button>
+          <button class="bench-tab" data-bench="writes">Durable updates</button>
+        </div>
+
+        <div class="bench-panel">
+          <div id="bench-scale" class="bench-scale"></div>
+          <div id="bench-bars" class="bench-bars"></div>
+          <p id="bench-note" class="bench-note"></p>
+        </div>
+
+        <div class="proof-strip">
+          <div class="proof-item">
+            <strong>128 MiB in 112 MiB RAM (0 Swap)</strong>
+            <span>QEMU Linux guest: wrote 16,384 × 8 KiB rows, disk-spilled descending <code>ORDER BY</code>, paged-scrubbed 16,899 keys, copied &amp; reopened.</span>
+          </div>
+          <div class="proof-item">
+            <strong>696 Simulated Power Cuts</strong>
+            <span>Deterministic Blood <code>SimFs</code> fault injection across 87 mutating edges + 4 interior WAL gaps salvaged via <code>WalReceipt</code>.</span>
+          </div>
+          <div class="proof-item">
+            <strong>64 Concurrent Txns in 4.04 MiB RSS</strong>
+            <span>Optimistic overlapping transactions exposed across Blood, C, C++17, Python, Go, and Rust with exact conflict detection.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- WHY BLOOD -->
+    <section id="why-blood" class="section section-bordered">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Why Blood</span>
+          <h2>What the compiler can catch.</h2>
+          <p>Blood checks who owns a database handle and which services the engine can access. The same effect system lets tests simulate a failing disk.</p>
+        </div>
+
+        <div class="pillars-grid">
+          <article class="pillar-card">
+            <div class="pillar-tag">LINEAR TYPES</div>
+            <h3>Linear handles</h3>
+            <p>Blood requires each database, transaction and disk projection to be closed. Reusing a database handle while a transaction owns it fails at compile time.</p>
+          </article>
+          <article class="pillar-card">
+            <div class="pillar-tag">CAPABILITY SANDBOX</div>
+            <h3>Filesystem access only</h3>
+            <p>The engine declares <code>caps: [.Fs]</code>. It can access files, but it cannot open sockets, read environment variables or spawn processes.</p>
+          </article>
+          <article class="pillar-card">
+            <div class="pillar-tag">ALGEBRAIC EFFECTS</div>
+            <h3>Repeatable crash tests</h3>
+            <p>Tests replace filesystem effects with <code>SimFs</code> and <code>WitnessDisk</code> to inject disk errors, short writes and power cuts while running the real storage code.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- THREE REAL EXAMPLES -->
+    <section id="examples" class="section section-bordered">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Examples</span>
+          <h2>Three apps built with VeinDB.</h2>
+          <p>Each example compiles to a standalone native executable of about 2 MiB using VeinDB and Blood’s standard library.</p>
+        </div>
+
+        <div class="examples-grid">
+          <article class="example-card">
+            <div class="example-top">
+              <span class="example-badge">MCP SERVER</span>
+              <span class="example-pkg">examples/agent-brain</span>
+            </div>
+            <h3>Local AI Agent Brain</h3>
+            <p>Give an agent local memory through a stdio MCP server. Retrieve context with text, vector and graph search, then preview edits on a private branch.</p>
+            <pre class="mini-cmd"><code>blood run agent_brain.main -- --demo /tmp/brain</code></pre>
+            <a class="card-link" href="https://github.com/bubbis-poncho/veindb/tree/main/examples/agent-brain" target="_blank" rel="noopener">Explore agent-brain →</a>
+          </article>
+
+          <article class="example-card">
+            <div class="example-top">
+              <span class="example-badge">WEB APP</span>
+              <span class="example-pkg">examples/web-explorer</span>
+            </div>
+            <h3>Hybrid Web Explorer</h3>
+            <p>Explore a local store in the browser. Run SQL and Cypher queries, inspect execution plans, filter spatial data and compare branches.</p>
+            <pre class="mini-cmd"><code>blood run web_explorer.main -- --port 8080</code></pre>
+            <a class="card-link" href="https://github.com/bubbis-poncho/veindb/tree/main/examples/web-explorer" target="_blank" rel="noopener">Explore web-explorer →</a>
+          </article>
+
+          <article class="example-card">
+            <div class="example-top">
+              <span class="example-badge">SUPPLY CHAIN</span>
+              <span class="example-pkg">examples/sbom-radar</span>
+            </div>
+            <h3>Supply-Chain CVE Time-Machine</h3>
+            <p>Trace affected dependencies through lockfiles, investigate past exposure and test an upgrade on a branch before merging.</p>
+            <pre class="mini-cmd"><code>blood run sbom_radar.main -- demo /tmp/sbom</code></pre>
+            <a class="card-link" href="https://github.com/bubbis-poncho/veindb/tree/main/examples/sbom-radar" target="_blank" rel="noopener">Explore sbom-radar →</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- HONEST STATUS + CTA -->
+    <section class="section section-bordered">
+      <div class="container cta-box">
+        <img class="seal" loading="lazy" src="badge.webp" width="160" height="160" alt="Poncho in his space helmet" />
+        <div>
+          <span class="eyebrow">Pre-alpha · MIT / Apache-2.0</span>
+          <h2>Try VeinDB on a local project.</h2>
+          <p>Each store needs a single writer on a trusted local filesystem. The disk format can change during pre-alpha. Explore the <a href="https://github.com/bubbis-poncho/veindb/tree/main/bindings">C, C++, Python, Go and Rust bindings</a> or use the coding agent skill.</p>
+        </div>
+        <div class="cta-actions">
+          <a class="btn-primary" href="https://github.com/bubbis-poncho/veindb" target="_blank" rel="noopener">View on GitHub ↗</a>
+          <a class="btn-secondary" href="https://github.com/bubbis-poncho/veindb/blob/main/skills/veindb/SKILL.md" target="_blank" rel="noopener">Read the agent skill</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <svg width="20" height="20" aria-hidden="true" class="leaf" viewBox="0 0 100 100"><path d="M0 5C29 8 44 24 46 53C15 45 4 28 0 5ZM100 5C71 8 56 24 54 53C85 45 96 28 100 5ZM6 40Q18 55 50 65Q82 55 94 40Q82 81 50 95Q18 81 6 40Z"/></svg>
+        <span>VeinDB · © 2026 Poncho · MIT / Apache-2.0</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/bubbis-poncho/veindb" target="_blank" rel="noopener">Repository</a>
+        <a href="https://github.com/bubbis-poncho/veindb/blob/main/bindings/README.md" target="_blank" rel="noopener">Bindings</a>
+        <a href="https://github.com/bubbis-poncho/veindb/blob/main/evidence/README.md" target="_blank" rel="noopener">Benchmarks</a>
+        <a href="https://github.com/bubbis-poncho/veindb/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+        <a href="https://blood-lang.org" target="_blank" rel="noopener">Blood Language</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

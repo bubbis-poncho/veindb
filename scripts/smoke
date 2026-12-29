@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Exercise the CLI in separate processes with a throwaway database."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+exe = Path(sys.argv[1]).resolve(strict=True)
+
+
+def run(*args, success=True):
+    proc = subprocess.run([exe, *args], capture_output=True, text=True)
+    if (proc.returncode == 0) != success:
+        raise SystemExit(f"Unexpected exit {proc.returncode} for {args}\n{proc.stdout}{proc.stderr}")
+    return proc.stdout
+
+
+with tempfile.TemporaryDirectory(prefix="vein-smoke-") as tmp:
+    root = Path(tmp) / "sample"
+    print(run("demo", root), end="")
+    snapshot = (root / "snapshot.vein").read_bytes()
+    run("demo", root, success=False)
+    if (root / "snapshot.vein").read_bytes() != snapshot:
+        raise SystemExit("Snapshot changed on refused create")
+    for store in [root / "graph", root / "restored"]:
+        result = run("impact", store, "src/types.rs")
+        if result.splitlines() != [
+            "1  src/model.rs", "2  src/import.rs", "3  src/main.rs",
+            "changed=1 direct=1 depth2=1 depth3=1",
+        ]:
+            raise SystemExit(f"Wrong reverse traversal: {result!r}")
+        result = run("impact", store, "src/types.rs", "src/import.rs", "src/types.rs")
+        if result.splitlines() != [
+            "1  src/model.rs", "1  src/main.rs",
+            "changed=2 direct=2 depth2=0 depth3=0",
+        ]:
+            raise SystemExit(f"Wrong multi-source traversal: {result!r}")
+        run("impact", store, "unknown.rs", success=False)
+    print("Both stores passed single and overlapping change queries, unknown file and reuse checks.")
+    import json
+    def read(statement):
+        return json.loads(run("read", root / "graph", statement))
+    if read("SELECT COUNT(*) AS n FROM RepoFile")["rows"] != [[4]]:
+        raise SystemExit("Incorrect SQL count")
+    if read("MATCH (a:RepoFile)-[:Imports]->(b:RepoFile) WHERE a.id = 1 RETURN b.name")["rows"] != [["src/import.rs"]]:
+        raise SystemExit("Incorrect MATCH traversal")
+    if read("EXPLAIN ANALYZE SELECT name FROM RepoFile WHERE id=1")["rows"][0][3:6] != [1, 1, 1]:
+        raise SystemExit("Incorrect query plan")
+    print("SQL, MATCH and EXPLAIN ANALYZE passed.")

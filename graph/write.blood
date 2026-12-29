@@ -1,0 +1,157 @@
+namespace vein
+
+/// Each key can be changed once per batch. Vertices and links may be supplied in any order.
+@derive(std.Json, std.Eq)
+pub struct Batch {
+    pub vertices: Vec<Vertex> = [],
+    pub edges: Vec<Edge> = [],
+    pub unlinks: Vec<Edge> = [],
+}
+
+priv fn valid_props(s: str) -> bool {
+    if !s.trim().starts_with("{") { return false }
+    let cursor = std.json.Cursor.new(s)
+    if (try cursor.skip_value()).is_err() { return false }
+    cursor.at_end()
+}
+
+priv fn endpoint(mut db: Database, known: Set<u64>, id: u64)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if !known.contains(id) && !db.raw.contains(vertex_key(id))? { fail Error.MissingVertex }
+}
+
+priv fn stage_edge(mut db: Database, mut batch: kv.WriteBatch, mut touched: Set<Vec<u8>>,
+    known: Set<u64>, edge: Edge, remove: bool)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let out = edge_key(edge, .Out)?
+    let back = edge_key(edge, .In)?
+    if remove {
+        batch.delete(out)
+        batch.delete(back)
+    } else {
+        endpoint(mut db, known, edge.src)?
+        endpoint(mut db, known, edge.dst)?
+        if !valid_props(edge.props) { fail Error.InvalidRecord }
+        batch.put(out, edge.props)
+        batch.put(back, b"")
+    }
+    if !touched.insert(std.bytes.Bytes.into_vec(move out)) { fail Error.Duplicate }
+}
+
+priv fn valid_vertex(v: Vertex) -> bool {
+    !v.kind.is_empty() && v.kind.len() <= 1024 && v.name.len() <= 8192 && valid_props(v.props)
+}
+
+pub fn Database.commit(mut db: Database, changes: Batch)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let c = db.catalog()?
+    publish(mut db, changes, false, c, "", Archive {})?
+}
+
+priv fn publish(mut db: Database, changes: Batch, fresh: bool, c: Catalog, merged: str, saved: Archive)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let batch = kv.WriteBatch.new()
+    if fresh {
+        check_catalog(c)?
+        if c.version > 0 { batch.put(b"C", std.json.encode(c)) }
+    }
+    let known: Set<u64> = Set.new()
+    let touched: Set<Vec<u8>> = Set.new()
+    for v in changes.vertices {
+        if !valid_vertex(v) {
+            fail Error.InvalidRecord
+        }
+        if !known.insert(v.id) { fail Error.Duplicate }
+        batch.put(vertex_key(v.id), encode_vertex(v)?)
+    }
+    stage_indexes(mut db, mut batch, c, changes.vertices, known, fresh)?
+    stage_names(mut db, mut batch, changes.vertices, known, fresh)?
+    for e in changes.edges {
+        stage_edge(mut db, mut batch, mut touched, known, e, false)?
+    }
+    for e in changes.unlinks {
+        stage_edge(mut db, mut batch, mut touched, known, e, true)?
+    }
+    if !merged.is_empty() { batch.delete(ref_key(merged)?) }
+    if !saved.events.is_empty() {
+        stage_archive(mut batch, saved)?
+        publish_batch(mut db, batch)?
+    } else if fresh || batch.len() > 0 {
+        let event = Change { batch: changes.clone() }
+        if fresh { event.schema = .Some(c.clone()) }
+        record_change(mut db, mut batch, move event)?
+        publish_batch(mut db, batch)?
+    }
+}
+
+pub fn Database.edge(mut db: Database, src: u64, label: str, dst: u64) -> Option<Edge>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let row = Edge { src, dst, label: label.clone() }
+    let .Some(value) = db.raw.get(edge_key(row, .Out)?)? else { return .None }
+    row.props = std.text.from_utf8(value) catch { _ => fail Error.Corrupt }
+    .Some(row)
+}
+
+/// Replace a file and its complete outgoing edge set for one label in one commit.
+/// Other labels and edges pointing into this vertex are preserved.
+pub fn Database.replace_outgoing(mut db: Database, vertex: Vertex, label: str, edges: Vec<Edge>)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let prefix = relation(label, .Out)?
+    prefix.push_u64_be(vertex.id)
+    let keep: Set<u64> = Set.new()
+    for edge in edges {
+        if edge.src != vertex.id || edge.label != label { fail Error.InvalidRecord }
+        if !keep.insert(edge.dst) { fail Error.Duplicate }
+    }
+    let changes = Batch { vertices: [vertex.clone()], edges: edges.clone() }
+    for item in db.raw.scan_prefix(prefix)? {
+        let old = decode_edge(item.key, item.value)?
+        if !keep.contains(old.dst) { changes.unlinks.push(old) }
+    }
+    db.commit(changes)?
+}
+
+@derive(Copy, std.Eq)
+pub enum Delete { Restrict, Cascade }
+
+/// Deletion scans all forward keys because the disk order groups edges by
+/// label. Only incident keys enter the batch. A self-loop is removed once.
+pub fn Database.remove(mut db: Database, id: u64, mode: Delete)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(v) = db.vertex(id)? else { fail Error.MissingVertex }
+    let batch = kv.WriteBatch.new()
+    let catalog = db.catalog()?
+    let removed: Map<str, Corpus> = Map.new()
+    for ix in catalog.indexes {
+        for entry in index_entries(ix, v, mut removed)? { batch.delete(entry.key) }
+    }
+    stage_corpora(mut db, mut batch, catalog, Map.new(), removed, false)?
+    batch.delete(vertex_key(id))
+    if !v.name.is_empty() { batch.delete(name_key(v.kind, v.name)?) }
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"O", { k, _ =>
+        let size = k.len()
+        if size < 20 || std.bytes.load_u16_be(k, 1).to_u64() + 19 != size {
+            fault = .Some(.Corrupt)
+        } else {
+            let src = std.bytes.load_u64_be(k, size - 16)
+            let dst = std.bytes.load_u64_be(k, size - 8)
+            if src == id || dst == id {
+                if mode == .Restrict { fault = .Some(.HasEdges) }
+                else {
+                    let back = std.bytes.Bytes.with_capacity(size)
+                    back.push_str("I")
+                    back.push_bytes(k[1..size - 16])
+                    back.push_u64_be(dst)
+                    back.push_u64_be(src)
+                    batch.delete(k)
+                    batch.delete(back)
+                }
+            }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    record_change(mut db, mut batch, Change { removed: .Some(id) })?
+    publish_batch(mut db, batch)?
+}

@@ -1,0 +1,254 @@
+namespace vein
+
+/// Pin the committed sequence for consistent reads across commits and compaction.
+/// Every pin must be returned to its owner or released after the owner closes.
+pub fn Database.snapshot(mut db: Database) -> kv.Snapshot { db.raw.snapshot() }
+
+/// A foreign snapshot returns unchanged in Err. Calling release_closed on a
+/// snapshot after its original owner has closed releases the remaining handle.
+pub fn Database.release_snapshot(mut db: Database, move snap: kv.Snapshot)
+    -> Result<(), kv.Snapshot> {
+    db.raw.release_snapshot(move snap)
+}
+
+pub fn Database.vertex_at(mut db: Database, snap: kv.Snapshot, id: u64) -> Option<Vertex>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(bytes) = db.raw.get_at(vertex_key(id), snap)? else { return .None }
+    .Some(decode_vertex(bytes, id)?)
+}
+
+pub fn Database.resolve_at(mut db: Database, snap: kv.Snapshot, kind: str, name: str) -> Option<u64>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(value) = db.raw.get_at(name_key(kind, name)?, snap)? else { return .None }
+    if value.len() != 8 { fail Error.Corrupt }
+    .Some(std.bytes.load_u64_be(value, 0))
+}
+
+pub fn Database.edge_at(mut db: Database, snap: kv.Snapshot, src: u64, label: str, dst: u64)
+    -> Option<Edge> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let edge = Edge { src, dst, label: label.clone() }
+    let key = edge_key(edge, .Out)?
+    let .Some(value) = db.raw.get_at(key, snap)? else { return .None }
+    .Some(decode_edge(key, value)?)
+}
+
+/// Linear ownership excludes stale commits. The log retains versions only while
+/// a transaction is open. The maps point at each identity's most recent entry.
+pub linear struct Transaction {
+    priv db: Database,
+    priv schema_data: Vec<u8> = [],
+    priv schema: Catalog = Catalog {},
+    priv pending: Vec<Optimistic> = Vec.new_linear<Optimistic>(),
+    priv pending_reads: u64 = 0,
+    priv pending_bytes: u64 = 0,
+    priv pending_ops: u64 = 0,
+    priv vertices: Vec<Vertex> = [],
+    priv links: Vec<PendingEdge> = [],
+    priv by_id: Map<u64, u64> = Map.new(),
+    priv by_edge: Map<Vec<u8>, u64> = Map.new(),
+    priv marks: Vec<Savepoint> = [],
+}
+
+priv struct PendingEdge {
+    priv row: Edge,
+    priv key: Vec<u8>,
+    priv deleted: bool,
+}
+
+@derive(Copy)
+pub struct Savepoint {
+    priv token: u64,
+    priv vertices: u64,
+    priv links: u64,
+}
+
+/// Move ownership of this database to a writer until rollback returns it.
+/// Commit publishes and starts a fresh batch on that same exclusive writer.
+pub fn Database.begin(move db: Database) -> Transaction { Transaction { db } }
+
+pub fn Transaction.put_vertex(mut tx: Transaction, row: Vertex) fails { Error } {
+    if tx.active_optimistic() > 0 { fail Error.Conflict }
+    if !valid_vertex(row) { fail Error.InvalidRecord }
+    tx.by_id.insert(row.id, tx.vertices.len())
+    tx.vertices.push(row.clone())
+}
+
+priv fn overlay_edge_key(row: Edge) -> Vec<u8> fails { Error } {
+    let key = edge_key(row, .Out)?
+    std.bytes.Bytes.into_vec(move key)
+}
+
+priv fn append_edge(mut tx: Transaction, row: Edge, deleted: bool) fails { Error } {
+    if tx.active_optimistic() > 0 { fail Error.Conflict }
+    let key = overlay_edge_key(row)?
+    tx.by_edge.insert(key.clone(), tx.links.len())
+    tx.links.push(PendingEdge { row: row.clone(), key, deleted })
+}
+
+pub fn Transaction.put_edge(mut tx: Transaction, row: Edge) fails { Error } {
+    if !valid_props(row.props) { fail Error.InvalidRecord }
+    append_edge(mut tx, row, false)?
+}
+
+pub fn Transaction.unlink(mut tx: Transaction, src: u64, label: str, dst: u64) fails { Error } {
+    append_edge(mut tx, Edge { src, dst, label: label.clone() }, true)?
+}
+
+pub fn Transaction.vertex(mut tx: Transaction, id: u64) -> Option<Vertex>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if tx.by_id.lookup(id) is .Some(i) { return .Some(tx.vertices[i].clone()) }
+    let row = tx.db.vertex(id)?
+    if tx.db.reserved_log != 0 && row is .Some(v) && v.name.is_empty() {
+        tx.db.unnamed_id = id
+        tx.db.unnamed_seq = tx.db.raw.stats().next_seq
+    }
+    row
+}
+
+/// Uniqueness is deferred to commit so that renames can swap keys. A lookup
+/// during an ambiguous intermediate state fails Duplicate until it is resolved.
+pub fn Transaction.resolve(mut tx: Transaction, kind: str, name: str) -> Option<u64>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let owner = tx.db.resolve(kind, name)?
+    if owner is .Some(id) {
+        if tx.by_id.contains(id) { owner = .None }
+    }
+    for id in tx.by_id.keys_view() {
+        let .Some(i) = tx.by_id.lookup(id) else { fail Error.Corrupt }
+        if tx.vertices[i].kind == kind && tx.vertices[i].name == name {
+            if owner.is_some() { fail Error.Duplicate }
+            owner = .Some(id)
+        }
+    }
+    owner
+}
+
+pub fn Transaction.edge(mut tx: Transaction, src: u64, label: str, dst: u64) -> Option<Edge>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let key = overlay_edge_key(Edge { src, dst, label: label.clone() })?
+    if tx.by_edge.lookup(key) is .Some(i) {
+        if tx.links[i].deleted { return .None }
+        return .Some(tx.links[i].row.clone())
+    }
+    tx.db.edge(src, label, dst)?
+}
+
+pub fn Transaction.savepoint(mut tx: Transaction) -> Savepoint {
+    let mark = Savepoint {
+        token: std.sync.next_unique_id(),
+        vertices: tx.vertices.len(),
+        links: tx.links.len(),
+    }
+    tx.marks.push(mark)
+    mark
+}
+
+/// The target survives rollback. All younger savepoints become invalid,
+/// including after the log regrows to the exact same length.
+pub fn Transaction.rollback_to(mut tx: Transaction, mark: Savepoint) fails { kv.Error } {
+    let at: u64 = 0
+    while at < tx.marks.len() && tx.marks[at].token != mark.token { at += 1 }
+    if at == tx.marks.len() { fail kv.Error.Usage }
+    tx.marks.truncate(at + 1)
+    tx.vertices.truncate(mark.vertices)
+    tx.links.truncate(mark.links)
+    tx.by_id = Map.new()
+    tx.by_edge = Map.new()
+    for i in 0..tx.vertices.len() { tx.by_id.insert(tx.vertices[i].id, i) }
+    for i in 0..tx.links.len() { tx.by_edge.insert(tx.links[i].key.clone(), i) }
+}
+
+// A prepared writer keeps at most one decoded small catalog. Compare the
+// complete stored bytes each time, so invalid data and schema changes still
+// go through the ordinary decoder. No schema or record checks are skipped.
+priv fn publish_changes(mut tx: Transaction, changes: Batch)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if tx.db.reserved_log == 0 { return tx.db.commit(changes)? }
+    let .Some(data) = tx.db.raw.get(b"C")? else {
+        return publish(mut tx.db, changes, false, Catalog {}, "", Archive {})?
+    }
+    if data.is_empty() { fail Error.Corrupt }
+    if data != tx.schema_data {
+        let c = decode_catalog(data)?
+        if data.len() > 16384 {
+            return publish(mut tx.db, changes, false, c, "", Archive {})?
+        }
+        tx.schema = move c
+        tx.schema_data = move data
+    }
+    publish(mut tx.db, changes, false, tx.schema, "", Archive {})?
+}
+
+/// The newest operation for each key wins. The normal commit path enforces
+/// all final-state constraints and publishes records and indexes atomically.
+/// Validation failure leaves the log available for correction or rollback.
+/// On storage failure, end the transaction and reopen to reconcile.
+pub fn Transaction.commit(mut tx: Transaction) needs { std.sys.Fs } fails { Error, kv.Error } {
+    if tx.active_optimistic() > 0 { fail Error.Conflict }
+    let changes = Batch {}
+    for i in 0..tx.vertices.len() {
+        if tx.by_id.lookup(tx.vertices[i].id) == .Some(i) {
+            changes.vertices.push(tx.vertices[i].clone())
+        }
+    }
+    for i in 0..tx.links.len() {
+        if tx.by_edge.lookup(tx.links[i].key) == .Some(i) {
+            if tx.links[i].deleted { changes.unlinks.push(tx.links[i].row.clone()) }
+            else { changes.edges.push(tx.links[i].row.clone()) }
+        }
+    }
+    publish_changes(mut tx, changes)?
+    tx.reset()
+}
+
+/// Return the database, discarding changes since the last successful commit.
+pub fn Transaction.rollback(move tx: Transaction) -> Database {
+    let Transaction { db, pending, .. } = move tx
+    pending.drain_with { move slot => release_pending(mut db, move slot) }
+    move db
+}
+
+/// For deferred error cleanup. Discard pending changes and release the owner.
+pub fn Transaction.close_quiet(move tx: Transaction) needs { std.sys.Fs } {
+    let db = tx.rollback()
+    db.close_quiet()
+}
+
+/// Discard the pending batch without releasing the writer or generating a revision.
+pub fn Transaction.reset(mut tx: Transaction) {
+    tx.marks.clear()
+    tx.vertices.clear()
+    tx.links.clear()
+    tx.by_id = Map.new()
+    tx.by_edge = Map.new()
+}
+
+/// Append an entire batch or restore the pre-call overlay on validation failure.
+pub fn Transaction.stage(mut tx: Transaction, changes: Batch) fails { Error, kv.Error } {
+    let mark = tx.savepoint()
+    append_batch(mut tx, changes) catch {
+        e => {
+            tx.rollback_to(mark)?
+            tx.marks.truncate(tx.marks.len() - 1)
+            fail e
+        }
+    }
+    tx.marks.truncate(tx.marks.len() - 1)
+}
+
+priv fn append_batch(mut tx: Transaction, changes: Batch) fails { Error } {
+    for v in changes.vertices { tx.put_vertex(v)? }
+    for e in changes.edges { tx.put_edge(e)? }
+    for e in changes.unlinks { tx.unlink(e.src, e.label, e.dst)? }
+}
+
+/// Opt into preallocation for the active write log before staging work.
+pub fn Transaction.reserve_writes(mut tx: Transaction, bytes: u64)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if tx.active_optimistic() != 0 || !tx.vertices.is_empty() || !tx.links.is_empty() ||
+        !tx.marks.is_empty() { fail Error.Conflict }
+    tx.db.reserve_writes(bytes) catch {
+        std.sys.IoError { .. } => fail kv.Error.Io
+        e => fail e
+    }
+}

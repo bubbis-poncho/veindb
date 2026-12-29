@@ -1,0 +1,66 @@
+namespace vein
+
+test "joined text, vector, property and graph filters share a revision and filter before top k" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hybrid")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [
+                Vertex { id: 1, kind: "Doc", props: r#"{"text":"energy","year":2024,"author":7,"vec":[0,1]}"# },
+                Vertex { id: 2, kind: "Doc", props: r#"{"text":"energy policy","year":2026,"author":8,"vec":[1,0]}"# },
+                Vertex { id: 3, kind: "Doc", props: r#"{"text":"energy","year":2025,"author":9,"vec":[1,0]}"# },
+                Vertex { id: 7, kind: "Author", name: "One" }, Vertex { id: 8, kind: "Author", name: "Two" },
+                Vertex { id: 9, kind: "Author", name: "Three" }, Vertex { id: 10, kind: "Org" },
+            ],
+            edges: [imports(7, 10), imports(8, 10)],
+        })?
+        let index = db.search_index(search_config(.Flat))?
+        let q = HybridQuery {
+            kind: "Doc", predicates: [Predicate { field: "year", op: .Ge, value: .UInt(2024) }],
+            neighborhood: .Some(Neighborhood {
+                roots: [10], label: "Imports", direction: .In, hops: 1, foreign_key: "author", target_kind: "Author",
+            }),
+            ranking: SearchQuery { text: "energy", vector: [1.0, 0.0], limit: 1, text_weight: 1.0 },
+            min_cosine: 0.8,
+        }
+        let hits = db.hybrid(index, q, QueryBudget {})?
+        assert hits.rows.len() == 1 && hits.rows[0].hit.id == 2
+        let .Some(author) = hits.rows[0].related else { fail Error.Corrupt }
+        assert author.name == "Two"
+        db.remove(8, .Cascade)?
+        let stale: Option<HybridResult> = try db.hybrid(index, q, QueryBudget {})
+        assert stale.is_none()
+        let current = db.search_index(search_config(.Flat))?
+        assert db.hybrid(current, q, QueryBudget {})?.rows.is_empty()
+    }
+}
+
+test "hybrid cost compares selective text, scalar and sparse vector candidates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hybrid-cost")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Doc", props: r#"{"text":"common rare","year":2024,"vec":[0,1]}"# },
+            Vertex { id: 2, kind: "Doc", props: r#"{"text":"common","year":2025}"# },
+            Vertex { id: 3, kind: "Doc", props: r#"{"text":"common","year":2025}"# },
+        ] })?
+        db.migrate(Catalog { version: 1, indexes: [Index { name: "year", kind: "Doc", fields: ["year"] }] })?
+        let index = db.search_index(search_config(.Flat))?
+        let q = HybridQuery {
+            kind: "Doc", predicates: [Predicate { field: "year", op: .Ge, value: .UInt(2024) }],
+            ranking: SearchQuery { text: "rare" },
+        }
+        let result = db.hybrid(index, q, QueryBudget {})?
+        assert result.start == .Text && result.rows[0].hit.id == 1
+        q.ranking.text = "common"
+        q.ranking.vector = [0.0,1.0]
+        assert db.hybrid(index, q, QueryBudget {})?.start == .Vectors
+        q.predicates[0].op = .Eq
+        let single = db.hybrid(index, q, QueryBudget {})?
+        assert single.start == .Records && single.rows[0].hit.id == 1
+    }
+}

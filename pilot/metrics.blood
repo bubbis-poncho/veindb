@@ -1,0 +1,89 @@
+namespace pilot
+
+/// Matched warm point workload. Opening and verification stay outside the loop.
+priv fn metrics(path: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let count: u64 = 1024
+    let batch = vein.Batch {}
+    for i in 0..count {
+        batch.vertices.push(vein.Vertex { id: i, kind: "Item", props: "{\"value\":${i * 3}}" })
+    }
+    let db = vein.Database.create(path)?
+    {
+        errdefer db.close_quiet()
+        db.commit(batch)?
+        db.flush()?
+    }
+    db.close()?
+    let start = std.perf.now_ns()
+    let fresh = vein.Database.open_mapped(path)?
+    let opened = std.perf.now_ns()
+    {
+        errdefer fresh.close_quiet()
+        let _ = fresh.vertex(42)?
+        let begin = std.perf.now_ns()
+        let sum: u64 = 0
+        for i in 0..count {
+            let id = (i * 997) % count
+            let .Some(v) = fresh.field(id, "value", .Unsigned)? else { fail Failure.WrongResult }
+            let .Unsigned(n) = v else { fail Failure.WrongResult }
+            if n != id * 3 { fail Failure.WrongResult }
+            sum += n
+        }
+        let end = std.perf.now_ns()
+        let sql = vein.Query.prepare("SELECT value FROM Item WHERE id = ?")?
+        let budget = vein.QueryBudget {}
+        let prepared = std.perf.now_ns()
+        let checked: u64 = 0
+        for i in 0..count {
+            let id = (i * 997) % count
+            let row = fresh.query(sql.bind([.UInt(id)])?, budget)?
+            if row.rows.len() != 1 || row.rows[0][0] != .UInt(id * 3) || row.stats.examined != 1 {
+                fail Failure.WrongResult
+            }
+            checked += id * 3
+        }
+        let saving = std.perf.now_ns()
+        if checked != sum { fail Failure.WrongResult }
+        fresh.reserve_writes(65536)?
+        let reserved = std.perf.now_ns()
+        fresh.name_snapshot("measured")?
+        let saved = std.perf.now_ns()
+        std.sys.Stdio.write_out("count=$count sum=$sum open_ns=${opened - start} reads_ns=${end - begin} reserve_ns=${reserved - saving} named_ns=${saved - reserved} sql_reads_ns=${saving - prepared}\n")?
+    }
+    fresh.close()?
+}
+
+/// Sample every named commit, then check every retained version after a
+/// clean reopen. Keep setup and verification out of the name operation.
+priv fn snapshots(path: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let count: u64 = 128
+    let db = vein.Database.create(path)?
+    let latencies: Vec<u64> = []
+    {
+        errdefer db.close_quiet()
+        let start = std.perf.now_ns()
+        db.reserve_writes(262144)?
+        let ready = std.perf.now_ns()
+        for i in 0..count {
+            db.commit(vein.Batch { vertices: [file(1, "v$i")] })?
+            let name = "snap$i"
+            let begin = std.perf.now_ns()
+            db.name_snapshot(name)?
+            latencies.push(std.perf.now_ns() - begin)
+        }
+        std.sys.Stdio.write_out("reserve_ns=${ready - start}\n")?
+    }
+    db.close()?
+    let reader = vein.Database.open_mapped(path)?
+    {
+        errdefer reader.close_quiet()
+        for i in 0..count {
+            let view = reader.view("snap$i")?
+            if view.vertex(1) != .Some(file(1, "v$i")) { fail Failure.WrongResult }
+        }
+    }
+    reader.close()?
+    std.sys.Stdio.write_out("verified=$count\n${std.json.encode(latencies)}\n")?
+}

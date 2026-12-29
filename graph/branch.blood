@@ -1,0 +1,204 @@
+namespace vein
+
+/// Complete difference from a branch's pinned base. Batch.unlinks also
+/// includes base edges removed by cascading vertex deletions.
+@derive(std.Json, std.Eq)
+pub struct BranchDelta {
+    pub batch: Batch = Batch {},
+    pub deleted: Vec<u64> = [],
+    pub schema: Option<Catalog> = .None,
+}
+
+pub fn Database.branch_delta(mut db: Database, branch: str) -> BranchDelta
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let mark = reference(mut db, branch)?
+    BranchDelta { batch: mark.delta, deleted: mark.deleted, schema: mark.schema }
+}
+
+priv fn extended(mark: Reference) -> bool { !mark.deleted.is_empty() || mark.schema.is_some() }
+
+priv fn valid_revision_schema(current: Catalog, next: Catalog) fails { Error } {
+    if current.version == std.u64.MAX || next.version != current.version + 1 { fail .InvalidRecord }
+    check_catalog(next)?
+}
+
+// Enforce an unambiguous representation. Tombstones are a sorted set,
+// disjoint from replacement rows and the endpoints of inserted edges.
+priv fn branch_ids(deleted: Vec<u64>, changes: Batch) -> Set<u64> fails { Error } {
+    let ids: Set<u64> = Set.new()
+    for i in 0..deleted.len() {
+        let id = deleted[i]
+        if i > 0 && deleted[i - 1] >= id { fail .InvalidRecord }
+        let _ = ids.insert(id)
+    }
+    for v in changes.vertices { if ids.contains(v.id) { fail .InvalidRecord } }
+    for e in changes.edges {
+        if ids.contains(e.src) || ids.contains(e.dst) { fail .MissingVertex }
+    }
+    ids
+}
+
+priv fn delete_rows(mut h: Historical, ids: Set<u64>, mode: Delete) fails { Error } {
+    if ids.len() == 0 { return }
+    for id in ids.items_view() {
+        if !h.rows.contains(id) { fail .MissingVertex }
+    }
+    let incident: Vec<Vec<u8>> = []
+    h.links.for_each { key, edge =>
+        if ids.contains(edge.src) || ids.contains(edge.dst) { incident.push(key.clone()) }
+    }
+    if mode == .Restrict && !incident.is_empty() { fail .HasEdges }
+    for key in incident { let _ = h.links.remove(key) }
+    for id in ids.items_view() { let _ = h.rows.remove(id) }
+}
+
+priv fn validate_branch_rows(h: Historical) fails { Error } {
+    for id in h.rows.keys_view() {
+        let .Some(v) = h.rows.get_view(id) else { fail Error.Corrupt }
+        validate_columns(h.catalog, v)?
+    }
+    check_uniques(h)?
+}
+
+/// Apply edits, deletions and an optional candidate schema in one reference
+/// update. A pending catalog is one version ahead of the pinned base.
+/// Passing a new candidate at that version replaces the pending migration.
+pub fn Database.revise_branch(mut db: Database, name: str, edit: BranchDelta, mode: Delete)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let mark = reference(mut db, name)?
+    if !mark.writable { fail .InvalidRecord }
+    let base = db.as_of(mark.base)?
+    let h = base.clone()
+    apply_reference(mut h, mark)?
+    let deleted = edit.deleted.clone()
+    deleted.sort()
+    let ids = branch_ids(deleted, edit.batch)?
+    delete_rows(mut h, ids, mode)?
+    if edit.schema is .Some(next) {
+        valid_revision_schema(base.catalog, next)?
+        h.catalog = next.clone()
+        mark.schema = .Some(next.clone())
+    }
+    check_delta(h, edit.batch)?
+    apply_edits(mut h, edit.batch)?
+    validate_branch_rows(h)?
+    // Recompute the net delta. Deleting a branch-only row cancels its
+    // insertion, and recreating a base ID clears the tombstone.
+    mark.delta = changed_records(h, base)?
+    mark.deleted.clear()
+    for id in base.rows.keys_view() {
+        if !h.rows.contains(id) { mark.deleted.push(id) }
+    }
+    mark.deleted.sort()
+    for key in base.links.keys_view() {
+        if !h.links.contains(key) {
+            let .Some(edge) = base.links.lookup(key) else { fail Error.Corrupt }
+            mark.delta.unlinks.push(edge)
+        }
+    }
+    db.raw.put(ref_key(name)?, encode_reference(mark))?
+}
+
+pub fn Database.remove_branch(mut db: Database, name: str, id: u64, mode: Delete)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.revise_branch(name, BranchDelta { deleted: [id] }, mode)?
+}
+
+pub fn Database.migrate_branch(mut db: Database, name: str, next: Catalog)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.revise_branch(name, BranchDelta { schema: .Some(next.clone()) }, .Restrict)?
+}
+
+priv fn apply_reference(mut h: Historical, mark: Reference) fails { Error } {
+    if !mark.writable {
+        if extended(mark) || mark.delta != (Batch {}) { fail Error.Corrupt }
+        return
+    }
+    if mark.schema is .Some(next) {
+        valid_revision_schema(h.catalog, next)?
+        h.catalog = next.clone()
+    }
+    if !mark.deleted.is_empty() {
+        let ids = branch_ids(mark.deleted, mark.delta)?
+        // The physical merge removes both adjacency keys for each cascade.
+        // An imported tombstone cannot omit an incident edge from its delta.
+        let unlinks: Set<Vec<u8>> = Set.new()
+        for edge in mark.delta.unlinks { let _ = unlinks.insert(overlay_edge_key(edge)?) }
+        for key in h.links.keys_view() {
+            let .Some(edge) = h.links.get_view(key) else { fail Error.Corrupt }
+            if (ids.contains(edge.src) || ids.contains(edge.dst)) && !unlinks.contains(key) {
+                fail Error.Corrupt
+            }
+        }
+        delete_rows(mut h, ids, .Cascade)?
+    }
+    check_delta(h, mark.delta)?
+    apply_edits(mut h, mark.delta)?
+    validate_branch_rows(h)?
+}
+
+// A merge replays only the effects that still differ on main. Concurrent
+// deletion of the same ID converges without a second removal event.
+priv fn merge_patch(main: Historical, mark: Reference) -> Reference {
+    let patch = mark.clone()
+    patch.deleted.clear()
+    for id in mark.deleted {
+        if main.rows.contains(id) { patch.deleted.push(id) }
+    }
+    if mark.schema == .Some(main.catalog.clone()) { patch.schema = .None }
+    patch
+}
+
+// A new edge on main must never be silently discarded by a cascade.
+priv fn deletion_conflicts(base: Historical, main: Historical, mark: Reference, mut out: Vec<str>)
+    fails { Error } {
+    let ids = branch_ids(mark.deleted, mark.delta)?
+    for id in mark.deleted {
+        if main.rows.contains(id) && main.vertex(id) != base.vertex(id) { out.push("vertex $id") }
+    }
+    for key in main.links.keys_view() {
+        if base.links.contains(key) { continue }
+        let .Some(e) = main.links.get_view(key) else { fail Error.Corrupt }
+        if ids.contains(e.src) || ids.contains(e.dst) {
+            out.push("incident edge ${e.src} ${e.label} ${e.dst}")
+        }
+    }
+}
+
+// One storage write publishes the graph changes, rebuilt derived keys,
+// optional catalog, reference removal, and exactly one journal revision.
+priv fn publish_branch(mut db: Database, mark: Reference)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let head = db.revision()?
+    let main = db.as_of(head)?
+    let patch = merge_patch(main, mark)
+    let c = main.catalog.clone()
+    if !extended(patch) {
+        publish(mut db, patch.delta, false, c, patch.name, Archive {})?
+        return
+    }
+    apply_reference(mut main, patch)?
+    let batch = kv.WriteBatch.new()
+    for id in patch.deleted { batch.delete(vertex_key(id)) }
+    for v in patch.delta.vertices { batch.put(vertex_key(v.id), encode_vertex(v)?) }
+    let touched: Set<Vec<u8>> = Set.new()
+    let known: Set<u64> = Set.new()
+    let rows: Vec<Vertex> = []
+    for id in main.rows.keys_view() {
+        let .Some(v) = main.rows.lookup(id) else { fail Error.Corrupt }
+        let _ = known.insert(id)
+        rows.push(v)
+    }
+    for e in patch.delta.edges { stage_edge(mut db, mut batch, mut touched, known, e, false)? }
+    for e in patch.delta.unlinks { stage_edge(mut db, mut batch, mut touched, known, e, true)? }
+    let _ = db.raw.scan_prefix_each(b"X", { k, _ => batch.delete(k) })?
+    let _ = db.raw.scan_prefix_each(b"N", { k, _ => batch.delete(k) })?
+    stage_indexes(mut db, mut batch, main.catalog, rows, known, true)?
+    stage_names(mut db, mut batch, rows, known, true)?
+    if patch.schema.is_some() { batch.put(b"C", std.json.encode(main.catalog)) }
+    batch.delete(ref_key(patch.name)?)
+    record_change(mut db, mut batch, Change {
+        batch: patch.delta, schema: patch.schema, merge_deletes: .Some(patch.deleted),
+    })?
+    db.raw.write_batch(batch)?
+}

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Build the embedded C library and run five clients against disposable stores.
+set -euo pipefail
+ulimit -c 0
+cd "$(dirname "$0")/.."
+work=$(mktemp -d "$PWD/.abi-check.XXXXXXXX")
+trap 'rm -r -- "$work"' EXIT
+blood --frozen build vein_abi --release --emit cdylib \
+    --emit-header "$work/generated.h" -o "$work/libvein.so"
+# Compiling both headers together checks the published function signatures.
+cc -std=c11 -O1 -Wall -Wextra -Werror -Ibindings -include "$work/generated.h" \
+    bindings/smoke.c -L"$work" -lvein -o "$work/smoke-c"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -Ibindings -include "$work/generated.h" \
+    bindings/smoke.cpp -L"$work" -lvein -o "$work/smoke-cxx"
+export LD_LIBRARY_PATH="$work${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LIBRARY_PATH="$work${LIBRARY_PATH:+:$LIBRARY_PATH}"
+"$work/smoke-c" "$work/c"
+"$work/smoke-cxx" "$work/cxx"
+python3 -B bindings/smoke.py "$work/libvein.so" "$work/python"
+(cd bindings/go && go test -count=1 -p=1 .)
+mkdir "$work/rust"
+cp -R bindings/rust/{Cargo.toml,Cargo.lock,src} "$work/rust/"
+cargo build --manifest-path "$work/rust/Cargo.toml" --locked --offline
+"$work/rust/target/debug/veindb" "$work/rust-db"
+if [[ $# == 2 ]]; then
+    "$1" -B scripts/compare ./vein-pilot --abi "$work/libvein.so" > "$2"
+elif [[ $# != 0 ]]; then
+    echo "usage: scripts/abi-check [comparison-python output.json]" >&2
+    exit 2
+fi

@@ -1,0 +1,77 @@
+namespace vein
+
+test "ranking windows distinguish gaps, dense ties and row numbers across nullable partitions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rank")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            product(1,"a",7,true), product(2,"a",7,true), product(3,"a",4,true),
+            product(4,"b",2,true),product(5,"b",1,true),product(6,"b",2,true),
+            Vertex { id: 7, kind: "Product" },
+            Vertex { id: 8, kind: "Product", props: r#"{"price":null,"sku":null}"# },
+            Vertex { id: 9, kind: "Product", props: r#"{"price":1}"# },
+        ] })?
+        let stmt = Select.prepare("SELECT id, RANK() OVER (PARTITION BY sku ORDER BY price DESC) AS r, DENSE_RANK() OVER (PARTITION BY sku ORDER BY price DESC) AS d, ROW_NUMBER() OVER (PARTITION BY sku ORDER BY price DESC) AS n FROM Product ORDER BY id")?
+        let result = db.select(stmt, QueryBudget {})?
+        let ranks: Vec<u64> = [1,1,3,1,3,1,2,2,1]
+        let dense: Vec<u64> = [1,1,2,1,2,1,2,2,1]
+        let number: Vec<u64> = [1,2,3,1,3,2,2,3,1]
+        for i in 0..9 {
+            assert result.rows[i][1] == .UInt(ranks[i])
+            assert result.rows[i][2] == .UInt(dense[i])
+            assert result.rows[i][3] == .UInt(number[i])
+        }
+        let all = db.read("SELECT id,RANK() OVER (ORDER BY price) AS r FROM Product ORDER BY id",[],QueryBudget {})?
+        assert all.rows[8][1] == .UInt(3)
+        let fields = Select.prepare("SELECT rank, dense_rank FROM Product")?
+        assert fields.terms[0].op == .Field && fields.terms[1].op == .Field
+        let calls: u64 = 0
+        let interrupted: Option<QueryResult> = try db.select_until(stmt, QueryBudget {}, { stats =>
+            if stats.matched == 9 { calls += 1 }
+            calls > 12
+        })
+        assert interrupted.is_none() && calls == 13
+    }
+}
+
+test "indexed join probes distinct left keys and preserves duplicate and NULL semantics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("join-plan")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch { vertices: [
+            Vertex { id: 1, kind: "Purchase", props: r#"{"sku":1}"# },
+            Vertex { id: 2, kind: "Purchase", props: r#"{"sku":1}"# },
+            Vertex { id: 3, kind: "Purchase", props: r#"{"sku":null}"# },
+        ] }
+        for i in 10..110 {
+            let code = i%25
+            batch.vertices.push(Vertex { id: i, kind: "Stock", props: "{\"sku\":$code}" })
+        }
+        db.commit(batch)?
+        let stmt = Select.prepare("SELECT Purchase.id, Stock.id FROM Purchase JOIN Stock ON Purchase.sku = Stock.sku")?
+        let expected = db.select(stmt,QueryBudget {})?
+        assert expected.rows.len() == 8 && expected.stats.examined == 206
+        db.migrate(Catalog { version: 1, indexes: [Index { name: "stock", kind: "Stock", fields: ["sku"] }] })?
+        let indexed = db.select(stmt,QueryBudget { max_examined: 107 })?
+        assert indexed.stats.examined == 107 && indexed.rows == expected.rows
+        let direct = Select.prepare("SELECT Stock.id, Purchase.id FROM Stock JOIN Purchase ON Stock.sku=Purchase.id WHERE Stock.id=26")?
+        let pair = db.select(direct,QueryBudget { max_examined: 2 })?
+        assert pair.stats.examined == 2 && pair.rows.len() == 1
+        let count: u64 = 0
+        let stopped: Option<QueryResult> = try db.select_until(stmt,QueryBudget {},{ stats =>
+            count = stats.matched
+            count == 3
+        })
+        assert stopped.is_none() && count == 3
+        let scanned: u64 = 0
+        let aborted: Option<QueryResult> = try db.select_until(stmt,QueryBudget {},{ stats =>
+            scanned = stats.examined
+            stats.examined == 105
+        })
+        assert aborted.is_none() && scanned == 105
+    }
+}

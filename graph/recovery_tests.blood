@@ -1,0 +1,127 @@
+namespace vein
+
+priv fn open_failure(path: str) -> bool needs { std.sys.Fs } {
+    let candidate: Option<Database> = try Database.open(path)
+    match move candidate {
+        .Some(db) => {
+            db.close_quiet()
+            false
+        }
+        .None => true
+    }
+}
+
+test "missing store and overlapping owners are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        assert open_failure(path)
+        assert !std.sys.Fs.exists(path)?
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            assert open_failure(path)
+        }
+        db.close()?
+        let raw = kv.KvDb.open(path)?
+        {
+            errdefer raw.close_quiet()
+            raw.put(b"!", b"another format")?
+        }
+        raw.close()?
+        assert open_failure(path)
+    }
+}
+
+test "shortened WAL loses the whole incomplete frame and retains its predecessor" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        let db = Database.create(path)?
+        let wal = db.raw.active_wal_path()
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [Vertex { id: 1, kind: "File" }] })?
+            db.commit(Batch {
+                vertices: [Vertex { id: 2, kind: "File" }],
+                edges: [Edge { src: 1, dst: 2, label: "Uses" }],
+            })?
+        }
+        db.close()?
+        let log = std.sys.Fs.read(wal)?
+        std.sys.Fs.write(wal, log.slice(0, log.len() - 3))?
+        let recovered = Database.open(path)?
+        {
+            errdefer recovered.close_quiet()
+            assert recovered.verify()? == Counts { vertices: 1, edges: 0 }
+            assert recovered.vertex(1)?.is_some()
+            assert recovered.vertex(2)?.is_none()
+        }
+        recovered.close()?
+    }
+}
+
+test "reverse corruption blocks backup and damaged backup cannot create a store" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("source")?)?
+        let image = {
+            errdefer db.close_quiet()
+            let e = Edge { src: 8, dst: 8, label: "L" }
+            db.commit(Batch { vertices: [Vertex { id: 8, kind: "V" }], edges: [e.clone()] })?
+            let bytes = db.backup()?
+            db.raw.delete(edge_key(e, .In)?)?
+            let invalid: Option<Vec<u8>> = try db.backup()
+            assert invalid.is_none()
+            bytes
+        }
+        db.close()?
+        image[16] = image[16] ^ 1
+        let dest = tmp.join("target")?
+        let result: Option<Database> = try Database.restore(dest, image)
+        match move result {
+            .Some(other) => {
+                other.close_quiet()
+                assert false
+            }
+            .None => { assert !std.sys.Fs.exists(dest)? }
+        }
+    }
+}
+
+test "version one and two backups restore, version one store upgrades atomically" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("legacy")?
+        defer tmp.close_quiet()
+        let path = tmp.join("source")?
+        let raw = kv.KvDb.open(path)?
+        let row = Vertex { id: 8, kind: "File" }
+        {
+            errdefer raw.close_quiet()
+            raw.put(b"!", b"vein/1")?
+            raw.put(vertex_key(8), std.json.encode(row))?
+        }
+        raw.close()?
+        let db = Database.open(path)?
+        defer db.close_quiet()
+        assert db.revision()? == 0 && db.verify()?.vertices == 1
+        let b2 = db.backup()?
+        assert std.bytes.eq(b2.view_of()[..8], b"VEINDB02")
+        let older = std.bytes.Bytes.new()
+        let payload = std.json.encode(LegacyImage { vertices: [row.clone()], edges: [] })
+        older.push_str("VEINDB01")
+        older.push_u64_be(std.hash.xxh64(payload, 0))
+        older.push_str(payload)
+        let first = Database.restore(tmp.join("one")?, older)?
+        defer first.close_quiet()
+        let second = Database.restore(tmp.join("two")?, b2)?
+        defer second.close_quiet()
+        assert first.backup()? == second.backup()?
+        db.commit(Batch { vertices: [named(9,"new")] })?
+        assert db.revision()? == 2 && db.verify()?.vertices == 2
+        assert db.as_of(1)?.vertex(8) == .Some(row.clone()) && db.as_of(1)?.vertex(9).is_none()
+    }
+}

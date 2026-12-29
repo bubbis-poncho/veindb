@@ -1,0 +1,153 @@
+namespace vein
+
+test "named histories maintain a shared base, disjoint edits merge and conflicts survive reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("history")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [named(1, "original"), named(2, "other")], edges: [imports(1, 2)] })?
+            db.name_snapshot("monday")?
+            db.branch("proposal", "monday")?
+            db.edit_branch("proposal", Batch { vertices: [named(1, "proposed")], unlinks: [imports(1, 2)] })?
+            db.commit(Batch { vertices: [named(2, "edited")] })?
+            assert db.diff("proposal")?.vertices.len() == 1
+            assert db.view("monday")?.vertex(1) == .Some(named(1, "original"))
+            assert db.view("proposal")?.vertex(1) == .Some(named(1, "proposed"))
+            assert db.view("proposal")?.edge(1, "Imports", 2)?.is_none()
+            assert db.conflicts("proposal")?.is_empty()
+            db.merge("proposal")?
+            assert db.vertex(2)? == .Some(named(2, "edited"))
+            assert db.vertex(1)? == .Some(named(1, "proposed"))
+            assert db.verify()?.edges == 0
+            db.branch("collision", "monday")?
+            db.edit_branch("collision", Batch { vertices: [named(1, "branch")] })?
+            db.flush()?
+        }
+        db.close()?
+        let reopened = Database.open(path)?
+        defer reopened.close_quiet()
+        assert reopened.conflicts("collision")?.len() == 1
+        let conflict: Option<()> = try reopened.merge("collision")
+        assert conflict.is_none()
+        let pinned: Option<()> = try reopened.retain_from(3)
+        assert pinned.is_none()
+        reopened.drop_reference("monday")?
+        reopened.drop_reference("collision")?
+        reopened.retain_from(3)?
+        assert reopened.history_start()? == 3
+        assert reopened.as_of(3)?.edge(1, "Imports", 2)?.is_some()
+        assert reopened.as_of(4)?.counts().vertices == 2
+        assert reopened.verify()?.edges == 0
+    }
+}
+
+test "differential restore validates base and target through corrections, migration and cascade" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("delta")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let fact = Vertex { id: 1, kind: "Fact", props: r#"{"start":10,"end":20}"# }
+        db.commit(Batch { vertices: [named(3, "Z"), fact.clone()], edges: [imports(3, 1)] })?
+        let before = db.revision()?
+        let full = db.backup()?
+        db.migrate(products())?
+        db.remove(3, .Cascade)?
+        fact.props = r#"{"start":12,"end":30}"#
+        db.commit(Batch { vertices: [fact] })?
+        let after = db.revision()?
+        assert db.as_of(before)?.valid_at("Fact", "start", "end", 10)?.len() == 1
+        assert db.as_of(after)?.valid_at("Fact", "start", "end", 10)?.is_empty()
+        assert db.as_of(after)?.valid_at("Fact", "start", "end", 30)?.is_empty()
+        let delta = db.differential(before)?
+        let restored = Database.restore_differential(tmp.join("copy")?, full, delta)?
+        defer restored.close_quiet()
+        assert restored.backup()? == db.backup()?
+        let wrong: Option<Database> = try Database.restore_differential(tmp.join("wrong")?, db.backup()?, delta)
+        if move wrong is .Some(other) {
+            other.close_quiet()
+            assert false
+        }
+        assert !std.sys.Fs.exists(tmp.join("wrong")?)?
+    }
+}
+
+test "full and differential archives include retained history and unmerged branch work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("archive")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a")] })?
+        db.retain_from(2)?
+        db.name_snapshot("day")?
+        let base = db.backup()?
+        db.branch("proposal", "day")?
+        db.edit_branch("proposal", Batch { vertices: [named(1,"reserved")] })?
+        db.commit(Batch { vertices: [named(2,"reserved")] })?
+        let delta = db.differential(2)?
+        let full = db.backup()?
+        let restored = Database.restore(tmp.join("first")?, full)?
+        defer restored.close_quiet()
+        let second = Database.restore_differential(tmp.join("second")?, base, delta)?
+        defer second.close_quiet()
+        assert restored.history_start()? == 2 && second.history_start()? == 2
+        assert restored.view("proposal")?.vertex(1) == .Some(named(1,"reserved"))
+        assert second.view("proposal")?.vertex(1) == .Some(named(1,"reserved"))
+        assert second.view("day")?.vertex(1) == .Some(named(1,"a"))
+        assert second.conflicts("proposal")?.len() == 1
+        assert second.backup()? == full
+        let fake = Change { revision: 3 }
+        db.raw.put(journal_key(3), std.json.encode(fake))?
+        let broken: Option<Counts> = try db.verify()
+        assert broken.is_none()
+    }
+}
+
+test "differential reapplies retention and restore checks intermediate history" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("floor")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a")] })?
+        db.commit(Batch { vertices: [named(1,"b")] })?
+        let base = db.backup()?
+        let invalid = decode_archive(base)?
+        invalid.events[1].batch.vertices[0].props = "broken"
+        let bad: Option<Image> = try replay_archive(invalid)
+        assert bad.is_none()
+        db.retain_from(2)?
+        db.commit(Batch { vertices: [named(1,"c")] })?
+        let delta = db.differential(3)?
+        let restored = Database.restore_differential(tmp.join("copy")?, base, delta)?
+        defer restored.close_quiet()
+        assert restored.history_start()? == 2 && restored.backup()? == db.backup()?
+        db.raw.put(b"!", b"unexpected")?
+        let broken: Option<Counts> = try db.verify()
+        assert broken.is_none()
+    }
+}
+
+test "compare main includes divergent edits and preview validates schema without writes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("compare")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [product(1,"a",1,true)] })?
+        db.name_snapshot("initial")?
+        db.branch("proposal", "initial")?
+        db.edit_branch("proposal", Batch { vertices: [product(2,"a",2,true)] })?
+        db.commit(Batch { vertices: [named(3,"other")] })?
+        let comparison = db.compare_main("proposal")?
+        assert comparison.main.vertices[0].id == 3 && comparison.named.vertices[0].id == 2
+        let rejected: Option<Counts> = try db.view("proposal")?.preview(products())
+        assert rejected.is_none()
+        assert db.view("initial")?.preview(products())?.vertices == 1
+        assert db.catalog()?.version == 0 && db.revision()? == 3
+    }
+}

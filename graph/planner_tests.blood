@@ -1,0 +1,70 @@
+namespace vein
+
+test "SQL optimizer selects safe index paths across page boundaries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plan")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..200 { batch.vertices.push(product(i, "sku-$i", i.to_i64() - 50, true)) }
+        batch.vertices.push(product(std.u64.MAX, "other", 11, false))
+        db.commit(batch)?
+        let q = Query.prepare("select id, price from Product where active=true and group='book' and price > -3 and price <= 90 order by id")?
+        let scan = db.query(q, QueryBudget {})?
+        db.migrate(products())?
+        let indexed = db.query(q, QueryBudget {})?
+        assert indexed.stats.plan == .Secondary
+        assert indexed.rows == scan.rows
+        assert indexed.stats.examined == 93
+        let all = Query.prepare("select id from Product where group='book' and price = 11")?
+        assert db.explain(all)?.plan == .Scan
+        assert db.query(all, QueryBudget {})?.rows.len() == 2
+        let by_sku = Query.prepare("select price from Product where sku=?")?.bind([.Text("other")])?
+        assert db.explain(by_sku)?.unique
+        assert db.query(by_sku, QueryBudget {})?.stats.examined == 1
+        db.commit(Batch { vertices: [product(std.u64.MAX, "other", 11, true)] })?
+        assert db.index_range("price", [r#""book""#, "11"], .None, .None, 5)?.len() == 2
+    }
+}
+
+test "bounded index estimates choose selective ranges and preserve unique shortcuts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("estimate")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..100 { batch.vertices.push(product(i, "sku-$i", i.to_i64(), true)) }
+        db.commit(batch)?
+        let q = Query.prepare("select id from Product where active=true and group='book' and price>=98 order by id")?
+        let expected = db.query(q, QueryBudget {})?
+        let cat = Catalog { version: 1, indexes: [
+            Index { name: "books", kind: "Product", fields: ["group", "active"] },
+            Index { name: "prices", kind: "Product", fields: ["price"] },
+        ] }
+        db.migrate(cat)?
+        let path = db.explain(q)?
+        assert path.index_name == "prices" && path.equality_columns == 0
+        assert path.estimated_rows == .Some(2) && !path.estimate_capped && path.sampled_paths == 2
+        let actual = db.query(q, QueryBudget { max_examined: 2 })?
+        assert actual.rows == expected.rows && actual.stats.examined == 2
+        let only = db.explain(Query.prepare("select id from Product where price=20")?)?
+        assert only.sampled_paths == 0 && only.estimated_rows.is_none()
+        let impossible = Query.prepare("select id from Product where group='book' and active=true and price>10 and price<5")?
+        assert db.explain(impossible)?.estimated_rows == .Some(0)
+        assert db.query(impossible, QueryBudget { max_examined: 0 })?.rows.is_empty()
+        for i in 0..10 { cat.indexes.push(Index { name: "group-$i", kind: "Product", fields: ["group"] }) }
+        cat.indexes.push(Index { name: "narrow", kind: "Product", fields: ["active", "group", "price"] })
+        cat.indexes.push(Index { name: "sku", kind: "Product", fields: ["sku"], unique: true })
+        cat.version = 2
+        db.migrate(cat)?
+        let broad = db.explain(Query.prepare("select id from Product where active=true and group='book'")?)?
+        assert broad.index_name == "books" && broad.estimate_capped
+        assert broad.estimated_rows == .Some(32) && broad.sampled_paths == 8
+        let late = db.explain(Query.prepare("select id from Product where active=true and group='book' and price=77")?)?
+        assert late.index_name == "narrow" && late.estimated_rows == .Some(1) && late.sampled_paths == 8
+        let unique = db.explain(Query.prepare("select id from Product where active=true and group='book' and sku='sku-1'")?)?
+        assert unique.unique && unique.sampled_paths == 0 && unique.index_name == "sku"
+    }
+}

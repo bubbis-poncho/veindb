@@ -1,0 +1,51 @@
+namespace vein
+
+test "retained segments compress only when smaller and verify decompressed content" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("segments")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..256 { batch.vertices.push(named(i, "segment-$i")) }
+        db.commit(batch)?
+        let .Some(raw) = db.raw.get(journal_key(2))? else { fail Error.Corrupt }
+        assert std.bytes.eq(raw.view_of()[..4], b"EJZ1")
+        let event = db.changes(1,1)?[0]
+        assert event.batch == batch && raw.len() < std.json.encode(event).len()
+        assert decode_change(std.json.encode(event))? == event
+        db.retain_from(2)?
+        assert db.verify()?.vertices == 256
+        let image = db.backup()?
+        let copy = Database.restore(tmp.join("copy")?, image)?
+        defer copy.close_quiet()
+        assert copy.backup()? == image
+        raw[8] = raw[8] ^ 1
+        let corrupt: Option<Change> = try decode_change(raw)
+        raw[4] = 255
+        let huge: Option<Change> = try decode_change(raw)
+        assert corrupt.is_none() && huge.is_none()
+    }
+}
+
+test "large byte arrays survive blob separation, update and snapshot reads" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blob")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let values: Vec<u8> = []
+        for i in 0..8192 { values.push((i % 256).to_u8()) }
+        let row = Vertex { kind: "Attachment", id: 8, props: "{\"data\":${std.json.encode(values)}}" }
+        db.commit(Batch { vertices: [row.clone()] })?
+        db.flush()?
+        assert db.raw.stats().blob_files > 0
+        let .Some(.Bytes(actual)) = db.field(8, "data", .Bytes)? else { fail Error.Corrupt }
+        assert actual == values
+        db.name_snapshot("before")?
+        db.commit(Batch { vertices: [named(8, "after")] })?
+        db.flush()?
+        assert db.view("before")?.vertex(8) == .Some(row.clone())
+        assert db.field_json(8, "data")?.is_none()
+    }
+}

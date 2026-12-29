@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Run the full VeinDB verification suite and record results in a fresh directory.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=${1:?Supply a new directory for the results}
+if [[ -e "$dest/inputs.sha256" ]]; then echo "Use a fresh output directory" >&2; exit 2; fi
+mkdir -p "$dest"
+inputs() {
+    sha256sum workspace.blood package.lock graph/*.blood pilot/*.blood profiles/*.blood cabi/*.{blood,c} \
+      bindings/*.{py,h,hpp,c,cpp} bindings/go/*.{go,mod} bindings/rust/Cargo.{lock,toml} bindings/rust/src/*.rs \
+      scripts/{check,smoke,abi-check,profile-check,feature-check,modularity-check,durable,v2-check,v2-trials}
+}
+inputs > "$dest/inputs.sha256"
+scripts/check > "$dest/check.log" 2>&1
+scripts/abi-check > "$dest/abi.log" 2>&1
+blood --frozen build vein_abi --release --emit cdylib -o ./libvein.so
+scripts/v2-trials ./vein-pilot --proof > "$dest/local.json"
+scripts/profile-check > "$dest/profiles.json" 2> "$dest/profiles.log"
+scripts/feature-check > "$dest/features.json" 2> "$dest/features.log"
+scripts/modularity-check > "$dest/modularity.json" 2> "$dest/modularity.log"
+sha256sum --quiet -c "$dest/inputs.sha256"
+sha256sum vein-pilot libvein.so > "$dest/clients.sha256"
+echo "Verified stable VeinDB inputs and recorded results in $dest"

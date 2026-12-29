@@ -1,0 +1,37 @@
+namespace agent_brain
+
+test "hybrid recall, sandbox branch merge, bitemporal audit, and MCP JSON-RPC" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-agent-brain")?
+        defer { tmp.close() ?? () }
+        let db = init_store(std.path.join(tmp.path(), "brain"))?
+        {
+            errdefer db.close_quiet()
+            seed_sample_brain(mut db)?
+
+            // 1. Hybrid recall combines BM25 + HNSW + graph distance
+            let hits = hybrid_recall(mut db, "WAL", [0.95, 0.25, 0.10, 0.05], 1, 80)?
+            assert hits.hits.len() >= 1
+
+            // 2. MCP initialize + tools/list + tools/call
+            let init_resp = handle_mcp_line(mut db, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)?
+            assert init_resp is .Some(s) && s.contains("veindb-agent-brain")
+
+            let list_resp = handle_mcp_line(mut db, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)?
+            assert list_resp is .Some(s) && s.contains("branch_sandbox")
+
+            let call_resp = handle_mcp_line(
+                mut db,
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"branch_sandbox","arguments":{"branch":"try_edit","id":199,"name":"draft","body":"speculative note","merge":false}}}"#,
+            )?
+            assert call_resp is .Some(s) && s.contains("changed_vertices")
+            // Dropped branch must not leak into main
+            assert db.vertex(199)? is .None
+
+            // 3. Bitemporal recall as of v1_beliefs
+            let past = recall_bitemporal(mut db, 25, "v1_beliefs")?
+            assert past.rows.len() == 5
+        }
+        db.close()?
+    }
+}

@@ -1,0 +1,107 @@
+namespace pilot
+
+// One-writer, full-sync, ungrouped cohort of the Rust durable update fixture.
+@derive(std.Json, std.Eq)
+priv struct Payload {
+    pub owner: u64 = 0,
+    pub slot: u64,
+    pub version: u64 = 0,
+    pub payload: str = "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+}
+
+priv fn checked_rows(mut db: vein.Database, rows: u64, steps: u64) -> Vec<Vec<u64>>
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let triples: Vec<Vec<u64>> = []
+    let count = db.counts()?
+    if count.vertices != rows || count.edges != 0 { fail Failure.WrongResult }
+    for slot in 0..rows {
+        let version = steps - 1 - (steps - 1 - slot) % rows + 1
+        let expected = Payload { slot, version }
+        let .Some(v) = db.vertex(slot)? else { fail Failure.WrongResult }
+        let actual = std.json.decode<Payload>(v.props) catch { _ => fail Failure.WrongResult }
+        if actual != expected || v.kind != "BenchDoc" || actual.payload.len() != 64 { fail Failure.WrongResult }
+        triples.push([actual.owner, actual.slot, actual.version])
+    }
+    triples
+}
+
+priv fn update_one(mut tx: vein.Transaction, rows: u64, step: u64)
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let slot = step % rows
+    let .Some(v) = tx.vertex(slot)? else { fail Failure.WrongResult }
+    let payload = std.json.decode<Payload>(v.props) catch { _ => fail Failure.WrongResult }
+    payload.version = step + 1
+    v.props = std.json.encode(payload)
+    tx.put_vertex(v)?
+    tx.commit()?
+}
+
+priv fn durable(path: str, mode: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let timed = mode == "durable"
+    let rows: u64 = if timed { 32 } else { 8 }
+    let warmup: u64 = if timed { 1000 } else { 8 }
+    let updates: u64 = if timed { 2000 } else { 50 }
+    if mode != "durable-recover" {
+        let db = vein.Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            let columns: Vec<vein.Column> = []
+            let fields: Vec<str> = ["owner","slot","version","payload"]
+            for field in fields {
+                let datatype = if field == "payload" { "text" } else { "int" }
+                columns.push(vein.Column { kind: "BenchDoc", field: field.clone(), datatype, required: true })
+            }
+            db.migrate(vein.Catalog { version: 1, columns })?
+            let batch = vein.Batch {}
+            for slot in 0..rows {
+                let props = std.json.encode(Payload { slot })
+                batch.vertices.push(vein.Vertex { kind: "BenchDoc", id: slot, props })
+            }
+            db.commit(batch)?
+            let prepare = std.perf.now_ns()
+            db.reserve_writes(2097152)?
+            if timed { std.sys.Stdio.write_out("reserve_ns=${std.perf.now_ns() - prepare}\n")? }
+        }
+        let tx = db.begin()
+        {
+            errdefer tx.close_quiet()
+            for step in 0..warmup { update_one(mut tx, rows, step)? }
+            let start = std.perf.now_ns()
+            for step in warmup..warmup + updates {
+                if !timed { std.sys.Stdio.write_out("BEGIN_TX\n")? }
+                update_one(mut tx, rows, step)?
+                if !timed { std.sys.Stdio.write_out("ACK\n")? }
+            }
+            let elapsed = std.perf.now_ns() - start
+            if timed {
+                std.sys.Stdio.write_out("wall_ns=$elapsed\n")?
+            } else if mode == "durable-ack" {
+                // Parent terminates this disposable worker after ACK. No close or checkpoint.
+                let input = std.bytes.Bytes.new()
+                let _ = std.sys.Stdio.read_in(mut input)?
+                fail Failure.WrongResult
+            }
+        }
+        let final_db = tx.rollback()
+        {
+            errdefer final_db.close_quiet()
+            let _ = checked_rows(mut final_db, rows, warmup + updates)?
+        }
+        final_db.close()?
+    }
+    let reader = vein.Database.open(path)?
+    {
+        errdefer reader.close_quiet()
+        let triples = checked_rows(mut reader, rows, warmup + updates)?
+        std.sys.Stdio.write_out("TRIPLES ${std.json.encode(triples)}\n")?
+        // Creation, schema and seed account for the first three revisions.
+        // Check the whole sequence, including updates overwritten by later turns.
+        let revision = reader.revision()?
+        if revision != 3 + warmup + updates { fail Failure.WrongResult }
+        if !timed && reader.verify()?.vertices != rows { fail Failure.WrongResult }
+        std.sys.Stdio.write_out("revision=$revision\n")?
+    }
+    reader.close()?
+    std.sys.Stdio.write_out("verified=$rows steps=${warmup + updates}\n")?
+}

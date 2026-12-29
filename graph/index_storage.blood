@@ -1,0 +1,123 @@
+namespace vein
+
+// An empty leading field was illegal in scalar keys. Use it as a reserved
+// discriminant so older catalog validators refuse these definitions and the
+// canonical JSON of existing indexes (including D03 base hashes) is unchanged.
+pub fn Index.projected(ix: Index) -> bool { !ix.fields.is_empty() && ix.fields[0].is_empty() }
+
+pub fn Index.spatial(name: str, kind: str, field: str) -> Index {
+    Index { name: name.clone(), kind: kind.clone(), fields: ["", "spatial", field.clone()] }
+}
+
+pub struct IntervalFields { pub begin: str, pub end: str }
+
+pub fn Index.interval(name: str, kind: str, fields: IntervalFields) -> Index {
+    Index { name: name.clone(), kind: kind.clone(), fields: ["", "interval", fields.begin.clone(), fields.end.clone()] }
+}
+
+// Persist exact source vectors. The choice of packing and graph topology
+// belongs to each reader and can change without rewriting committed rows.
+pub fn Index.search(name: str, options: SearchOptions) -> Index {
+    Index { name: name.clone(), kind: options.kind.clone(), fields: [
+        "", "search", options.text_field.clone(), options.vector_field.clone(), std.json.encode(options.dimensions),
+    ] }
+}
+
+priv fn search_spec(ix: Index, storage: VectorStorage) -> SearchOptions fails { Error } {
+    if ix.fields.len() != 5 { fail Error.InvalidRecord }
+    let dims = std.json.decode<u64>(ix.fields[4]) catch { _ => fail Error.InvalidRecord }
+    let text = ix.fields[2].clone()
+    let vector = ix.fields[3].clone()
+    if text == vector || vector.is_empty() != (dims == 0) || std.json.encode(dims) != ix.fields[4] {
+        fail Error.InvalidRecord
+    }
+    SearchOptions { kind: ix.kind.clone(), text_field: text, vector_field: vector, dimensions: dims, storage }
+}
+
+priv fn check_projection(ix: Index) fails { Error } {
+    if ix.full_text || ix.unique || !ix.where_true.is_empty() || !ix.include.is_empty() ||
+       ix.fields.len() < 3 { fail .InvalidRecord }
+    match ix.fields[1] {
+        "search" => { let _ = search_spec(ix, .Flat)? }
+        "spatial" => {
+            if ix.fields.len() != 3 || ix.fields[2].is_empty() { fail .InvalidRecord }
+        }
+        "interval" => {
+            if ix.fields.len() != 4 || ix.fields[2].is_empty() || ix.fields[3].is_empty() ||
+               ix.fields[2] == ix.fields[3] { fail .InvalidRecord }
+        }
+        _ => fail .InvalidRecord
+    }
+}
+
+priv fn projected_prefix(ix: Index) -> std.bytes.Bytes fails { Error } {
+    let p = secondary_prefix(ix.name)?
+    p.push_byte(6)
+    p
+}
+
+priv fn gram_prefix(ix: Index, gram: u32) -> std.bytes.Bytes fails { Error } {
+    let p = secondary_prefix(ix.name)?
+    p.push_byte(7)
+    p.push_u32_be(gram)
+    p
+}
+
+priv fn projected_entries(ix: Index, row: Vertex) -> Vec<kv.Entry> fails { Error } {
+    let entries: Vec<kv.Entry> = []
+    if ix.kind != row.kind { return entries }
+    check_projection(ix)?
+    let props = "{"
+    let width: u64 = if ix.fields[1] == "spatial" { 1 } else { 2 }
+    for i in 2..2 + width {
+        let field: view str = ix.fields[i]
+        if field.is_empty() { continue }
+        let .Some(raw) = property_json(row.props, field)? else { continue }
+        if raw == "null" { continue }
+        if props.len() > 1 { props.push(",") }
+        props.push(std.json.encode(field))
+        props.push(":")
+        props.push(raw)
+    }
+    if props.len() == 1 { return entries }
+    props.push("}")
+    let id = row.id
+    let fragment = Vertex { kind: row.kind.clone(), id, props }
+    let bytes = encode_vertex(fragment)?
+    match ix.fields[1] {
+        "spatial" => {
+            let probe = SpatialIndex { generation: 0, instance: 0 }
+            spatial_row(mut probe, row.kind, ix.fields[2], id, bytes)?
+        }
+        "interval" => {
+            let probe = IntervalIndex { generation: 0, instance: 0 }
+            index_interval(mut probe, row.kind, ix.fields[2], ix.fields[3], id, bytes)?
+        }
+        "search" => {
+            let options = search_spec(ix, .Flat)?
+            if !options.vector_field.is_empty() {
+                if property_json(fragment.props, options.vector_field)? is .Some(raw) {
+                    let .Vector(vector) = typed_value(raw, .Vector)? else { fail Error.InvalidRecord }
+                    if vector.len() != options.dimensions { fail Error.InvalidRecord }
+                    let _ = unit_vector(vector)?
+                }
+            }
+            if !options.text_field.is_empty() {
+                if property_json(fragment.props, options.text_field)? is .Some(raw) {
+                    let .String(s) = typed_value(raw, .String)? else { fail Error.InvalidRecord }
+                    let grams = trigrams(folded_text(s)?)
+                    for code in grams.items_view() {
+                        let key = gram_prefix(ix, code)?
+                        key.push_u64_be(id)
+                        entries.push(kv.Entry { key: key.into_vec(), value: [] })
+                    }
+                }
+            }
+        }
+        _ => fail .InvalidRecord
+    }
+    let key = projected_prefix(ix)?
+    key.push_u64_be(id)
+    entries.push(kv.Entry { key: key.into_vec(), value: bytes })
+    entries
+}

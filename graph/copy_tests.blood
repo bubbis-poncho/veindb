@@ -1,0 +1,74 @@
+namespace vein
+
+test "pagewise store copy preserves branches, history, indexes and independence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("copy")?
+        defer tmp.close_quiet()
+        let source = Database.create(tmp.join("source")?)?
+        defer source.close_quiet()
+        source.commit(Batch { vertices: [product(1,"a",1,true), product(2,"b",2,true)], edges: [imports(1,2)] })?
+        source.retain_from(2)?
+        source.migrate(products())?
+        source.name_snapshot("base")?
+        source.branch("pending", "base")?
+        source.edit_branch("pending", Batch { vertices: [product(2,"b",5,true)] })?
+        let path = tmp.join("copy")?
+        let budget = ScrubBudget { max_keys: 1 }
+        let before = source.backup()?
+        assert source.copy_to(path, budget)? == (Counts { vertices: 2, edges: 1 })
+        let duplicate: Option<Counts> = try source.copy_to(path, budget)
+        assert duplicate.is_none()
+        source.remove(1, .Cascade)?
+        let restored = Database.open(path)?
+        defer restored.close_quiet()
+        assert restored.backup()? == before
+        assert restored.history_start()? == 2
+        restored.merge("pending")?
+        assert restored.vertex(2)? == .Some(product(2,"b",5,true))
+        assert source.vertex(2)? == .Some(product(2,"b",2,true))
+        assert restored.verify()?.edges == 1
+        let partial = tmp.join("partial")?
+        let small: Option<Counts> = try source.copy_to(partial, ScrubBudget { max_keys: 1, max_bytes: 32 })
+        assert small.is_none() && open_failure(partial)
+        source.raw.put(b"Zunrecognized", b"failure at end")?
+        let broken = tmp.join("broken")?
+        let corrupt: Option<Counts> = try source.copy_to(broken, budget)
+        assert corrupt.is_none() && open_failure(broken)
+    }
+}
+
+test "interrupted copy exposes no partial usable database" {
+    for seed in 0..24 {
+        provide { WitnessDisk } {
+            provide { std.sys.SimFs } {
+                let db = Database.create("/source")?
+                let before: Vec<u8> = []
+                let result: Option<Counts> = .None
+                {
+                    errdefer db.close_quiet()
+                    db.commit(Batch { vertices: [named(1,"a"), named(2,"b")], edges: [imports(1,2)] })?
+                    before = db.backup()?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: seed, space: 0 })
+                    result = try db.copy_to("/copy", ScrubBudget { max_keys: 1 })
+                    let log = FaultLog.report()
+                    if seed == 0 { assert result.is_some() }
+                    if seed == 1 { assert log.eio > 0 && result.is_none() }
+                    std.sim.Disk.crash(seed)
+                }
+                db.close_quiet()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                let opened: Option<Database> = try Database.open("/copy")
+                match move opened {
+                    .None => { assert result.is_none() }
+                    .Some(copy) => {
+                        defer copy.close_quiet()
+                        assert copy.backup()? == before
+                    }
+                }
+                let source = Database.open("/source")?
+                defer source.close_quiet()
+                assert source.backup()? == before
+            }
+        }
+    }
+}

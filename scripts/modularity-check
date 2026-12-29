@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Check optional public API boundaries using the LLVM IR Blood actually emits."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+# Each positive witness must appear in its own consumer. The larger surface
+# below must be absent in minimal and in every unrelated consumer.
+REQUIRED = {
+    "sql": {"Select.prepare", "Select.bind", "Database.select"},
+    "graph": {"Database.dynamic_project", "Database.auto_walk", "Database.walk"},
+    "full_text": {"Database.search_postings"},
+    "vector": {"Database.search_index", "Database.search_current"},
+    "geospatial": {"Database.spatial_index", "Database.spatial_current"},
+    "history": {"Database.branch", "Database.name_snapshot", "Database.edit_branch",
+                "Database.view", "Database.merge"},
+    "columnar": {"Database.analyze_int"},
+    "reactive": {"Database.watch", "Database.poll_rows"},
+}
+CORE = {"Database.commit", "Database.query", "Database.field_json", "Database.migrate"}
+MODULES = {
+    "sql": ["query_sql", "relational", "relational_exec", "relational_plan", "spill"],
+    "graph": ["dynamic", "dynamic_disk", "walk", "projection", "disk_projection",
+              "disk_projection_build", "pattern"],
+    "full_text": [],
+    "vector": ["search_refresh", "adaptive_vectors", "adaptive_vector_search"],
+    "geospatial": ["spatial", "filter_time", "tree_refresh"],
+    "history": ["history", "bitemporal", "branch", "history_spill", "relational_history"],
+    "columnar": ["columnar", "column_numeric", "column_numeric_exec"],
+    "reactive": ["live", "watch"],
+}
+EXTRA = {
+    "full_text": {"Database.word_index", "Database.substring_ids"},
+    "vector": {"Database.stored_search"},
+    "geospatial": {"Database.stored_spatial"},
+    "history": {"Historical.query"},
+}
+PUBLIC = re.compile(rb"(?m)^pub fn ([A-Za-z0-9_.]+)\(")
+NAME = re.compile(rb'^@\.fn_([0-9a-f]{32}) = .*c"(vein:vein|profiles:profiles)\.([^"\\]+)\\00"')
+SYMBOL = re.compile(rb'@blood\$(vein_vein|profiles_profiles)\.[^ (]*\$([a-f0-9]{32})\(')
+
+
+def check(condition, message):
+    if not condition:
+        raise SystemExit(f"modularity-check: {message}")
+
+
+def source():
+    inputs = [ROOT / "workspace.blood", ROOT / "package.lock"]
+    for folder in ("graph", "profiles"):
+        inputs.extend(sorted((ROOT / folder).glob("*.blood")))
+    digest = hashlib.sha256()
+    for path in inputs:
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest.update(f"{sha}  {path.relative_to(ROOT)}\n".encode())
+    return digest.hexdigest()
+
+
+def surfaces():
+    public = {}
+    for path in (ROOT / "graph").glob("*.blood"):
+        if not path.stem.endswith("_tests"):
+            public[path.stem] = {m.decode() for m in PUBLIC.findall(path.read_bytes())}
+    known = set().union(*public.values())
+    result = {}
+    for feature, modules in MODULES.items():
+        names = REQUIRED[feature] | EXTRA.get(feature, set())
+        for module in modules:
+            check(module in public, f"unaccounted source module {module}")
+            names |= public[module]
+        # Batch publication checks retained revisions even without time travel.
+        names.discard("Database.history_start")
+        check(not names - known, f"unknown public APIs {sorted(names - known)}")
+        result[feature] = names
+    return result, known
+
+
+def inventory(folder: Path, profile: str):
+    # Blood specializes methods. Join their opaque IDs to the compiler's
+    # full source names instead of guessing truncated/mangled symbol names.
+    names = {}
+    definitions = set()
+    shards = sorted(folder.glob("*.ll"))
+    check(shards, f"{profile}: missing LLVM shards")
+    for path in shards:
+        with path.open("rb") as stream:
+            for line in stream:
+                if line.startswith(b"@.fn_"):
+                    match = NAME.search(line)
+                    if match:
+                        token, package, name = match.groups()
+                        identity = (package.split(b":")[0], name.decode())
+                        check(names.setdefault(token, identity) == identity, "ambiguous symbol metadata")
+                elif line.startswith(b"define ") and (
+                    b"@blood$vein_vein." in line or b"@blood$profiles_profiles." in line
+                ):
+                    match = SYMBOL.search(line)
+                    check(match, f"{profile}: unknown definition format in {path.name}")
+                    definitions.add(match[2])
+    check(definitions == names.keys(), f"{profile}: definition and metadata inventories disagree")
+    entries = {name for package, name in names.values() if package == b"profiles" and name.endswith(".main")}
+    check(entries == {profile + ".main"}, f"{profile}: unexpected entry points {sorted(entries)}")
+    emitted = {name for package, name in names.values() if package == b"vein"}
+    check(CORE <= emitted, f"{profile}: missing core definitions {sorted(CORE - emitted)}")
+    return emitted, len(shards), len(definitions)
+
+
+def run(profile, groups, known):
+    entry = f"profiles.{profile}.main"
+    with tempfile.TemporaryDirectory(prefix=".modularity-", dir=ROOT) as temp:
+        output = Path(temp) / "ir"
+        proc = subprocess.run(
+            ["blood", "--frozen", "build", entry, "--emit=ir", "-o", str(output)],
+            cwd=ROOT, stdout=sys.stderr,
+        )
+        if proc.returncode:
+            raise SystemExit(proc.returncode)
+        emitted, shards, definitions = inventory(output, profile)
+    required = REQUIRED.get(profile, set())
+    check(required <= emitted, f"{entry}: missing positive controls {sorted(required - emitted)}")
+    forbidden = set().union(*(names for label, names in groups.items() if label != profile))
+    check(not forbidden & emitted, f"{entry}: optional API leak {sorted(forbidden & emitted)}")
+    present = emitted & known
+    print(f"{entry}: {len(present)} public definitions, {len(forbidden)} optional APIs excluded", file=sys.stderr)
+    return {
+        "entry": entry, "shards": shards, "specializations_including_client": definitions,
+        "public_definitions": sorted(present), "forbidden_apis_checked": len(forbidden),
+        "passed": True,
+    }
+
+
+def main():
+    requested = sys.argv[1:] or list(REQUIRED)
+    check(len(requested) == len(set(requested)), "duplicate consumer")
+    check(set(requested) <= REQUIRED.keys(), "choose from " + ", ".join(REQUIRED))
+    initial = source()
+    groups, known = surfaces()
+    version = subprocess.check_output(["blood", "--version"], cwd=ROOT, text=True).strip()
+    results = {name: run(name, groups, known) for name in ["minimal", *requested]}
+    check(source() == initial, "inputs changed during compilation")
+    print(json.dumps({
+        "compiler": version, "source_sha256": initial, "mode": "blood --frozen build --emit=ir",
+        "complete_matrix": set(requested) == REQUIRED.keys(),
+        "feature_apis": {name: sorted(group) for name, group in groups.items()},
+        "positive_controls": {name: sorted(group) for name, group in REQUIRED.items()},
+        "profiles": results,
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    main()

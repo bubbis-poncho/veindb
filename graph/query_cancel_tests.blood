@@ -1,0 +1,108 @@
+namespace vein
+
+test "cooperative cancellation stops rejected rows and preserves the bound query" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cancel")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..100 { batch.vertices.push(product(i,"$i",i.to_i64(),true)) }
+        db.commit(batch)?
+        let q = Query.prepare("select id from Product where price > ? order by price desc")?.bind([.UInt(1000)])?
+        let seen: u64 = 0
+        let rows: u64 = 0
+        let result = db.query_each_until(q, QueryBudget { max_examined: 5 }, { progress =>
+            progress.examined == 5
+        }, { _ =>
+            rows += 1
+            true
+        }) catch { QueryCancelled { stats } => {
+            seen = stats.examined
+            assert stats.matched == 0 && !stats.stopped
+            stats
+        }
+        _ => fail Error.Conflict
+        }
+        assert result.examined == 5 && seen == 5 && rows == 0
+        assert db.query_until(q, QueryBudget {}, { _ => false })?.stats.examined == 100
+    }
+}
+
+test "cooperative cancellation reaches full-sort comparisons, top K input and buffered delivery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cancel")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..160 { batch.vertices.push(product(i,"$i",((i*37)%59).to_i64(),true)) }
+        db.commit(batch)?
+        let q = Query.prepare("select id from Product order by price desc")?
+        let checks: u64 = 0
+        let rows: u64 = 0
+        let sorting: Option<QueryStats> = try db.query_each_until(q, QueryBudget {}, { progress =>
+            if progress.examined == 160 && progress.returned == 0 { checks += 1 }
+            checks == 3
+        }, { _ =>
+            rows += 1
+            true
+        })
+        assert sorting.is_none() && checks == 3 && rows == 0
+        let top = q.clone()
+        top.limit = 5
+        let seen: u64 = 0
+        let stopped: Option<QueryResult> = try db.query_until(top, QueryBudget {}, { progress =>
+            seen = progress.matched
+            seen == 25
+        })
+        assert stopped.is_none() && seen == 25
+        let delivery: Option<QueryStats> = try db.query_each_until(top, QueryBudget {}, { progress =>
+            progress.returned == 2
+        }, { _ =>
+            rows += 1
+            true
+        })
+        assert delivery.is_none() && rows == 2
+        let consumer = db.query_each_until(top, QueryBudget {}, { _ => false }, { _ => false })?
+        assert consumer.stopped && consumer.examined == 160 && consumer.returned == 1
+        let sorted = db.query(q, QueryBudget {})?
+        assert db.query_until(top, QueryBudget {}, { _ => false })?.rows == sorted.rows.slice(0,5)
+    }
+}
+
+test "cooperative cancellation handles empty scans, direct reads and secondary index pages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cancel")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let empty: Option<QueryResult> = try db.query_until(Query { kind: "Product" }, QueryBudget {}, { _ => true })
+        assert empty.is_none()
+        let batch = Batch {}
+        for i in 0..200 { batch.vertices.push(product(i,"$i",i.to_i64(),true)) }
+        db.commit(batch)?
+        db.migrate(products())?
+        let query = Query.prepare("select id from Product where active=true and group='book' and price>=0 and id>500 order by price")?
+        let seen: u64 = 0
+        let interrupted: Option<QueryResult> = try db.query_until(query, QueryBudget {}, { progress =>
+            seen = progress.examined
+            progress.plan == .Secondary && seen == 65 && progress.matched == 0
+        })
+        assert interrupted.is_none() && seen == 65
+        let direct = Query.prepare("select id from Product where id=1")?
+        let immediate: Option<QueryResult> = try db.query_until(direct, QueryBudget {}, { progress =>
+            progress.examined == 0 && progress.plan == .Primary
+        })
+        assert immediate.is_none()
+        assert db.query_until(direct, QueryBudget {}, { _ => false })?.rows[0][0] == .UInt(1)
+        let delivered: u64 = 0
+        let streamed: Option<QueryStats> = try db.query_each_until(Query { kind: "Product" }, QueryBudget {}, { progress =>
+            progress.examined == 3
+        }, { _ =>
+            delivered += 1
+            true
+        })
+        assert streamed.is_none() && delivered == 3
+    }
+}

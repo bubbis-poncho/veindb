@@ -1,0 +1,169 @@
+namespace vein
+
+/// Limits apply to one source page. Bytes include key and value lengths.
+/// Inspection also checks the declared uncompressed length of each EJZ1
+/// event against max_bytes before decoding it.
+@derive(Copy)
+pub struct ScrubBudget {
+    pub max_keys: u64 = 256,
+    pub max_bytes: u64 = 16777216,
+    pub max_probes: u64 = 65536,
+}
+
+@derive(Copy)
+pub struct ScrubPage {
+    pub keys: u64 = 0,
+    pub bytes: u64 = 0,
+    pub probes: u64 = 0,
+}
+
+pub struct ScrubCursor {
+    priv owner: u64,
+    priv sequence: u64,
+    priv head: u64,
+    priv floor: u64,
+    priv journal: u64,
+    priv start: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv complete: bool = false,
+    priv scanned: u64 = 0,
+    priv live: Counts = Counts { vertices: 0, edges: 0 },
+    priv expected_names: u64 = 0,
+    priv names: u64 = 0,
+    priv back: u64 = 0,
+    priv expected_indexes: u64 = 0,
+    priv indexes: u64 = 0,
+    priv header: bool = false,
+    priv catalog: Catalog = Catalog {},
+    priv history: Catalog = Catalog {},
+    priv pending: Map<str, Corpus> = Map.new(),
+}
+
+pub fn ScrubCursor.done(cursor: ScrubCursor) -> bool { cursor.complete }
+pub fn ScrubCursor.keys(cursor: ScrubCursor) -> u64 { cursor.scanned }
+pub fn ScrubCursor.counts(cursor: ScrubCursor) -> Counts { cursor.live }
+pub fn ScrubCursor.revision(cursor: ScrubCursor) -> u64 { cursor.head }
+
+/// Start a read-only walk of this handle's live keys. Only fixed-size metadata
+/// is required here. The catalog is encountered by the ordered source scan.
+pub fn Database.scrub(mut db: Database) -> ScrubCursor needs { std.sys.Fs } fails { Error, kv.Error } {
+    let head = db.revision()?
+    let floor = db.history_start()?
+    if (head == 0 && floor != 1) || (head > 0 && floor > head) { fail Error.Corrupt }
+    ScrubCursor { owner: db.instance, sequence: db.raw.stats().next_seq, head, floor, journal: floor - 1 }
+}
+
+priv fn check_scrub_end(cursor: ScrubCursor) fails { Error } {
+    if !cursor.header || cursor.journal != cursor.head || cursor.names != cursor.expected_names ||
+       cursor.back != cursor.live.edges || cursor.indexes != cursor.expected_indexes ||
+       !cursor.pending.is_empty() || cursor.history != cursor.catalog { fail .Corrupt }
+}
+
+priv fn scrub_probe(mut page: ScrubPage, budget: ScrubBudget) fails { Error } {
+    if page.probes == budget.max_probes { fail .TooLarge }
+    page.probes += 1
+}
+
+priv fn scrub_vertex(mut db: Database, mut cursor: ScrubCursor, item: kv.Entry,
+    mut page: ScrubPage, budget: ScrubBudget) needs { std.sys.Fs } fails { Error, kv.Error } {
+    if item.key.len() != 9 { fail Error.Corrupt }
+    let id = std.bytes.load_u64_be(item.key, 1)
+    let v = decode_vertex(item.value, id)?
+    if !valid_vertex(v) { fail Error.Corrupt }
+    verify_vertex_encoding(item.value, v)?
+    validate_columns(cursor.catalog, v)?
+    if !v.name.is_empty() {
+        scrub_probe(mut page, budget)?
+        if db.resolve(v.kind, v.name)? != .Some(v.id) { fail Error.Corrupt }
+        cursor.expected_names += 1
+    }
+    for ix in cursor.catalog.indexes {
+        for entry in index_entries(ix, v, mut cursor.pending)? {
+            scrub_probe(mut page, budget)?
+            let .Some(stored) = db.raw.get(entry.key)? else { fail Error.Corrupt }
+            verify_index_value(ix, id, entry.value, stored)?
+            cursor.expected_indexes += 1
+        }
+    }
+    cursor.live.vertices += 1
+}
+
+priv fn scrub_edge(mut db: Database, mut cursor: ScrubCursor, item: kv.Entry,
+    mut page: ScrubPage, budget: ScrubBudget) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let edge = decode_edge(item.key, item.value)?
+    if !valid_props(edge.props) { fail Error.Corrupt }
+    scrub_probe(mut page, budget)?
+    if !db.raw.contains(vertex_key(edge.src))? { fail Error.Corrupt }
+    scrub_probe(mut page, budget)?
+    if !db.raw.contains(vertex_key(edge.dst))? { fail Error.Corrupt }
+    scrub_probe(mut page, budget)?
+    let .Some(reverse) = db.raw.get(edge_key(edge, .In)?)? else { fail Error.Corrupt }
+    if !reverse.is_empty() { fail Error.Corrupt }
+    cursor.live.edges += 1
+}
+
+// Forward witnesses prove membership. Counting all keys in each derived
+// family then detects orphans without retaining a global set of identifiers.
+priv fn scrub_item(mut db: Database, mut cursor: ScrubCursor, item: kv.Entry,
+    mut page: ScrubPage, budget: ScrubBudget) needs { std.sys.Fs } fails { Error, kv.Error } {
+    if item.key.is_empty() { fail Error.Corrupt }
+    match item.key[0] {
+        'V' => scrub_vertex(mut db, mut cursor, item, mut page, budget)?
+        'O' => scrub_edge(mut db, mut cursor, item, mut page, budget)?
+        'N' => {
+            if item.value.len() != 8 { fail Error.Corrupt }
+            cursor.names += 1
+        }
+        'I' => {
+            if !item.value.is_empty() { fail Error.Corrupt }
+            cursor.back += 1
+        }
+        'X' => scrub_secondary(mut cursor, item)?
+        'J' => scrub_journal(mut cursor, item, budget.max_bytes)?
+        'H' => scrub_reference(cursor, item)?
+        _ => scrub_metadata(mut cursor, item)?
+    }
+}
+
+/// A rejected page leaves the continuation untouched. An exact multiple
+/// of the key limit may require an empty final page to prove exhaustion.
+pub fn Database.scrub_page(mut db: Database, mut cursor: ScrubCursor, budget: ScrubBudget) -> ScrubPage
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let items: Vec<kv.Entry> = []
+    checked_page(mut db, mut cursor, budget, mut items)?
+}
+
+// The backup writer reuses only rows that passed this exact page's checks.
+priv fn checked_page(mut db: Database, mut cursor: ScrubCursor, budget: ScrubBudget,
+    mut items: Vec<kv.Entry>) -> ScrubPage needs { std.sys.Fs } fails { Error, kv.Error } {
+    if budget.max_keys == 0 || budget.max_bytes == 0 { fail Error.InvalidLimit }
+    if db.instance != cursor.owner || db.raw.stats().next_seq != cursor.sequence ||
+       db.revision()? != cursor.head { fail Error.Conflict }
+    let page = ScrubPage {}
+    if cursor.complete { return page }
+    let stop = false
+    let _ = db.raw.scan_each_while(.Some(cursor.start.view_of()), .None, { key, value =>
+        let bytes = key.len() + value.len()
+        if bytes > budget.max_bytes - page.bytes { stop = true }
+        else {
+            items.push(kv.Entry { key: key.to_vec(), value: value.to_vec() })
+            page.keys += 1
+            page.bytes += bytes
+            stop = page.keys == budget.max_keys
+        }
+        !stop
+    })?
+    if stop && items.is_empty() { fail Error.TooLarge }
+    let next = cursor.clone()
+    for item in items { scrub_item(mut db, mut next, item, mut page, budget)? }
+    next.scanned += page.keys
+    if stop {
+        next.start.clear()
+        next.start.push_bytes(items[items.len() - 1].key)
+        next.start.push_byte(0)
+    } else {
+        check_scrub_end(next)?
+        next.complete = true
+    }
+    cursor = move next
+    page
+}

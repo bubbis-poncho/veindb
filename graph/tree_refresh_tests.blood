@@ -1,0 +1,36 @@
+namespace vein
+
+test "tree refresh reads only changed IDs, repacks tombstones and refuses changed definitions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tree-refresh")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("a")?)?
+        defer db.close_quiet()
+        db.migrate(places_catalog())?
+        let props = r#"{"p":[1,1],"start":1,"end":3}"#
+        db.commit(Batch { vertices: [place(1,props),place(2,props),place(3,props)] })?
+        let box = Box2D { min_x: 1.0, min_y: 1.0, max_x: 2.0, max_y: 2.0 }
+        let space = db.stored_spatial("space")?
+        let time = db.stored_intervals("time")?
+        let raw = db.spatial_index("Place","p")?
+        db.commit(Batch { vertices: [place(2,r#"{"p":[3,3],"start":3,"end":5}"#)] })?
+        assert db.refresh_spatial(mut space,1)?.buffered == 1
+        assert db.refresh_intervals(mut time,1)?.touched == 1
+        assert db.spatial_current(space,box)?.ids() == [1,3]
+        assert db.interval_current(time,0,3)?.ids() == [1,3]
+        assert db.interval_current(time,3,4)?.ids() == [2]
+        db.remove(3,.Cascade)?
+        db.commit(Batch { vertices: [place(4,props)] })?
+        assert db.refresh_spatial(mut space,1)?.repacked
+        assert db.refresh_intervals(mut time,1)?.repacked
+        assert db.refresh_spatial(mut raw,10)?.buffered == 3
+        assert db.spatial_current(space,box)?.ids() == [1,4]
+        assert db.spatial_current(raw,box)?.ids() == [1,4]
+        assert db.interval_current(time,0,3)?.ids() == [1,4]
+        assert db.refresh_intervals(mut time,1)?.touched == 0
+        db.migrate(Catalog { version: 2, indexes: [Index.spatial("space","Place","different")] })?
+        let a: Option<TreeRefresh> = try db.refresh_spatial(mut space,1)
+        let b: Option<TreeRefresh> = try db.refresh_intervals(mut time,1)
+        assert a.is_none() && b.is_none() && space.intersect(box)?.ids() == [1,4]
+    }
+}

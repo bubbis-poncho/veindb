@@ -1,0 +1,127 @@
+namespace vein
+
+test "watch keys projected rows by source ID and coalesces only through the poll boundary" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("watch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            product(1,"a",7,true), product(2,"b",7,true), product(3,"c",8,false),
+        ] })?
+        let q = Query.prepare("SELECT price FROM Product WHERE active=? AND price>=?")?.bind([.Bool(true), .UInt(5)])?
+        let w = db.watch(q, QueryBudget {})?
+        assert w.columns().len() == 1 && w.columns()[0] == "price"
+        assert w.ids().len() == 2 && w.logical_bytes() == 128
+        assert w.row(1) == w.row(2) && w.row(1) == .Some([.UInt(7)])
+        assert w.row(3).is_none()
+        db.commit(Batch { vertices: [
+            product(1,"changed",10,true), product(2,"b",9,false), product(3,"c",10,true),
+        ] })?
+        db.commit(Batch { vertices: [product(1,"ignored",7,true),product(3,"c",12,true)] })?
+        db.remove(3, .Restrict)?
+        let changes = db.poll_rows(mut w, 2)?
+        assert w.revision() == 4 && changes.len() == 2
+        assert changes[0] == (RowDifference { id: 2, before: .Some([.UInt(7)]), after: .None })
+        assert changes[1] == (RowDifference { id: 3, before: .None, after: .Some([.UInt(12)]) })
+        assert w.row(3) == .Some([.UInt(12)]) && w.row(2).is_none()
+        db.commit(Batch { vertices: [product(3,"new",8,true), Vertex { id: 1, kind: "Other" }] })?
+        let next = db.poll_rows(mut w, std.u64.MAX)?
+        assert next.len() == 2 && next[0].id == 1 && next[0].after.is_none()
+        assert next[1] == (RowDifference { id: 3, before: .Some([.UInt(12)]), after: .Some([.UInt(8)]) })
+        assert w.ids().len() == 1 && w.logical_bytes() == 64
+        assert db.poll_rows(mut w, 1)?.is_empty()
+        db.remove(3, .Restrict)?
+        let last = db.poll_rows(mut w, 1)?
+        assert last.len() == 1 && last[0].id == 3 && last[0].after.is_none()
+        assert w.ids().is_empty() && w.logical_bytes() == 0
+    }
+}
+
+test "watch refuses unsupported shapes and detects owner, expiration and invalid pages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("watch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        let budget = QueryBudget {}
+        let bad: Vec<str> = [
+            "SELECT sku FROM Product WHERE active=?",
+            "SELECT sku FROM Product ORDER BY sku",
+            "SELECT sku FROM Product LIMIT 1",
+        ]
+        for sql in bad {
+            let refused: Option<RowWatch> = try db.watch(Query.prepare(sql)?, budget)
+            assert refused.is_none()
+        }
+        let w = db.watch(Query.prepare("SELECT sku FROM Product")?, budget)?
+        let foreign: Option<Vec<RowDifference>> = try other.poll_rows(mut w, 1)
+        assert foreign.is_none()
+        let invalid: Option<Vec<RowDifference>> = try db.poll_rows(mut w, 0)
+        assert invalid.is_none()
+        db.commit(Batch { vertices: [product(1,"a",10,true)] })?
+        db.retain_from(2)?
+        let stale: Option<Vec<RowDifference>> = try db.poll_rows(mut w, 1)
+        assert stale.is_none() && w.revision() == 1 && w.ids().is_empty()
+    }
+}
+
+test "watch charges projected bytes, retained rows and edited vertices before publication" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("watch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [product(1,"a",10,true), product(2,"bb",11,true)] })?
+        let q = Query.prepare("SELECT sku FROM Product WHERE active=true")?
+        let no_bytes: Option<RowWatch> = try db.watch(q, QueryBudget { max_bytes: 130 })
+        let no_rows: Option<RowWatch> = try db.watch(q, QueryBudget { max_buffered_rows: 1 })
+        assert no_bytes.is_none() && no_rows.is_none()
+        let w = db.watch(q, QueryBudget { max_examined: 2, max_bytes: 131, max_buffered_rows: 2 })?
+        assert w.logical_bytes() == 131
+        db.commit(Batch { vertices: [product(1,"aa",10,true)] })?
+        let large: Option<Vec<RowDifference>> = try db.poll_rows(mut w, 1)
+        assert large.is_none() && w.revision() == 2 && w.row(1) == .Some([.Text("a")])
+        db.commit(Batch { vertices: [product(2,"b",11,true)] })?
+        assert db.poll_rows(mut w, 2)?.len() == 2 && w.logical_bytes() == 131
+        db.commit(Batch { vertices: [product(3,"",12,true)] })?
+        let extra: Option<Vec<RowDifference>> = try db.poll_rows(mut w, 1)
+        assert extra.is_none() && w.revision() == 4 && w.row(3).is_none()
+        db.remove(1, .Restrict)?
+        db.commit(Batch { vertices: [product(2,"c",11,true)] })?
+        let work: Option<Vec<RowDifference>> = try db.poll_rows(mut w, 3)
+        assert work.is_none() && w.revision() == 4 && w.logical_bytes() == 131
+        assert db.poll_rows(mut w, 2)?.len() == 2 && w.logical_bytes() == 129
+        assert db.poll_rows(mut w, 1)?.len() == 1 && w.row(2) == .Some([.Text("c")])
+        db.commit(Batch { vertices: [Vertex { kind: "Product", id: 2, props: r#"{"active":true,"sku":[]}"# }] })?
+        let broken: Option<Vec<RowDifference>> = try db.poll_rows(mut w, 1)
+        assert broken.is_none() && w.row(2) == .Some([.Text("c")]) && w.revision() == 7
+    }
+}
+
+test "watch uses indexed seed and follows unique key swaps without rescanning" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("watch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            product(1,"a",7,true), product(2,"b",8,true), product(3,"c",9,true),
+        ] })?
+        db.migrate(products())?
+        let q = Query.prepare("SELECT id, props.price FROM Product WHERE sku=?")?.bind([.Text("a")])?
+        let budget = QueryBudget { max_buffered_rows: 1, max_examined: 2, max_bytes: 96 }
+        let w = db.watch(q, budget)?
+        assert w.logical_bytes() == 96 && w.row(1) == .Some([.UInt(1), .UInt(7)])
+        db.commit(Batch { vertices: [product(1,"b",7,true), product(2,"a",8,true)] })?
+        let changes = db.poll_rows(mut w, 1)?
+        assert changes.len() == 2 && changes[0].id == 1 && changes[1].id == 2
+        assert w.row(1).is_none() && w.row(2) == .Some([.UInt(2), .UInt(8)])
+        assert w.logical_bytes() == 96 && w.ids().len() == 1
+        db.commit(Batch { edges: [Edge { src: 2, dst: 1, label: "link" }] })?
+        assert db.poll_rows(mut w, 1)?.is_empty() && w.revision() == db.revision()?
+        assert w.row(2) == .Some(db.query(q, budget)?.rows[0].clone())
+    }
+}

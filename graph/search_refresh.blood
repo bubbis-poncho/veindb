@@ -1,0 +1,178 @@
+namespace vein
+
+/// Counts describe one successful refresh. Touched IDs include other kinds.
+/// Vector reads count additional point lookups for rebuilding packed links.
+pub struct SearchRefresh {
+    pub from_revision: u64,
+    pub revision: u64,
+    pub touched: u64 = 0,
+    pub replaced: u64 = 0,
+    pub removed: u64 = 0,
+    pub rebuilt_graph: bool = false,
+    pub retired: u64 = 0,
+    pub recent: u64 = 0,
+    pub rebuilt_vectors: u64 = 0,
+    pub vector_reads: u64 = 0,
+}
+
+// Coalescing by identity means only the final value must be projectable.
+// No list of intermediate vertex bodies is retained.
+priv fn search_changes(mut db: Database, after: u64, head: u64) -> Vec<u64>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let ids: Set<u64> = Set.new()
+    let pos = after
+    while pos < head {
+        let events = db.changes(pos, 32)?
+        if events.is_empty() { fail Error.Corrupt }
+        for event in events {
+            for id in event.deleted_ids() { let _ = ids.insert(id) }
+            for v in event.batch.vertices { let _ = ids.insert(v.id) }
+            pos = event.revision
+        }
+    }
+    let ordered: Vec<u64> = []
+    for id in ids.items_view() { ordered.push(id) }
+    ordered.sort()
+    ordered
+}
+
+// Reproduce the original insertion order after a replacement, deletion or
+// out-of-order insertion. A packed node has already discarded its full
+// insertion vector. Only those unchanged nodes require a new point read.
+priv fn rebuild_links(mut db: Database, index: SearchIndex, changed: Set<u64>,
+    staged: SearchIndex, mut stats: SearchRefresh) -> VectorGraph
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let ids: Vec<u64> = []
+    for node in index.graph.nodes {
+        if node.retired { continue }
+        let id = index.docs[node.slot].id
+        if !changed.contains(id) { ids.push(id) }
+    }
+    for node in staged.graph.nodes { ids.push(staged.docs[node.slot].id) }
+    ids.sort()
+    let graph = VectorGraph {}
+    for id in ids {
+        // Slots are fixed up once the old documents have been detached.
+        if staged.by_id.lookup(id) is .Some(slot) {
+            let .Some(n) = staged.docs[slot].vector else { fail Error.Corrupt }
+            append_unit(mut graph, index.options.storage, id, id, staged.graph.nodes[n].full.clone())
+        } else if index.options.storage == .HnswPacked {
+            let .Some(bytes) = db.raw.get(vertex_key(id))? else { fail Error.Corrupt }
+            stats.vector_reads += 1
+            let .Some(raw) = vertex_field_json(bytes, id, index.options.vector_field)? else { fail Error.Corrupt }
+            let .Vector(vector) = typed_value(raw, .Vector)? else { fail Error.Corrupt }
+            if vector.len() != index.options.dimensions { fail Error.Corrupt }
+            append_vector(mut graph, index.options.storage, id, id, vector)?
+        } else {
+            let .Some(slot) = index.by_id.lookup(id) else { fail Error.Corrupt }
+            let .Some(n) = index.docs[slot].vector else { fail Error.Corrupt }
+            append_unit(mut graph, index.options.storage, id, id, index.graph.nodes[n].full.clone())
+        }
+    }
+    stats.rebuilt_graph = true
+    stats.rebuilt_vectors = ids.len()
+    graph
+}
+
+/// Advance an ordinary search_index projection through the retained journal.
+/// A failed refresh leaves both its generation and query results untouched.
+pub fn Database.refresh_search(mut db: Database, mut index: SearchIndex) -> SearchRefresh
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.refresh_search_bounded(mut index, 0)?
+}
+
+/// A nonzero cap allows a small exact tail next to the read-only HNSW
+/// topology. Repack in ID order when retired plus tail slots exceed the cap.
+pub fn Database.refresh_search_bounded(mut db: Database, mut index: SearchIndex, cap: u64)
+    -> SearchRefresh needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != index.instance { fail Error.Conflict }
+    if index.words_only { fail Error.InvalidRecord }
+    let head = db.revision()?
+    if index.generation > head { fail Error.Conflict }
+    let stats = SearchRefresh { from_revision: index.generation, revision: head }
+    stats.retired = index.graph.retired
+    stats.recent = index.graph.recent
+    if head == index.generation && stats.retired + stats.recent <= cap { return stats }
+    let ids = search_changes(mut db, index.generation, head)?
+    stats.touched = ids.len()
+    let options = index.options.clone()
+    options.storage = .Flat
+    let staged = SearchIndex { instance: db.instance, generation: head, options }
+    let changed: Set<u64> = Set.new()
+    let rebuild = stats.retired + stats.recent > 0
+    let retiring: u64 = 0
+    for id in ids {
+        let _ = changed.insert(id)
+        if db.raw.get(vertex_key(id))? is .Some(bytes) {
+            add_search_document(mut staged, id, bytes)?
+        }
+        if index.by_id.lookup(id) is .Some(slot) {
+            if !staged.by_id.contains(id) { stats.removed += 1 }
+            if index.docs[slot].vector.is_some() {
+                rebuild = true
+                retiring += 1
+            }
+        }
+    }
+    stats.replaced = staged.docs.len()
+    if !rebuild && !staged.graph.nodes.is_empty() && !index.graph.nodes.is_empty() {
+        let last = index.graph.nodes[index.graph.nodes.len() - 1].slot
+        let first = staged.graph.nodes[0].slot
+        if staged.docs[first].id <= index.docs[last].id { rebuild = true }
+    }
+    let linked_index = linked(index.options.storage)
+    let buffer = rebuild && linked_index && cap > 0 &&
+        stats.retired + retiring + stats.recent + staged.graph.nodes.len() <= cap
+    let graph = if rebuild && linked_index && !buffer {
+        rebuild_links(mut db, index, changed, staged, mut stats)?
+    } else { VectorGraph {} }
+
+    // All reads, journal validation and potentially failing conversions
+    // have finished. The in-memory changes below cannot return an error.
+    if linked_index && rebuild {
+        for id in ids {
+            let .Some(slot) = index.by_id.lookup(id) else { continue }
+            let .Some(n) = index.docs[slot].vector else { continue }
+            index.docs[slot].vector = .None
+            index.graph.nodes[n].retired = true
+            index.graph.retired += 1
+        }
+    }
+    for id in ids {
+        if !staged.by_id.contains(id) { detach_document(mut index, id, false) }
+    }
+    for doc in staged.docs {
+        let slot = index.by_id.lookup(doc.id) ?? index.docs.len()
+        if slot < index.docs.len() { detach_document(mut index, doc.id, true) }
+        let row = SearchDoc { id: doc.id, text: doc.text.clone(), has_text: doc.has_text }
+        if row.has_text { index_text(mut index.inverted, slot, mut row) }
+        if !stats.rebuilt_graph {
+            if doc.vector is .Some(n) {
+                row.vector = .Some(index.graph.nodes.len())
+                let storage = index.options.storage
+                if buffer {
+                    storage = if storage == .HnswPacked { .Packed } else { .Flat }
+                    index.graph.recent += 1
+                }
+                append_unit(mut index.graph, storage, slot, doc.id, staged.graph.nodes[n].full.clone())
+            }
+        }
+        index.by_id.insert(row.id, slot)
+        if slot == index.docs.len() { index.docs.push(row) }
+        else { index.docs[slot] = move row }
+    }
+    if stats.rebuilt_graph {
+        let positions: Map<u64, u64> = Map.new()
+        for n in 0..graph.nodes.len() { positions.insert(graph.nodes[n].slot, n) }
+        for slot in 0..index.docs.len() {
+            let vector = positions.lookup(index.docs[slot].id)
+            index.docs[slot].vector = vector
+            if vector is .Some(n) { graph.nodes[n].slot = slot }
+        }
+        index.graph = move graph
+    }
+    stats.retired = index.graph.retired
+    stats.recent = index.graph.recent
+    index.generation = head
+    stats
+}

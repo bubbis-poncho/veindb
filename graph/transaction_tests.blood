@@ -1,0 +1,182 @@
+namespace vein
+
+test "writer overlay, rollback to savepoint and deferred key swaps" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("g")?)?
+        let tx = db.begin()
+        {
+            errdefer tx.close_quiet()
+            tx.put_vertex(named(1, "one"))?
+            tx.put_vertex(named(2, "two"))?
+            tx.put_edge(imports(1, 2))?
+            tx.commit()?
+            assert tx.vertex(2)? == .Some(named(2, "two"))
+            assert tx.edge(1, "Imports", 2)?.is_some()
+            let before = tx.savepoint()
+            tx.put_vertex(named(1, "two"))?
+            let ambiguous: Option<Option<u64>> = try tx.resolve("File", "two")
+            assert ambiguous.is_none()
+            tx.put_vertex(named(2, "one"))?
+            assert tx.resolve("File", "one")? == .Some(2)
+            let middle = tx.savepoint()
+            tx.unlink(1, "Imports", 2)?
+            assert tx.edge(1, "Imports", 2)?.is_none()
+            tx.rollback_to(middle)?
+            assert tx.edge(1, "Imports", 2)?.is_some()
+            tx.rollback_to(before)?
+            assert tx.resolve("File", "one")? == .Some(1)
+            tx.put_vertex(named(1, "new"))?
+            tx.put_vertex(named(1, "last"))?
+            assert (try tx.rollback_to(middle)).is_err()
+            assert tx.vertex(1)? == .Some(named(1, "last"))
+            tx.unlink(1, "Imports", 2)?
+            tx.put_edge(imports(1, 2))?
+            tx.put_edge(imports(1, 3))?
+            let failed: Option<()> = try tx.commit()
+            assert failed.is_none()
+            tx.put_vertex(named(3, "three"))?
+            tx.commit()?
+            assert (try tx.rollback_to(before)).is_err()
+            tx.put_vertex(named(3, "discard"))?
+        }
+        let owner = tx.rollback()
+        defer owner.close_quiet()
+        assert owner.resolve("File", "one")?.is_none()
+        assert owner.resolve("File", "new")?.is_none()
+        assert owner.resolve("File", "last")? == .Some(1)
+        assert owner.resolve("File", "three")? == .Some(3)
+        assert owner.verify()? == Counts { vertices: 3, edges: 2 }
+    }
+}
+
+// Every caller passes the same owner used to allocate the pin. The kv API
+// returns foreign handles intact. An Err here is an invariant violation.
+priv fn invalid_owner() { assert false }
+
+priv fn end_read(mut db: Database, move snap: kv.Snapshot) {
+    let released = db.release_snapshot(move snap)
+    match move released {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error: unexpected } => {
+            invalid_owner()
+            end_read(mut db, move unexpected)
+        }
+    }
+}
+
+test "MVCC readers preserve IDs names and edge versions across flush and compaction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-mvcc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("a")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("b")?)?
+        defer other.close_quiet()
+        db.commit(Batch { vertices: [named(1, "old"), named(2, "second")], edges: [imports(1, 2)] })?
+        db.flush()?
+        let first = db.snapshot()
+        defer end_read(mut db, move first)
+        let changed = Edge { src: 1, dst: 2, label: "Imports", props: r#"{"version":2}"# }
+        db.commit(Batch { vertices: [named(1, "new")], edges: [changed.clone()] })?
+        db.flush()?
+        let second = db.snapshot()
+        defer end_read(mut db, move second)
+        db.remove(1, .Cascade)?
+        db.flush()?
+        db.raw.compact()?
+        assert db.vertex(1)?.is_none()
+        assert db.resolve("File", "new")?.is_none()
+        assert db.edge(1, "Imports", 2)?.is_none()
+        assert db.vertex_at(first, 1)? == .Some(named(1, "old"))
+        assert db.vertex_at(second, 1)? == .Some(named(1, "new"))
+        assert db.resolve_at(first, "File", "old")? == .Some(1)
+        assert db.resolve_at(second, "File", "old")?.is_none()
+        assert db.resolve_at(first, "File", "new")?.is_none()
+        assert db.resolve_at(second, "File", "new")? == .Some(1)
+        assert db.edge_at(first, 1, "Imports", 2)? == .Some(imports(1, 2))
+        assert db.edge_at(second, 1, "Imports", 2)? == .Some(changed)
+        let foreign: Option<Option<Vertex>> = try other.vertex_at(first, 1)
+        assert foreign.is_none()
+        let extra = db.snapshot()
+        let attempted = other.release_snapshot(move extra)
+        match move attempted {
+            std.Result.Ok { .. } => { assert false }
+            std.Result.Err { error: retained } => end_read(mut db, move retained)
+        }
+        assert db.raw.stats().active_snapshots == 2
+    }
+}
+
+test "independent owners reject foreign savepoints and rollback drops pending edges" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = Database.create(tmp.join("a")?)?
+        let writer = a.begin()
+        defer writer.close_quiet()
+        let b = Database.create(tmp.join("b")?)?
+        let second = b.begin()
+        {
+            errdefer second.close_quiet()
+            let own = second.savepoint()
+            let mark = writer.savepoint()
+            second.put_vertex(named(44, "temporary"))?
+            assert (try second.rollback_to(mark)).is_err()
+            assert second.resolve("File", "temporary")? == .Some(44)
+            second.rollback_to(own)?
+            assert second.vertex(44)?.is_none()
+            second.put_vertex(named(11, "file"))?
+            second.put_edge(imports(11, 11))?
+            assert second.edge(11, "Imports", 11)?.is_some()
+        }
+        let restored = second.rollback()
+        defer restored.close_quiet()
+        assert restored.verify()? == Counts { vertices: 0, edges: 0 }
+    }
+}
+
+test "prepared writers revalidate schema and invalidate name hints across commits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-prepared")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        let tx = db.begin()
+        {
+            errdefer tx.close_quiet()
+            tx.reserve_writes(65536)?
+            tx.put_vertex(Vertex { id: 1, kind: "File" })?
+            tx.commit()?
+            assert tx.vertex(1)?.is_some()
+            tx.put_vertex(named(1,"old"))?
+            tx.commit()?
+            tx.put_vertex(named(1,"new"))?
+            tx.commit()?
+            assert tx.resolve("File","old")?.is_none()
+            assert tx.resolve("File","new")? == .Some(1)
+            tx.db.migrate(products())?
+            tx.put_vertex(product(2,"b",12,true))?
+            tx.commit()?
+            assert !tx.schema_data.is_empty()
+            let bad = Vertex { id: 2, kind: "Product" }
+            tx.put_vertex(bad)?
+            let rejected: Option<()> = try tx.commit()
+            assert rejected.is_none()
+            tx.reset()
+            let token = tx.begin_optimistic()?
+            tx.stage_optimistic(token, Batch { vertices: [bad.clone()] })?
+            let invalid: Option<()> = try tx.commit_optimistic(token)
+            assert invalid.is_none()
+            tx.rollback_optimistic(token)?
+            assert tx.vertex(2)? == .Some(product(2,"b",12,true))
+            tx.db.migrate(Catalog { version: 2 })?
+            tx.put_vertex(bad)?
+            tx.commit()?
+            assert tx.schema.version == 2 && tx.vertex(2)? == .Some(bad)
+        }
+        let owner = tx.rollback()
+        defer owner.close_quiet()
+        assert owner.verify()?.vertices == 2
+    }
+}

@@ -1,0 +1,25 @@
+namespace profiles.graph
+
+pub fn main() fails { vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let path = std.path.join(profiles.minimal.root()?, "store")
+        let db = profiles.minimal.seed(path)?
+        {
+            errdefer db.close_quiet()
+            let projection = db.dynamic_project("Wrote", .Out)?
+            db.commit(vein.Batch {
+                vertices: [vein.Vertex { id: 2, kind: "Author", name: "Ada" }],
+                edges: [vein.Edge { src: 2, dst: 1, label: "Wrote" }],
+            })?
+            let s = vein.Scratch.new()
+            let live = db.auto_walk(mut projection, mut s, [2], 1, 5, 1)?
+            let cached = db.auto_walk(mut projection, mut s, [2], 1, 5, 0)?
+            let direct = db.walk([2], "Wrote", .Out, 1, 5)?
+            if live.path != .Refreshed || cached.path != .Projected || direct != live.result ||
+                cached.result != direct || direct.rows.len() != 2 || direct.rows[1].id != 1 ||
+                direct.rows[1].depth != 1 { fail vein.Error.Corrupt }
+        }
+        db.close()?
+        std.sys.Stdio.write_out("graph ok\n")?
+    }
+}

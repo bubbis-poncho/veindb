@@ -1,0 +1,36 @@
+namespace vein
+
+/// Relational operations compile down to the same Query scans and key lookups.
+@derive(Copy, std.Eq)
+pub enum Expression { Field, Add, Subtract, Multiply, Count, Sum, Min, Max, RowNumber, Rank, DenseRank }
+
+priv fn window_op(op: Expression) -> bool {
+    op == .RowNumber || op == .Rank || op == .DenseRank
+}
+
+pub struct ProjectionTerm {
+    pub op: Expression = .Field,
+    pub field: str,
+    pub other: str = "",
+    pub alias: str = "",
+    pub descending: bool = false,
+}
+
+/// Join equal keys. A projected field may be qualified by either source kind.
+pub struct EquiJoin { pub kind: str, pub left: str, pub right: str }
+
+/// A single-column IN subquery, placed after the other predicates.
+pub struct Membership { pub field: str, pub source: Query }
+
+pub struct Select {
+    pub kind: str,
+    pub terms: Vec<ProjectionTerm>,
+    pub join: Option<EquiJoin> = .None,
+    pub predicates: Vec<Predicate> = [],
+    pub membership: Option<Membership> = .None,
+    pub group_by: str = "",
+    pub order_by: str = "",
+    pub descending: bool = false,
+    pub limit: u64 = std.u64.MAX,
+}
+

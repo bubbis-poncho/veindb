@@ -1,0 +1,127 @@
+namespace vein
+
+priv fn spill_fixture(mut db: Database) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let batch = Batch {}
+    for i in 1..=16 {
+        let rank = (i*7)%11
+        let key = i%3
+        batch.vertices.push(Vertex { id: i, kind: "Sale", props: "{\"k\":$key,\"qty\":$rank}" })
+    }
+    batch.vertices.push(Vertex { id: 17, kind: "Sale", props: r#"{"k":null,"qty":9}"# })
+    batch.vertices.push(Vertex { id: 18, kind: "Sale", props: r#"{"qty":2}"# })
+    batch.vertices.push(Vertex { id: 20, kind: "Price", props: r#"{"k":1,"price":19}"# })
+    batch.vertices.push(Vertex { id: 21, kind: "Price", props: r#"{"k":1,"price":21}"# })
+    batch.vertices.push(Vertex { id: 22, kind: "Price", props: r#"{"k":2,"price":5}"# })
+    batch.vertices.push(Vertex { id: 23, kind: "Price", props: r#"{"k":null,"price":3}"# })
+    batch.vertices.push(Vertex { id: 24, kind: "Price", props: r#"{"k":"1","price":3}"# })
+    db.commit(batch)?
+}
+
+priv fn check_spilled(mut db: Database, path: str, sql: str, args: [SqlValue])
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled, std.sys.IoError } {
+    let expected = db.read(sql,args, QueryBudget {})?
+    let rows: Vec<Vec<SqlValue>> = []
+    let budget = SpillBudget { max_page_rows: 1, max_page_bytes: 256 }
+    let report = db.spill_each(path,sql,args,budget,{ _ => false },{ row =>
+        rows.push(row.clone())
+        true
+    })?
+    if std.sys.Fs.exists(path)? || rows != expected.rows || report.columns != expected.columns ||
+        report.stats.returned != rows.len() || report.stats.stopped || report.written_rows < rows.len() {
+        fail Error.Corrupt
+    }
+    if rows.len() > 0 && report.written_bytes < 1 { fail Error.Corrupt }
+}
+
+test "spill sorts hidden keys, respects secondary filters and stable typed ID ties" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("spill-sort")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        spill_fixture(mut db)?
+        let path = tmp.join("scratch")?
+        let sql = "SELECT id,qty FROM Sale ORDER BY k DESC"
+        let fails_small: Option<QueryResult> = try db.read(sql,[], QueryBudget { max_buffered_rows: 1 })
+        assert fails_small.is_none()
+        check_spilled(mut db,path,sql,[])?
+        check_spilled(mut db,path,"SELECT id FROM Sale ORDER BY qty LIMIT 8",[])?
+        check_spilled(mut db,path,"SELECT * FROM Sale WHERE id=? ORDER BY qty",[.UInt(5)])?
+        db.migrate(Catalog { version: 1, indexes: [Index { name: "by_qty", kind: "Sale", fields: ["qty"] }] })?
+        check_spilled(mut db,path,"SELECT id,qty FROM Sale WHERE qty>=? ORDER BY k DESC",[.UInt(2)])?
+        db.commit(Batch { vertices: [
+            Vertex { id: 41, kind: "Mixed", props: r#"{"p":true}"# },
+            Vertex { id: 42, kind: "Mixed", props: r#"{"p":null}"# },
+            Vertex { id: 43, kind: "Mixed", props: r#"{"p":-9223372036854775808}"# },
+            Vertex { id: 44, kind: "Mixed", props: r#"{"p":18446744073709551615}"# },
+            Vertex { id: 45, kind: "Mixed", props: r#"{"p":"a\u0000b"}"# },
+            Vertex { id: 46, kind: "Mixed", props: r#"{"p":"a"}"# },
+            Vertex { id: 47, kind: "Mixed", props: r#"{"p":false}"# },
+            Vertex { id: 48, kind: "Mixed", props: r#"{"p":0}"# },
+            Vertex { id: std.u64.MAX, kind: "Mixed" },
+        ] })?
+        check_spilled(mut db,path,"SELECT id,p FROM Mixed ORDER BY p",[])?
+        check_spilled(mut db,path,"SELECT id,p FROM Mixed ORDER BY p DESC",[])?
+    }
+}
+
+test "spill joins include every duplicate, skip nulls and group against an ordinary SELECT" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("spill-join")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        spill_fixture(mut db)?
+        let path = tmp.join("scratch")?
+        let sql = "SELECT Sale.id, Price.id, Sale.qty * Price.price AS cost FROM Sale JOIN Price ON Sale.k=Price.k WHERE Price.price>=?"
+        let limited: Option<QueryResult> = try db.read(sql,[.UInt(5)],QueryBudget { max_buffered_rows: 1 })
+        assert limited.is_none()
+        check_spilled(mut db,path,sql,[.UInt(5)])?
+        check_spilled(mut db,path,"SELECT Sale.id, Price.id, Sale.qty * Price.price AS cost FROM Sale JOIN Price ON Sale.k=Price.k ORDER BY cost DESC LIMIT 10",[])?
+        check_spilled(mut db,path,"SELECT Sale.k, COUNT(*), SUM(Price.price) AS total, MIN(Sale.qty), MAX(Sale.qty) FROM Sale JOIN Price ON Price.k=Sale.k GROUP BY Sale.k ORDER BY total",[])?
+        check_spilled(mut db,path,"SELECT k, COUNT(*), COUNT(k), SUM(qty) FROM Sale GROUP BY k",[])?
+        check_spilled(mut db,path,"SELECT COUNT(*), SUM(qty) FROM Sale WHERE id=400",[])?
+        check_spilled(mut db,path,"SELECT COUNT(*), SUM(qty) FROM Sale",[])?
+    }
+}
+
+test "spill cleanup covers cancellation, early consumer stop, exceeded quotas and existing paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("spill-stop")?
+        defer tmp.close_quiet()
+        let store = tmp.join("source")?
+        let db = Database.create(store)?
+        defer db.close_quiet()
+        spill_fixture(mut db)?
+        let path = tmp.join("scratch")?
+        let sql = "SELECT Sale.id, Price.id FROM Sale JOIN Price ON Sale.k=Price.k ORDER BY Sale.id"
+        let small = SpillBudget { max_page_rows: 2, max_page_bytes: 256 }
+        let blocked: Option<SpillReport> = try db.spill_each(store,sql,[],small,{ _ => false },{ _ => true })
+        assert blocked.is_none() && db.verify()?.vertices == 23
+        let stop = db.spill_each(path,sql,[],small,{ _ => false },{ _ => false })?
+        assert stop.stats.stopped && stop.stats.returned == 1 && !std.sys.Fs.exists(path)?
+        let seen: u64 = 0
+        let halted: Option<SpillReport> = try db.spill_each(path,sql,[],small,{ stats =>
+            seen = stats.matched
+            seen == 3
+        },{ _ => true })
+        assert halted.is_none() && seen == 3 && !std.sys.Fs.exists(path)?
+        let count: u64 = 0
+        let partial: Option<SpillReport> = try db.spill_each(path,sql,[],small,{ stats =>
+            stats.returned == 2
+        },{ _ =>
+            count += 1
+            true
+        })
+        assert partial.is_none() && count == 2 && !std.sys.Fs.exists(path)?
+        let limits: Vec<SpillBudget> = [
+            SpillBudget { max_spill_bytes: 9 }, SpillBudget { max_examined: 5 },
+            SpillBudget { max_matches: 3 }, SpillBudget { max_page_bytes: 32 },
+        ]
+        for budget in limits {
+            let refused: Option<SpillReport> = try db.spill_each(path,sql,[],budget,{ _ => false },{ _ => true })
+            assert refused.is_none() && !std.sys.Fs.exists(path)?
+        }
+        check_spilled(mut db,path,sql,[])?
+    }
+}

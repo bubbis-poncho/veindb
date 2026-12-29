@@ -1,0 +1,106 @@
+namespace vein
+
+// Reuse the secondary-index scalar order. NULL sorts before any present
+// scalar. Complement the entire prefix-free scalar to reverse its order,
+// leaving the ascending stable tie breaker untouched.
+priv fn spill_key(tag: u8, value: SqlValue, descending: bool) -> std.bytes.Bytes fails { Error } {
+    let key = std.bytes.Bytes.new()
+    key.push_byte(tag)
+    if value is .Null { key.push_byte(0) }
+    else {
+        key.push_byte(1)
+        let .Some(raw) = literal_json(value) else { fail Error.InvalidRecord }
+        append_scalar(mut key, raw)?
+    }
+    if descending {
+        let n = key.len()
+        let bytes = key.slice_mut(1,n)
+        for i in 0..n-1 { bytes[i] = bytes[i] ^ 255 }
+    }
+    key
+}
+
+// Scratch encoding retains the signed/unsigned distinction of projected
+// values. Each record starts with its order of arrival for stable grouping.
+priv fn spill_encode(cells: Vec<SqlValue>, ordinal: u64) -> std.bytes.Bytes fails { Error } {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_be(ordinal)
+    for cell in cells {
+        match cell {
+            .Null => data.push_byte(0)
+            .Bool(b) => data.push_byte(if b { 2 } else { 1 })
+            .UInt(n) => {
+                data.push_byte(3)
+                data.push_u64_be(n)
+            }
+            .Int(n) => {
+                if n < 0 {
+                    data.push_byte(4)
+                    data.push_u64_be((n - std.i64.MIN).to_u64())
+                } else {
+                    data.push_byte(5)
+                    data.push_u64_be(n.to_u64())
+                }
+            }
+            .Text(s) => {
+                data.push_byte(6)
+                data.push_u64_be(s.len())
+                data.push_str(s)
+            }
+            .Param => fail Error.InvalidRecord
+        }
+    }
+    data
+}
+
+priv fn spill_decode(data: [u8], width: u64) -> Vec<SqlValue> fails { Error } {
+    if data.len() < 8 { fail .Corrupt }
+    let at: u64 = 8
+    let row: Vec<SqlValue> = []
+    while at < data.len() {
+        let tag = data[at]
+        at += 1
+        if tag == 0 { row.push(.Null) }
+        else if tag <= 2 { row.push(.Bool(tag == 2)) }
+        else {
+            if data.len() - at < 8 { fail Error.Corrupt }
+            let n = std.bytes.load_u64_be(data, at)
+            at += 8
+            if tag == 3 { row.push(.UInt(n)) }
+            else if tag == 6 {
+                if n > data.len() - at { fail Error.Corrupt }
+                let s = std.text.from_utf8_slice(data[at..at+n]) catch { _ => fail Error.Corrupt }
+                row.push(.Text(s))
+                at += n
+            } else {
+                if tag > 5 || n > std.i64.MAX.to_u64() { fail Error.Corrupt }
+                let i = n.to_i64()
+                row.push(.Int(if tag == 4 { std.i64.MIN + i } else { i }))
+            }
+        }
+        if row.len() > width { fail .Corrupt }
+    }
+    if row.len() != width { fail .Corrupt }
+    row
+}
+
+priv fn spill_charge(available: u64, value: SqlValue) -> u64 fails { Error } {
+    let extra = text_bytes(value)
+    if available < 32 || extra > available - 32 { fail Error.TooLarge }
+    available - 32 - extra
+}
+
+priv fn spill_input(v: Vertex, q: Query, bytes: u64) -> Option<Vec<SqlValue>> fails { Error } {
+    if v.kind != q.kind { return .None }
+    for p in q.predicates {
+        if !satisfies(sql_field(v, p.field)?, p) { return .None }
+    }
+    let remaining = bytes
+    let cells: Vec<SqlValue> = []
+    for field in q.columns {
+        let value = sql_field(v, field)?
+        remaining = spill_charge(remaining, value)?
+        cells.push(move value)
+    }
+    .Some(cells)
+}

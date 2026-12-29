@@ -1,0 +1,12 @@
+Workspace {
+    members: [
+        "graph",
+        "pilot",
+        "cabi",
+        "profiles",
+        "examples/agent-brain",
+        "examples/web-explorer",
+        "examples/sbom-radar",
+    ]
+    toolchain: "0.0.25"
+}

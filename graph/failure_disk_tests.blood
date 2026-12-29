@@ -1,0 +1,118 @@
+namespace vein
+
+// Blood's simulated disk counts I/O from disk creation, not when faults
+// are armed. Keep the disk model and translate test-relative ordinals.
+// Observe the actual errno from the disk before kv normalizes it to Io.
+@derive(Copy, std.Show)
+priv struct FaultReport {
+    eio: u64 = 0,
+    full: u64 = 0,
+    sync_errors: u64 = 0,
+    read_errors: u64 = 0,
+    write_errors: u64 = 0,
+}
+
+priv struct FaultState {
+    model: std.sim.SimFs,
+    report: FaultReport = FaultReport {},
+}
+
+priv shareable service FaultLog {
+    fn report() -> FaultReport
+}
+
+priv fn arm_relative(mut s: FaultState, f: std.sim.SimFsFaults) {
+    let next = f
+    if next.eio_at > 0 { next.eio_at += s.model.ops }
+    if next.read_eio_at > 0 { next.read_eio_at += s.model.read_ops }
+    if next.meta_eio_at > 0 { next.meta_eio_at += s.model.meta_ops }
+    if next.short_write_at > 0 { next.short_write_at += s.model.write_ops }
+    s.model.faults = next
+    s.report = FaultReport {}
+}
+
+priv fn noted_op(mut s: FaultState, op: std.sim.SimOp) -> Result<std.sim.SimOut, std.sys.IoError> {
+    let result = try std.sim.sim_fs_run(mut s.model, op)
+    if result is .Err(err) {
+        if err.kind is .Other { code } {
+            if code == std.os.EIO { s.report.eio += 1 }
+            if code == std.os.ENOSPC { s.report.full += 1 }
+        }
+        if op is .Sync { .. } || op is .SyncAs { .. } { s.report.sync_errors += 1 }
+        if op is .WriteFd { .. } || op is .WriteAt { .. } { s.report.write_errors += 1 }
+        if op is .ReadAt { .. } || op is .Read { .. } || op is .ReadSome { .. } || op is .ReadSomeMax { .. } {
+            s.report.read_errors += 1
+        }
+    }
+    result
+}
+
+priv layer WitnessDisk: std.sim.Disk, FaultLog {
+    let state: std.sync.Shared<std.sync.Mutex<FaultState>> = std.sync.Shared.new_mutex<FaultState>(FaultState {
+        model: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }),
+    })
+    fn report() -> FaultReport {
+        std.sync.Shared.with_mutex<FaultState, FaultReport>(state) { mut s => s.report }
+    }
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let reply = std.sync.Shared.with_mutex<FaultState, Result<std.sim.SimOut, std.sys.IoError>>(state) { mut s =>
+            noted_op(mut s, op)
+        }
+        match reply {
+            .Ok(output) => output
+            .Err(e) => fail e
+        }
+    }
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<FaultState, ()>(state) { mut s => std.sim.sim_fs_crash(mut s.model, seed) }
+    }
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<FaultState, ()>(state) { mut s => std.sim.sim_fs_crash_from(mut s.model, mut t) }
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<FaultState, ()>(state) { mut s => arm_relative(mut s, f) }
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        std.sync.Shared.with_mutex<FaultState, ()>(state) { mut s => arm_relative(mut s, f) }
+    }
+}
+
+test "relative write and sync faults are witnessed below kv" {
+    let faults: Vec<std.sim.SimFsFaults> = [
+        std.sim.SimFsFaults { eio_at: 1, space: 0 },
+        std.sim.SimFsFaults { eio_at: 2, space: 0, drop_dirty_on_sync_eio: true },
+        std.sim.SimFsFaults { eio_at: 0, space: 1 },
+        std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: 1 },
+    ]
+    for i in 0..faults.len() {
+        provide { WitnessDisk } {
+            provide { std.sys.SimFs } {
+                let db = Database.create("/db")?
+                {
+                    errdefer db.close_quiet()
+                    db.commit(Batch { vertices: [product(1, "X", 20, true)] })?
+                }
+                std.sim.Disk.faults(faults[i])
+                let attempt: Option<()> = try db.commit(Batch { vertices: [product(2, "Y", 30, true)] })
+                let report = FaultLog.report()
+                std.sim.Disk.crash(100 + i)
+                db.close_quiet()
+                assert attempt.is_none()
+                if i == 2 { assert report.full > 0 }
+                else { assert report.eio == 1 }
+                if i == 1 { assert report.sync_errors == 1 }
+                else { assert report.write_errors > 0 }
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            provide { std.sys.SimFs } {
+                let db = Database.open("/db")?
+                defer db.close_quiet()
+                assert db.vertex(1)? == .Some(product(1, "X", 20, true))
+                assert db.vertex(2)?.is_none()
+                assert db.revision()? == 2
+                assert db.verify()?.vertices == 1
+            }
+        }
+    }
+}

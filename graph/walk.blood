@@ -1,0 +1,171 @@
+namespace vein
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Visit { pub id: u64, pub depth: u64 }
+
+@derive(std.Eq)
+pub struct Walk {
+    pub rows: Vec<Visit> = [],
+    pub truncated: bool = false,
+}
+
+// A bounded, lazy buffer of sorted adjacency pages for one live relation.
+// Each page reads a seven-byte source prefix, covering up to 256 IDs. A KV
+// sequence change invalidates every row, including empty ones, before lookup.
+priv struct WalkPage {
+    priv offsets: Vec<u32> = [],
+    priv targets: Vec<u64> = [],
+}
+
+priv struct WalkCache {
+    priv seq: u64 = 0,
+    priv label: str = "",
+    priv dir: Direction = .Out,
+    priv pages: Map<u64, WalkPage> = Map.new(),
+    priv roots: Map<u64, Vec<u64>> = Map.new(),
+    priv targets: u64 = 0,
+}
+
+priv const WALK_CACHE_PAGES: u64 = 64
+priv const WALK_CACHE_TARGETS: u64 = 32768
+priv const WALK_PAGE_TARGETS: u64 = 4096
+priv const WALK_PAGE_VALUES: u64 = 65536
+
+priv fn WalkCache.prepare(mut c: WalkCache, seq: u64, label: str, dir: Direction) {
+    if c.seq != seq || c.dir != dir || c.label != label {
+        c = WalkCache { seq, label: label.clone(), dir }
+    }
+}
+
+priv fn WalkCache.remember(mut c: WalkCache, key: u64, move page: WalkPage) {
+    if c.pages.len() == WALK_CACHE_PAGES || c.targets + page.targets.len() > WALK_CACHE_TARGETS {
+        c.pages = Map.new()
+        c.targets = 0
+    }
+    c.targets += page.targets.len()
+    c.pages.insert(key, move page)
+}
+
+priv fn Database.buffer_walk_page(mut db: Database, prefix: std.bytes.Bytes, src: u64)
+    needs { std.sys.Fs } fails { kv.Error } {
+    let key = prefix.clone()
+    key.push_u64_be(src)
+    let size = key.len()
+    let page = WalkPage { offsets: Vec.with_capacity(257) }
+    let complete = true
+    let left = WALK_PAGE_VALUES
+    let _ = db.raw.scan_prefix_each_while(key.view_of()[0..size - 1], { k, value =>
+        if k.len() != size + 8 || page.targets.len() == WALK_PAGE_TARGETS || value.len() > left {
+            complete = false
+        } else {
+            left -= value.len()
+            let slot = k[size - 1].to_u64()
+            while page.offsets.len() <= slot {
+                page.offsets.push(page.targets.len().to_u32())
+            }
+            page.targets.push(std.bytes.load_u64_be(k, size))
+        }
+        complete
+    })?
+    if complete {
+        while page.offsets.len() <= 256 { page.offsets.push(page.targets.len().to_u32()) }
+        db.walk_cache.remember(src / 256, move page)
+    } else {
+        // Empty offsets mark a bypass. Never expose a truncated row, and
+        // surface malformed keys when their actual source is traversed.
+        db.walk_cache.remember(src / 256, WalkPage {})
+    }
+}
+
+// A complete vertex-key page answers membership for all adjacent roots,
+// including absent IDs. Abandon read-ahead past 64 KiB of vertex values.
+priv fn Database.live_root(mut db: Database, id: u64, prefetch: bool)
+    -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let page = id / 256
+    let word = (id / 64) % 4
+    let bit: u64 = 1 << (id % 64)
+    if db.walk_cache.roots.get_view(page) is .Some(bits) {
+        if !bits.is_empty() { return (bits[word] & bit) != 0 }
+        let bytes = std.bytes.Bytes.new()
+        return db.raw.get_into(vertex_key(id), mut bytes)?
+    }
+    let key = vertex_key(id)
+    if !prefetch {
+        let bytes = std.bytes.Bytes.new()
+        return db.raw.get_into(key, mut bytes)?
+    }
+    let bits = Vec.filled<u64>(4, 0)
+    let left = WALK_PAGE_VALUES
+    let _ = db.raw.scan_prefix_each_while(key.view_of()[0..8], { k, value =>
+        if k.len() != 9 || value.len() > left { bits.clear() }
+        else {
+            left -= value.len()
+            let slot = k[8].to_u64()
+            bits[slot / 64] = bits[slot / 64] | (1 << (slot % 64))
+        }
+        !bits.is_empty()
+    })?
+    if db.walk_cache.roots.len() == WALK_CACHE_PAGES { db.walk_cache.roots = Map.new() }
+    if bits.is_empty() {
+        db.walk_cache.roots.insert(page, move bits)
+        let bytes = std.bytes.Bytes.new()
+        return db.raw.get_into(key, mut bytes)?
+    }
+    let found = (bits[word] & bit) != 0
+    db.walk_cache.roots.insert(page, move bits)
+    found
+}
+
+/// Multi-source BFS. Seed order breaks ties first, then numeric neighbor order.
+/// The limit includes the unique roots. Report truncation only on a real omission.
+pub fn Database.walk(mut db: Database, roots: [u64], label: str, dir: Direction,
+    depth: u64, limit: u64) -> Walk needs { std.sys.Fs } fails { Error, kv.Error } {
+    let prefix = relation(label, dir)?
+    let seen: Set<u64> = Set.new()
+    let result = Walk { rows: Vec.with_capacity(std.num.min(limit, 128)) }
+    if limit == 0 { fail Error.InvalidLimit }
+    let stats = db.raw.stats()
+    db.walk_cache.prepare(stats.next_seq, label, dir)
+    for id in roots {
+        if !seen.insert(id) { continue }
+        if !db.live_root(id, limit >= 16)? { fail Error.MissingVertex }
+        if result.rows.len() == limit { fail Error.InvalidLimit }
+        result.rows.push(Visit { id, depth: 0 })
+    }
+    let at: u64 = 0
+    while at < result.rows.len() {
+        let cur = result.rows[at]
+        if cur.depth == depth { break }
+        at += 1
+        let page_id = cur.id / 256
+        if limit >= 16 && !db.walk_cache.pages.contains(page_id) {
+            db.buffer_walk_page(prefix, cur.id)?
+        }
+        if db.walk_cache.pages.get_view(page_id) is .Some(page) {
+            if !page.offsets.is_empty() {
+                let slot = cur.id % 256
+                for pos in page.offsets[slot].to_u64()..page.offsets[slot + 1].to_u64() {
+                    enqueue_neighbor(mut result, mut seen, page.targets[pos], cur.depth + 1, limit)
+                    if result.truncated { return result }
+                }
+                continue
+            }
+        }
+        let key = prefix.clone()
+        key.push_u64_be(cur.id)
+        let size = key.len()
+        let bad = false
+        let _ = db.raw.scan_prefix_each_while(key, { k, _ =>
+            if k.len() != size + 8 {
+                bad = true
+            } else {
+                let id = std.bytes.load_u64_be(k, size)
+                enqueue_neighbor(mut result, mut seen, id, cur.depth + 1, limit)
+            }
+            !bad && !result.truncated
+        })?
+        if bad { fail Error.Corrupt }
+        if result.truncated { break }
+    }
+    result
+}

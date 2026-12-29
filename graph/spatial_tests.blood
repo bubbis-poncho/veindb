@@ -1,0 +1,67 @@
+namespace vein
+
+test "packed tree and half-open temporal index agree with independent scans" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-spatial")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..600 {
+            let x = i % 30
+            let y = i / 30
+            let props = "{\"p\":[$x,$y],\"start\":$i,\"stop\":${i + 2},\"text\":\"sample\"}"
+            batch.vertices.push(Vertex { id: i, kind: "Event", props })
+        }
+        db.commit(batch)?
+        let spatial = db.spatial_index("Event", "p")?
+        let time = db.interval_index("Event", "start", "stop")?
+        assert spatial.revision() == time.revision()
+        assert spatial.levels.len() == 3
+        let box = Box2D { min_x: 3.0, min_y: 1.0, max_x: 18.0, max_y: 9.0 }
+        let area = db.spatial_current(spatial, box)?
+        let active = db.interval_current(time, 63, 180)?
+        let both = area.intersection(active)
+        for i in 0..600 {
+            let expected = i % 30 >= 3 && i % 30 <= 18 && i / 30 >= 1 && i / 30 <= 9
+            assert area.contains(i) == expected
+            assert active.contains(i) == (i >= 62 && i < 180)
+            assert both.contains(i) == (expected && i >= 62 && i < 180)
+        }
+        assert (try time.overlap(1, 1)).is_err()
+        let index = db.search_index(SearchOptions { kind: "Event", text_field: "text" })?
+        let q = SearchQuery { text: "sample", ids: .Some(both.ids()), limit: 600 }
+        assert db.search_current(index, q)?.len() == both.len()
+        db.remove(0, .Restrict)?
+        let stale: Option<Roaring> = try db.spatial_current(spatial, box)
+        let stale_time: Option<Roaring> = try db.interval_current(time, 0, 1)
+        assert stale.is_none() && stale_time.is_none()
+        assert time.overlap(0, 1)?.ids() == [0]
+    }
+}
+
+test "negative time, rectangle boundaries, sparse properties and invalid inputs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-box")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        let bounds = Box2D { min_x: 0.0, min_y: 0.0, max_x: 1.0, max_y: 1.0 }
+        assert db.spatial_index("Box", "p")?.intersect(bounds)?.len() == 0
+        db.commit(Batch { vertices: [
+            Vertex { id: std.u64.MAX, kind: "Box", props: r#"{"p":[-2,-3,0,0],"s":-5,"e":0}"# },
+            Vertex { id: 2, kind: "Box", props: r#"{"p":null}"# },
+            Vertex { id: 3, kind: "Other", props: r#"{"p":[1,2,3]}"# },
+        ] })?
+        assert db.spatial_index("Box", "p")?.intersect(bounds)?.ids() == [std.u64.MAX]
+        let index = db.interval_index("Box", "s", "e")?
+        assert index.overlap(-2, 0)?.ids() == [std.u64.MAX]
+        assert index.overlap(0, 10)?.len() == 0
+        db.commit(Batch { vertices: [
+            Vertex { id: 4, kind: "Box", props: r#"{"p":[2,0,1,1],"s":1,"e":0}"# },
+        ] })?
+        let bad: Option<SpatialIndex> = try db.spatial_index("Box", "p")
+        let wrong: Option<IntervalIndex> = try db.interval_index("Box", "s", "e")
+        assert bad.is_none() && wrong.is_none()
+    }
+}

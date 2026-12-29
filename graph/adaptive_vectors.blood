@@ -1,0 +1,178 @@
+namespace vein
+
+@derive(Copy, std.Eq)
+pub enum VectorControl { Auto, Exact, Packed }
+
+@derive(Copy, std.Eq)
+pub enum VectorPlan { Streaming, Flat, Packed }
+
+@derive(Copy, std.Eq)
+pub enum VectorDecision { Explicit, Sampling, Budget, Savings, Rejected, Accepted, Undone }
+
+pub struct VectorPolicy {
+    pub control: VectorControl = .Auto,
+    pub max_bytes: u64 = 8388608,
+    pub max_examined: u64 = 1000000,
+    pub max_record_bytes: u64 = 16777216,
+    pub max_candidates: u64 = 256,
+    pub extra_candidates: u64 = 8,
+    pub min_samples: u64 = 8,
+    pub min_comparisons: u64 = 1024,
+    pub min_saving: u64 = 4096,
+    pub min_recall: f64 = 0.98,
+    pub max_error: f64 = 0.01,
+    pub audit_every: u64 = 64,
+}
+
+pub struct VectorStats {
+    pub revision: u64,
+    pub plan: VectorPlan,
+    pub decision: VectorDecision,
+    pub rows: u64 = 0,
+    pub bytes: u64 = 0,
+    pub flat_bytes: u64 = 0,
+    pub packed_bytes: u64 = 0,
+    pub queries: u64 = 0,
+    pub samples: u64 = 0,
+    pub comparisons: u64 = 0,
+    pub worst_recall: f64 = 1.0,
+    pub peak_error: f64 = 0.0,
+}
+
+priv struct VectorBuffer {
+    ids: Vec<u64> = [],
+    flat: Vec<f64> = [],
+    packed: Vec<u8> = [],
+    gains: Vec<f64> = [],
+}
+
+pub struct AdaptiveVectors {
+    priv owner: u64,
+    priv options: SearchOptions,
+    priv policy: VectorPolicy,
+    priv measurements: VectorStats,
+    priv buffer: VectorBuffer = VectorBuffer {},
+}
+
+pub fn AdaptiveVectors.stats(cache: AdaptiveVectors) -> VectorStats { cache.measurements.clone() }
+
+priv fn adaptive_unit(options: SearchOptions, id: u64, bytes: [u8]) -> Option<Vec<f64>> fails { Error } {
+    let v = decode_vertex(bytes, id)?
+    if v.kind != options.kind { return .None }
+    let raw = vertex_field_json(bytes, id, options.vector_field)? ?? "null"
+    if raw == "null" { return .None }
+    let .Vector(vector) = typed_value(raw, .Vector)? else { fail .InvalidRecord }
+    if vector.len() != options.dimensions { fail .InvalidRecord }
+    .Some(unit_vector(vector)?)
+}
+
+priv fn scan_units(db: Database, options: SearchOptions, policy: VectorPolicy,
+    each: (u64, Vec<f64>) -> bool) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let examined: u64 = 0
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, data =>
+        if k.len() != 9 { fault = .Some(.Corrupt) }
+        else if examined == policy.max_examined || data.len() > policy.max_record_bytes { fault = .Some(.TooLarge) }
+        else {
+            examined += 1
+            let id = std.bytes.load_u64_be(k, 1)
+            match try adaptive_unit(options, id, data) {
+                .Err(e) => { fault = .Some(e) }
+                .Ok(.Some(unit)) => {
+                    if !each(id, unit) { fault = .Some(.TooLarge) }
+                }
+                .Ok(.None) => ()
+            }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+}
+
+priv fn store_packed(mut buffer: VectorBuffer, id: u64, unit: Vec<f64>) {
+    let node = VectorNode { slot: 0 }
+    pack_vector(mut node, unit)
+    buffer.ids.push(id)
+    buffer.gains.push(node.gain)
+    for x in node.packed { buffer.packed.push(x) }
+}
+
+priv fn vector_widths(mut stats: VectorStats, dimensions: u64) fails { Error } {
+    let flat = 8 + dimensions * 8
+    let packed = 16 + dimensions
+    if stats.flat_bytes > std.u64.MAX - flat || stats.packed_bytes > std.u64.MAX - packed { fail .TooLarge }
+    stats.rows += 1
+    stats.flat_bytes += flat
+    stats.packed_bytes += packed
+}
+
+/// A flat vector-only source description. Policy controls the retained
+/// representation. Excess exact payload falls back to a streaming scan.
+pub fn Database.adaptive_vectors(mut db: Database, options: SearchOptions, policy: VectorPolicy)
+    -> AdaptiveVectors needs { std.sys.Fs } fails { Error, kv.Error } {
+    if options.kind.is_empty() || !options.text_field.is_empty() || options.vector_field.is_empty() ||
+       options.dimensions == 0 || options.dimensions > (std.u64.MAX - 8) / 8 || options.storage != .Flat {
+        fail Error.InvalidRecord
+    }
+    if policy.max_examined == 0 || policy.max_record_bytes == 0 || policy.max_candidates == 0 ||
+       policy.min_samples == 0 || policy.audit_every == 0 || !policy.min_recall.is_finite() ||
+       policy.min_recall < 0.0 || policy.min_recall > 1.0 || !policy.max_error.is_finite() ||
+       policy.max_error < 0.0 || policy.max_error > 2.0 { fail Error.InvalidLimit }
+    let stats = VectorStats {
+        revision: db.revision()?, decision: .Explicit,
+        plan: if policy.control == .Packed { .Packed } else { .Flat },
+    }
+    let buffer = VectorBuffer {}
+    scan_units(db, options, policy, { id, unit =>
+        if (try vector_widths(mut stats, options.dimensions)).is_err() { return false }
+        if stats.plan == .Packed {
+            if stats.packed_bytes > policy.max_bytes { return false }
+            store_packed(mut buffer, id, unit)
+            stats.bytes = stats.packed_bytes
+        } else if stats.plan == .Flat {
+            if stats.flat_bytes > policy.max_bytes {
+                buffer = VectorBuffer {}
+                stats.plan = .Streaming
+                stats.bytes = 0
+            } else {
+                buffer.ids.push(id)
+                for x in unit { buffer.flat.push(x) }
+                stats.bytes = stats.flat_bytes
+            }
+        }
+        true
+    })?
+    if policy.control == .Auto {
+        stats.decision = .Sampling
+        if stats.packed_bytes > policy.max_bytes { stats.decision = .Budget }
+        else if stats.flat_bytes <= stats.packed_bytes ||
+            stats.flat_bytes - stats.packed_bytes < policy.min_saving { stats.decision = .Savings }
+    }
+    AdaptiveVectors { owner: db.instance, options: options.clone(), policy: policy.clone(), measurements: stats, buffer }
+}
+
+priv fn require_vectors(mut db: Database, cache: AdaptiveVectors)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != cache.owner || db.revision()? != cache.measurements.revision { fail Error.Conflict }
+}
+
+/// Rebuild from the current revision. Old quality measurements cannot
+/// justify compression of the new population.
+pub fn Database.refresh_vectors(mut db: Database, mut cache: AdaptiveVectors)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if cache.owner != db.instance { fail Error.Conflict }
+    let fresh = db.adaptive_vectors(cache.options, cache.policy)?
+    cache = move fresh
+}
+
+/// Pin exact search until a new policy is explicitly selected. Recover
+/// floating-point vectors from authoritative records, never packed bytes.
+pub fn Database.undo_vectors(mut db: Database, mut cache: AdaptiveVectors)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    require_vectors(mut db, cache)?
+    let policy = cache.policy.clone()
+    policy.control = .Exact
+    let fresh = db.adaptive_vectors(cache.options, policy)?
+    fresh.measurements.decision = .Undone
+    cache = move fresh
+}

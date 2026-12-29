@@ -1,0 +1,203 @@
+namespace vein
+
+test "auto walk chooses live disk, refreshed and cached revisions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-projection")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("a")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [named(1,"a"), named(2,"b"), named(3,"c")],
+            edges: [imports(1,2), imports(2,3)],
+        })?
+        let p = db.dynamic_project("Imports", .Out)?
+        let s = Scratch.new()
+        let original = p.revision()
+        let saved = p.walk(mut s, [1], 3, 10)?
+        db.commit(Batch { vertices: [named(4,"d")], edges: [imports(2,4)] })?
+        db.commit(Batch { unlinks: [imports(2,3)] })?
+        let direct = db.auto_walk(mut p, mut s, [1], 3, 10, 1)?
+        assert direct.path == .Direct && direct.result.rows[2].id == 4
+        assert p.revision() == original && p.walk(mut s, [1], 3, 10)? == saved
+        let live = db.auto_walk(mut p, mut s, [1], 3, 10, 2)?
+        assert live.path == .Refreshed && p.changed_rows() == 1
+        assert live.revision == db.revision()? && live.result == direct.result
+        let cached = db.auto_walk(mut p, mut s, [1], 3, 10, 0)?
+        assert cached.path == .Projected && cached.result == direct.result
+        db.commit(Batch { unlinks: [imports(1,2)] })?
+        db.retain_from(db.revision()?)?
+        let expired = db.auto_walk(mut p, mut s, [1], 3, 10, 10)?
+        assert expired.path == .Direct && expired.result.rows.len() == 1
+    }
+}
+
+test "cascade, ID reuse and high IDs invalidate incoming and outgoing neighborhoods" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-projection")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("a")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [named(0,"a"), named(1,"b"), named(2,"c"), named(std.u64.MAX,"z")],
+            edges: [imports(0,1), imports(1,2), imports(1,1), imports(2,1), imports(2,0)],
+        })?
+        let out = db.dynamic_project("Imports", .Out)?
+        let back = db.dynamic_project("Imports", .In)?
+        let s = Scratch.new()
+        db.commit(Batch { edges: [imports(std.u64.MAX,1)] })?
+        db.refresh_projection(mut out)?
+        db.refresh_projection(mut back)?
+        db.remove(1, .Cascade)?
+        db.refresh_projection(mut out)?
+        assert (try out.walk(mut s, [1], 3, 10)).is_err()
+        db.commit(Batch { vertices: [named(1,"new")] })?
+        db.refresh_projection(mut out)?
+        db.refresh_projection(mut back)?
+        assert out.walk(mut s, [1], 5, 10)?.rows.len() == 1
+        assert back.walk(mut s, [1], 5, 10)?.rows.len() == 1
+        assert out.walk(mut s, [std.u64.MAX], 5, 10)?.rows.len() == 1
+        assert back.walk(mut s, [2], 5, 10)?.rows.len() == 1
+        db.commit(Batch {
+            edges: [imports(0,1), imports(1,std.u64.MAX), imports(1,2), imports(1,1)],
+        })?
+        db.refresh_projection(mut out)?
+        db.refresh_projection(mut back)?
+        let ids: Vec<u64> = [0,1,2,std.u64.MAX]
+        for id in ids {
+            for depth in 0..5 {
+                for cap in 1..6 {
+                    assert out.walk(mut s, [id], depth, cap)? == db.walk([id], "Imports", .Out, depth, cap)?
+                    assert back.walk(mut s, [id], depth, cap)? == db.walk([id], "Imports", .In, depth, cap)?
+                }
+            }
+        }
+    }
+}
+
+test "journal gaps and foreign owners preserve the last valid graph" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-projection")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("a")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("b")?)?
+        defer other.close_quiet()
+        db.commit(Batch { vertices: [named(1,"one")] })?
+        let p = db.dynamic_project("Imports", .Out)?
+        let s = Scratch.new()
+        let first = p.revision()
+        let wrong: Option<()> = try other.refresh_projection(mut p)
+        assert wrong.is_none()
+        db.commit(Batch { vertices: [named(2,"two")], edges: [imports(1,2)] })?
+        for i in 0..33 {
+            db.commit(Batch { vertices: [named(2,"renamed-$i")] })?
+        }
+        let last = db.revision()?
+        db.raw.delete(journal_key(last))?
+        let missing: Option<()> = try db.refresh_projection(mut p)
+        assert missing.is_none()
+        assert p.revision() == first && p.changed_rows() == 0
+        assert p.walk(mut s, [1], 1, 10)?.rows.len() == 1
+        assert (try p.walk(mut s, [2], 1, 10)).is_err()
+    }
+}
+
+test "disk backed snapshot traversal follows the pinned version after cascade" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-projection")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("a")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [named(0,"a"), named(1,"b"), named(std.u64.MAX,"z")],
+            edges: [imports(0,1), imports(1,std.u64.MAX), imports(std.u64.MAX,0)],
+        })?
+        db.flush()?
+        let pin = db.snapshot()
+        defer end_read(mut db, move pin)
+        let expected = db.walk([0], "Imports", .Out, 5, 5)?
+        let reverse = db.walk([std.u64.MAX], "Imports", .In, 3, 5)?
+        db.remove(1, .Cascade)?
+        db.flush()?
+        db.raw.compact()?
+        assert db.walk_at(pin, [0], "Imports", .Out, 5, 5)? == expected
+        assert db.walk_at(pin, [std.u64.MAX], "Imports", .In, 3, 5)? == reverse
+        assert db.walk_at(pin, [0], "Imports", .Out, 5, 2)?.truncated
+        assert db.walk([0], "Imports", .Out, 5, 5)?.rows.len() == 1
+    }
+}
+
+test "gap coding preserves zero and full width targets and retires reverted rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("delta-csr")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("a")?)?
+        defer db.close_quiet()
+        let ids: Vec<u64> = [0, 1, 127, 128, 256, 16384, 9223372036854775808, std.u64.MAX]
+        let changes = Batch {}
+        let links: Vec<Edge> = []
+        for id in ids {
+            changes.vertices.push(named(id, "vertex-$id"))
+            links.push(imports(1, id))
+        }
+        db.commit(changes)?
+        let p = db.dynamic_project("Imports", .Out)?
+        let scratch = Scratch.new()
+        db.commit(Batch { edges: links.clone() })?
+        db.refresh_projection(mut p)?
+        assert p.changed_rows() == 1 && p.overlay_bytes() < ids.len() * 8
+        for cap in 1..11 {
+            assert p.walk(mut scratch, [1], 2, cap)? == db.walk([1], "Imports", .Out, 2, cap)?
+        }
+        db.commit(Batch { unlinks: links.clone() })?
+        db.refresh_projection(mut p)?
+        assert p.changed_rows() == 0 && p.overlay_bytes() == 0
+        db.commit(Batch { edges: [imports(1, std.u64.MAX)] })?
+        db.refresh_projection(mut p)?
+        assert p.overlay_bytes() == 10
+        assert p.walk(mut scratch, [1], 2, 10)?.rows[1].id == std.u64.MAX
+        let baseline = db.dynamic_project("Imports", .Out)?
+        db.remove(std.u64.MAX, .Cascade)?
+        db.commit(Batch { vertices: [named(std.u64.MAX,"again")], edges: [imports(1,std.u64.MAX)] })?
+        db.refresh_projection(mut baseline)?
+        assert baseline.changed_rows() == 1
+        assert baseline.walk(mut scratch, [1], 2, 10)? == db.walk([1], "Imports", .Out, 2, 10)?
+    }
+}
+
+test "overlay pressure preserves old visits, then consolidates within exact CSR budget" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("churn")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("a")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a"), named(2,"b"), named(3,"c")] })?
+        let p = db.dynamic_project("Imports", .Out)?
+        let s = Scratch.new()
+        db.commit(Batch { edges: [imports(1,2), imports(1,3)] })?
+        let b = ProjectionBudget { max_overlay_bytes: 49 }
+        let direct = db.walk_bounded(mut p, mut s, [1], 2, 4, b)?
+        assert direct.path == .Direct && direct.result.rows.len() == 3 && p.overlay_bytes() == 0
+        assert p.walk(mut s, [1], 2, 4)?.rows.len() == 1
+        b.max_overlay_bytes = 50
+        b.max_edits = 1
+        assert db.walk_bounded(mut p, mut s, [1], 2, 4, b)?.path == .Direct
+        b.max_edits = 2
+        assert db.walk_bounded(mut p, mut s, [1], 2, 4, b)?.path == .Refreshed
+        assert p.overlay_bytes() == 2 && p.overlay_cost() == 42
+        db.remove(2, .Cascade)?
+        b.max_rebase_bytes = 31
+        assert db.walk_bounded(mut p, mut s, [1], 2, 4, b)?.path == .Direct
+        b.max_rebase_bytes = 32
+        let now = db.walk_bounded(mut p, mut s, [1], 2, 4, b)?
+        assert now.path == .Rebased && p.overlay_cost() == 0 && now.result.rows.len() == 2
+        for i in 0..32 {
+            db.commit(Batch { vertices: [named(2,"again-$i")], edges: [imports(1,2)] })?
+            let a = db.walk_bounded(mut p, mut s, [1], 2, 4, b)?
+            assert a.result == db.walk([1], "Imports", .Out, 2, 4)?
+            db.remove(2, .Cascade)?
+            assert db.walk_bounded(mut p, mut s, [1], 2, 4, b)?.result == now.result
+            assert p.overlay_cost() <= b.max_overlay_bytes
+        }
+    }
+}

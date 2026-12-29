@@ -1,0 +1,191 @@
+namespace vein
+
+/// Source delivers the requested order directly. TopK retains at most LIMIT
+/// candidates while Sort buffers the complete matching input.
+@derive(std.Eq, std.Show, Copy)
+pub enum QueryOrder { Unordered, Source, TopK, Sort }
+
+pub struct AccessPath {
+    pub ordering: QueryOrder = .Unordered,
+    pub plan: QueryPlan,
+    pub index_name: str = "",
+    pub equality_columns: u64 = 0,
+    pub unique: bool = false,
+    /// Matching index keys before residual filters. None means no probe was
+    /// needed. A capped estimate is a lower bound, including the cap itself.
+    pub estimated_rows: Option<u64> = .None,
+    pub estimate_capped: bool = false,
+    pub sampled_paths: u64 = 0,
+    priv lo: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv hi: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn matches_property(field: str, column: str) -> bool {
+    if field.starts_with("props.") { return field[6..] == column }
+    field != "id" && field != "kind" && field != "name" && field != "props" && field == column
+}
+
+priv fn literal_json(cell: SqlValue) -> Option<str> {
+    match cell {
+        .Null => .None
+        .Param => .None
+        .Int(n) => .Some(std.json.encode(n))
+        .UInt(n) => .Some(std.json.encode(n))
+        .Text(s) => .Some(std.json.encode(s))
+        .Bool(b) => .Some(std.json.encode(b))
+    }
+}
+
+priv fn sort_strategy(q: Query, ordered: bool) -> QueryOrder {
+    if q.order_by.is_empty() { return .Unordered }
+    if ordered { return .Source }
+    if q.limit < std.u64.MAX { return .TopK }
+    .Sort
+}
+
+priv fn vertex_order(q: Query) -> QueryOrder {
+    sort_strategy(q, (q.order_by == "id" && !q.descending) || q.order_by == "kind")
+}
+
+priv fn required_field(c: Catalog, kind: str, field: str) -> bool {
+    for col in c.columns {
+        if col.kind == kind && col.field == field && col.required { return true }
+    }
+    false
+}
+
+priv fn index_path(q: Query, ix: Index, c: Catalog) -> Option<AccessPath> fails { Error } {
+    if ix.full_text || ix.projected() || ix.kind != q.kind { return .None }
+    if !ix.where_true.is_empty() {
+        let eligible = false
+        for p in q.predicates {
+            if matches_property(p.field, ix.where_true) && p.op == .Eq && p.value == .Bool(true) {
+                eligible = true
+            }
+        }
+        if !eligible { return .None }
+    }
+    let key = secondary_prefix(ix.name)?
+    let width: u64 = 0
+    for field in ix.fields {
+        let eq: Option<str> = .None
+        let min: Option<str> = .None
+        let max: Option<str> = .None
+        let non_null = false
+        let exclude_min = false
+        let include_max = false
+        for p in q.predicates {
+            if !matches_property(p.field, field) { continue }
+            if p.op == .IsNotNull { non_null = true }
+            let .Some(s) = literal_json(p.value) else { continue }
+            if p.op == .Eq { eq = .Some(s) }
+            else if p.op == .Gt || p.op == .Ge {
+                min = .Some(s)
+                exclude_min = p.op == .Gt
+            } else if p.op == .Lt || p.op == .Le {
+                max = .Some(s)
+                include_max = p.op == .Le
+            }
+        }
+        if eq is .Some(s) {
+            append_scalar(mut key, s)?
+            width += 1
+            continue
+        }
+        // Only the final field may vary, so equal sort keys are in ID order.
+        // Sparse indexes cannot satisfy ORDER BY alone on a nullable field.
+        if width + 1 != ix.fields.len() { return .None }
+        let ordered = !q.descending && matches_property(q.order_by, field)
+        if min.is_none() && max.is_none() {
+            if !ordered || (!non_null && !required_field(c, ix.kind, field)) { return .None }
+        }
+        let lo = key.clone()
+        let hi = key.clone()
+        if min is .Some(s) {
+            append_scalar(mut lo, s)?
+            if exclude_min { lo = prefix_end(lo)? }
+        }
+        if max is .Some(s) {
+            append_scalar(mut hi, s)?
+            if include_max { hi = prefix_end(hi)? }
+        } else { hi = prefix_end(key)? }
+        return .Some(AccessPath {
+            plan: .Secondary, index_name: ix.name.clone(), equality_columns: width,
+            ordering: sort_strategy(q, ordered), lo, hi,
+        })
+    }
+    let hi = prefix_end(key)?
+    // Every component is fixed, leaving only ascending physical ID order.
+    let ordered = ix.unique || (q.order_by == "id" && !q.descending) || q.order_by == "kind"
+    for field in ix.fields {
+        if matches_property(q.order_by, field) { ordered = true }
+    }
+    .Some(AccessPath {
+        plan: .Secondary, index_name: ix.name.clone(), equality_columns: width, unique: ix.unique, ordering: sort_strategy(q, ordered), lo: key, hi,
+    })
+}
+
+// Keep planning independent of table size. At most eight ranges and 256
+// index keys are visited, with no vertex lookups. A full unique lookup wins
+// without sampling, even beyond the candidate cap.
+priv const PROBE_PATHS: u64 = 8
+priv const PROBE_ROWS: u64 = 32
+
+priv fn range_cost(mut db: Database, path: AccessPath) -> u64 needs { std.sys.Fs } fails { kv.Error } {
+    if !(std.bytes.cmp(path.lo, path.hi) is .Less) { return 0 }
+    let count: u64 = 0
+    let _ = db.raw.scan_each_while(.Some(path.lo.view_of()), .Some(path.hi.view_of()), { _, _ =>
+        count += 1
+        count < PROBE_ROWS
+    })?
+    count
+}
+
+pub fn Database.explain(mut db: Database, q: Query) -> AccessPath needs { std.sys.Fs } fails { Error, kv.Error } {
+    let plan = q.explain()
+    if plan != .Scan { return AccessPath { plan, ordering: sort_strategy(q, true) } }
+    let c = db.catalog()?
+    let candidates: Vec<AccessPath> = []
+    for ix in c.indexes {
+        let .Some(candidate) = index_path(q, ix, c)? else { continue }
+        if candidate.unique { return candidate }
+        if candidates.len() < PROBE_PATHS {
+            candidates.push(move candidate)
+        } else {
+            // Retain the widest equality prefixes and break ties by catalog order.
+            let weakest: u64 = 0
+            for i in 1..candidates.len() {
+                if candidates[i].equality_columns <= candidates[weakest].equality_columns { weakest = i }
+            }
+            if candidate.equality_columns > candidates[weakest].equality_columns {
+                let _ = candidates.remove(weakest) catch { _ => fail Error.Corrupt }
+                candidates.push(move candidate)
+            }
+        }
+    }
+    if candidates.is_empty() { return AccessPath { plan, ordering: vertex_order(q) } }
+    if candidates.len() == 1 { return candidates[0].clone() }
+    let chosen: u64 = 0
+    let cost = std.u64.MAX
+    let estimate: u64 = 0
+    let sampled: u64 = 0
+    for i in 0..candidates.len() {
+        let n = range_cost(mut db, candidates[i])?
+        sampled += 1
+        let direct = candidates[i].ordering == .Source
+        let prior = candidates[chosen].ordering == .Source
+        let work = if direct { std.num.min(n, q.limit) } else { n }
+        let prefer = if direct != prior { direct } else { candidates[i].equality_columns > candidates[chosen].equality_columns }
+        if work < cost || (work == cost && prefer) {
+            cost = work
+            estimate = n
+            chosen = i
+        }
+        if cost == 0 { break }
+    }
+    let best = candidates[chosen].clone()
+    best.estimated_rows = .Some(estimate)
+    best.estimate_capped = estimate == PROBE_ROWS
+    best.sampled_paths = sampled
+    best
+}

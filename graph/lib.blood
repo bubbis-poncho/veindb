@@ -1,0 +1,143 @@
+/// Embedded property graph. A directory has one linear owner.
+namespace vein
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error {
+    AlreadyExists, MissingStore, WrongFormat, InvalidRecord, MissingVertex,
+    Duplicate, Conflict, HasEdges, Corrupt, InvalidLimit, TooLarge,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Vertex {
+    pub id: u64,
+    pub kind: str,
+    pub name: str = "",
+    pub props: str = "{}",
+}
+
+@derive(std.Json, std.Eq)
+pub struct Edge {
+    pub src: u64,
+    pub dst: u64,
+    pub label: str,
+    pub props: str = "{}",
+}
+
+@derive(std.Eq, Copy)
+pub enum Direction { Out, In }
+
+pub linear struct Database {
+    priv raw: kv.KvDb,
+    priv reserved_log: u32 = 0,
+    priv unnamed_id: u64 = 0,
+    priv unnamed_seq: u64 = 0,
+    priv instance: u64 = std.sync.next_unique_id(),
+    priv walk_cache: WalkCache = WalkCache {},
+}
+
+pub fn Database.close(move db: Database) needs { std.sys.Fs } fails { kv.Error } {
+    let Database { raw, reserved_log, .. } = move db
+    if reserved_log != 0 && reserved_log == raw.stats().wal_id {
+        // Retire the unused extent on normal shutdown. The original log
+        // remains recoverable if this checkpoint cannot finish.
+        errdefer raw.close_quiet()
+        raw.flush()?
+    }
+    raw.close()?
+}
+
+pub fn Database.close_quiet(move db: Database) needs { std.sys.Fs } {
+    let Database { raw, .. } = move db
+    raw.close_quiet()
+}
+
+priv fn vertex_key(id: u64) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.with_capacity(9)
+    key.push_str("V")
+    key.push_u64_be(id)
+    key
+}
+
+// Length framing keeps labels with common prefixes and embedded NULs distinct.
+priv fn relation(label: str, dir: Direction) -> std.bytes.Bytes fails { Error } {
+    if label.is_empty() || label.len() > 1024 { fail .InvalidRecord }
+    let key = std.bytes.Bytes.with_capacity(19 + label.len())
+    key.push_str(if dir == .Out { "O" } else { "I" })
+    key.push_u16_be(label.len().to_u16())
+    key.push_str(label)
+    key
+}
+
+priv fn edge_key(edge: Edge, dir: Direction) -> std.bytes.Bytes fails { Error } {
+    let key = relation(edge.label, dir)?
+    key.push_u64_be(if dir == .Out { edge.src } else { edge.dst })
+    key.push_u64_be(if dir == .Out { edge.dst } else { edge.src })
+    key
+}
+
+pub fn Database.vertex(mut db: Database, id: u64) -> Option<Vertex>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let bytes = std.bytes.Bytes.new()
+    if !db.raw.get_into(vertex_key(id), mut bytes)? { return .None }
+    .Some(decode_vertex(bytes, id)?)
+}
+
+priv fn decode_vertex(bytes: [u8], id: u64) -> Vertex fails { Error } {
+    if binary_vertex(bytes) { return unpack_vertex(bytes, id)? }
+    let text = std.text.from_utf8_slice(bytes) catch { _ => fail Error.Corrupt }
+    let row = std.json.decode<Vertex>(text) catch { _ => fail Error.Corrupt }
+    if row.id != id { fail Error.Corrupt }
+    row
+}
+
+priv fn config() -> kv.Config {
+    kv.Config { durability: .Stable, memtable_bytes: 2097152, block_cache_slots: 128 }
+}
+
+pub fn Database.create(path: str) -> Database
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    initialize(path, Batch {}, Catalog {}, Archive {})?
+}
+
+priv fn initialize(path: str, seed: Batch, catalog: Catalog, saved: Archive) -> Database
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    std.sys.Fs.create_dir(path) catch { e => {
+        if e.kind is .Exists { fail Error.AlreadyExists }
+        fail e
+    } }
+    let parent = std.path.parent(path) ?? "."
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
+    let db = Database { raw: kv.KvDb.open_with(path, config())? }
+    errdefer db.close_quiet()
+    publish(mut db, seed, true, catalog, "", saved)?
+    move db
+}
+
+pub fn Database.open(path: str) -> Database
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    existing(path, false)?
+}
+
+/// Opt into read-only mappings of immutable files. Reserve this for stores
+/// where the process has sufficient virtual address space.
+pub fn Database.open_mapped(path: str) -> Database
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    existing(path, true)?
+}
+
+priv fn existing(path: str, mapped: bool) -> Database
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(std.path.join(path, "CURRENT"))? { fail Error.MissingStore }
+    let raw = if mapped { kv.KvDb.open_mapped(path, config())? } else { kv.KvDb.open_with(path, config())? }
+    errdefer raw.close_quiet()
+    let .Some(tag) = raw.get(b"!")? else { fail Error.WrongFormat }
+    if std.bytes.eq(tag, b"vein/2") {
+        let .Some(seq) = raw.get(b"S")? else { fail Error.Corrupt }
+        if seq.len() != 8 || std.bytes.load_u64_be(seq, 0) == 0 { fail Error.Corrupt }
+    } else if !std.bytes.eq(tag, b"vein/1") { fail Error.WrongFormat }
+    Database { raw: move raw }
+}
+
+pub fn Database.flush(mut db: Database) needs { std.sys.Fs } fails { kv.Error } {
+    db.raw.flush()?
+}

@@ -1,0 +1,426 @@
+namespace vein
+
+priv fn sql_hash_key(x: SqlValue) -> str {
+    match x {
+        .Null => "null"
+        .Bool(b) => "bool:$b"
+        .Text(s) => "text:$s"
+        .UInt(n) => "int:$n"
+        .Int(n) => "int:$n"
+        .Param => "param"
+    }
+}
+
+priv fn signed_value(x: SqlValue) -> i64 fails { Error } {
+    if x is .Int(i) { return i }
+    if x is .UInt(n) {
+        if n <= std.i64.MAX.to_u64() { return n.to_i64() }
+    }
+    fail Error.InvalidRecord
+}
+
+priv fn arithmetic_value(op: Expression, a: SqlValue, b: SqlValue) -> SqlValue fails { Error } {
+    if a is .Null || b is .Null { return .Null }
+    let left = signed_value(a)?
+    let right = signed_value(b)?
+    if op == .Add || op == .Sum {
+        let v = left.checked_add(right) catch { _ => fail Error.TooLarge }
+        return .Int(v)
+    }
+    if op == .Subtract {
+        let v = left.checked_sub(right) catch { _ => fail Error.TooLarge }
+        return .Int(v)
+    }
+    if op == .Multiply {
+        let v = left.checked_mul(right) catch { _ => fail Error.TooLarge }
+        return .Int(v)
+    }
+    fail Error.InvalidRecord
+}
+
+priv struct Relation {
+    priv rows: Vec<Vec<SqlValue>> = [],
+    priv remaining: u64,
+}
+
+priv fn text_bytes(value: SqlValue) -> u64 {
+    if value is .Text(s) { return s.len() }
+    0
+}
+
+priv fn Relation.reserve_row(mut t: Relation, width: u64, max_rows: u64) fails { Error } {
+    if t.rows.len() >= max_rows || width > t.remaining / 32 { fail Error.TooLarge }
+    t.remaining -= width * 32
+}
+
+priv fn Relation.add(mut t: Relation, move cells: Vec<SqlValue>, max_rows: u64) fails { Error } {
+    t.reserve_row(cells.len(), max_rows)?
+    for value in cells {
+        let bytes = text_bytes(value)
+        if bytes > t.remaining { fail Error.TooLarge }
+        t.remaining -= bytes
+    }
+    t.rows.push(move cells)
+}
+
+priv struct JoinIndex {
+    priv first: Map<str, u64> = Map.new(),
+    priv next: Vec<u64> = [],
+}
+
+/// Insert right candidates in reverse so equal-key matches retain input order.
+/// Filter right-side IN membership once, before forming any join pairs.
+priv fn build_join_index(rows: Vec<Vec<SqlValue>>, key: u64, filter: u64, members: Set<str>) -> JoinIndex {
+    let index = JoinIndex { next: Vec.filled<u64>(rows.len(), NO_COLUMN) }
+    let i = rows.len()
+    while i != 0 {
+        i -= 1
+        if rows[i][key] is .Null { continue }
+        if filter != NO_COLUMN {
+            if rows[i][filter] is .Null || !members.contains(sql_hash_key(rows[i][filter])) { continue }
+        }
+        let k = sql_hash_key(rows[i][key])
+        index.next[i] = index.first.lookup(k) ?? NO_COLUMN
+        index.first.insert(k, i)
+    }
+    index
+}
+
+priv fn join_inputs(plan: RelationalPlan, left: Vec<Vec<SqlValue>>, right: Vec<Vec<SqlValue>>,
+    members: Set<str>, budget: QueryBudget, mut progress: QueryStats, cancel: (QueryStats) -> bool)
+    -> Relation fails { Error, QueryCancelled } {
+    let data = Relation { remaining: budget.max_bytes }
+    let width = plan.sources.left.columns.len()
+    let filter = if plan.filter != NO_COLUMN && plan.filter >= width { plan.filter - width } else { NO_COLUMN }
+    let index = build_join_index(right, plan.right_key, filter, members)
+    for row in left {
+        relation_poll(progress,cancel)?
+        if plan.filter < row.len() {
+            if row[plan.filter] is .Null || !members.contains(sql_hash_key(row[plan.filter])) { continue }
+        }
+        if plan.left_key == NO_COLUMN {
+            data.add(row.clone(), budget.max_buffered_rows)?
+            progress.matched += 1
+            continue
+        }
+        if row[plan.left_key] is .Null { continue }
+        let key = sql_hash_key(row[plan.left_key])
+        let i = index.first.lookup(key) ?? NO_COLUMN
+        while i != NO_COLUMN {
+            relation_poll(progress,cancel)?
+            let item = i
+            i = index.next[item]
+            let combined = row.clone()
+            for cell in right[item] { combined.push(cell.clone()) }
+            data.add(move combined, budget.max_buffered_rows)?
+            progress.matched += 1
+        }
+    }
+    data
+}
+
+priv fn Relation.initial_group(mut t: Relation, plan: RelationalPlan, max_rows: u64) fails { Error } {
+    t.reserve_row(plan.ops.len(), max_rows)?
+    let group: Vec<SqlValue> = []
+    for term in plan.ops {
+        if term.op == .Count { group.push(.UInt(0)) } else { group.push(.Null) }
+    }
+    t.rows.push(move group)
+}
+
+priv fn accumulate(mut result: Vec<SqlValue>, row: Vec<SqlValue>, plan: RelationalPlan,
+    available: u64) -> u64 fails { Error } {
+    let remaining = available
+    for i in 0..plan.ops.len() {
+        let term = plan.ops[i]
+        if term.op == .Count {
+            if term.field == NO_COLUMN || !(row[term.field] is .Null) {
+                let .UInt(n) = result[i] else { fail Error.InvalidRecord }
+                result[i] = .UInt(n + 1)
+            }
+            continue
+        }
+        if row[term.field] is .Null { continue }
+        if term.op == .Sum {
+            let n = signed_value(row[term.field])?
+            if result[i] is .Null { result[i] = .Int(n) }
+            else { result[i] = arithmetic_value(.Add, result[i], .Int(n))? }
+            continue
+        }
+        if !(result[i] is .Null) {
+            let order = sql_order(row[term.field], result[i])
+            if !((term.op == .Min && order is .Less) || (term.op == .Max && order is .Greater)) {
+                continue
+            }
+        }
+        // Replace a group value in place. Refund its old payload and charge
+        // its replacement before cloning, even when the column is repeated.
+        remaining += text_bytes(result[i])
+        let bytes = text_bytes(row[term.field])
+        if bytes > remaining { fail Error.TooLarge }
+        remaining -= bytes
+        result[i] = row[term.field].clone()
+    }
+    remaining
+}
+
+priv fn aggregate_rows(plan: RelationalPlan, data: Relation, budget: QueryBudget) -> Relation fails { Error } {
+    aggregate_until(plan, data, budget, QueryStats { plan: .Scan }, { _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+}
+
+priv fn aggregate_until(plan: RelationalPlan, data: Relation, budget: QueryBudget,
+    progress: QueryStats, cancel: (QueryStats) -> bool) -> Relation fails { Error, QueryCancelled } {
+    let groups: Map<str, u64> = Map.new()
+    let out = Relation { remaining: budget.max_bytes }
+    if plan.group == NO_COLUMN { out.initial_group(plan, budget.max_buffered_rows)? }
+    for row in data.rows {
+        relation_poll(progress,cancel)?
+        let index: u64 = 0
+        if plan.group != NO_COLUMN {
+            let key = sql_hash_key(row[plan.group])
+            if groups.lookup(key) is .Some(i) { index = i }
+            else {
+                index = out.rows.len()
+                out.initial_group(plan, budget.max_buffered_rows)?
+                groups.insert(key, index)
+            }
+        }
+        let available = out.remaining
+        out.remaining = accumulate(mut out.rows[index], row, plan, available)?
+    }
+    out
+}
+
+priv fn row_numbers(data: Relation, term: Operation, progress: QueryStats, cancel: (QueryStats) -> bool)
+    -> Vec<u64> fails { QueryCancelled } {
+    let n = data.rows.len()
+    let positions: Vec<u64> = []
+    for i in 0..n { positions.push(i) }
+    let interval: u64 = 64
+    positions.sort_by { a, b =>
+        interval -= 1
+        if interval == 0 {
+            relation_poll(progress,cancel)?
+            interval = 64
+        }
+        let partition = if term.other == NO_COLUMN { Ordering.Equal }
+            else { sql_order(data.rows[a][term.other], data.rows[b][term.other]) }
+        if partition is .Equal {
+            let order = if term.descending { sql_order(data.rows[b][term.field], data.rows[a][term.field]) }
+                else { sql_order(data.rows[a][term.field], data.rows[b][term.field]) }
+            if order is .Equal { number_order(a, b) } else { order }
+        } else { partition }
+    }?
+    let ranks: Vec<u64> = Vec.filled<u64>(n, 0)
+    let ordinal: u64 = 0
+    let rank: u64 = 0
+    for i in 0..n {
+        relation_poll(progress,cancel)?
+        let pos = positions[i]
+        let same_partition = false
+        let tie = false
+        if i != 0 {
+            let previous = positions[i - 1]
+            same_partition = term.other == NO_COLUMN ||
+                sql_order(data.rows[previous][term.other], data.rows[pos][term.other]) is .Equal
+            tie = sql_order(data.rows[previous][term.field], data.rows[pos][term.field]) is .Equal
+        }
+        if !same_partition {
+            ordinal = 0
+            rank = 0
+            tie = false
+        }
+        ordinal += 1
+        if term.op == .RowNumber { rank = ordinal }
+        else if !tie {
+            if term.op == .DenseRank { rank += 1 } else { rank = ordinal }
+        }
+        ranks[pos] = rank
+    }
+    ranks
+}
+
+priv fn project_rows(plan: RelationalPlan, data: Relation, budget: QueryBudget) -> Relation fails { Error } {
+    project_until(plan, data, budget, QueryStats { plan: .Scan }, { _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+}
+
+priv fn project_until(plan: RelationalPlan, data: Relation, budget: QueryBudget,
+    progress: QueryStats, cancel: (QueryStats) -> bool) -> Relation fails { Error, QueryCancelled } {
+    let result = Relation { remaining: budget.max_bytes }
+    for row in data.rows {
+        relation_poll(progress,cancel)?
+        result.reserve_row(plan.ops.len(), budget.max_buffered_rows)?
+        let cells: Vec<SqlValue> = []
+        for term in plan.ops {
+            if term.op == .Field {
+                let bytes = text_bytes(row[term.field])
+                if bytes > result.remaining { fail Error.TooLarge }
+                result.remaining -= bytes
+                cells.push(row[term.field].clone())
+            } else if window_op(term.op) { cells.push(.Null) }
+            else { cells.push(arithmetic_value(term.op, row[term.field], row[term.other])?) }
+        }
+        result.rows.push(move cells)
+    }
+    for col in 0..plan.ops.len() {
+        if window_op(plan.ops[col].op) {
+            let ranks = row_numbers(data, plan.ops[col], progress, cancel)?
+            for i in 0..ranks.len() {
+                result.rows[i][col] = .UInt(ranks[i])
+            }
+        }
+    }
+    result
+}
+
+/// Materialize bounded inputs through Query. Each input and intermediate
+/// table has its own output budget, all scans share one examined-row limit.
+pub fn Database.select(mut db: Database, stmt: Select, budget: QueryBudget) -> QueryResult
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.select_until(stmt,budget,{ _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+}
+
+pub fn Database.select_until(mut db: Database, stmt: Select, budget: QueryBudget, cancel: (QueryStats) -> bool)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    for pred in stmt.predicates { if pred.value is .Param { fail Error.InvalidRecord } }
+    let plan = plan_relations(stmt)?
+    let stats = QueryStats { plan: .Scan }
+    let left = relation_source(mut db, plan.sources.left, budget, mut stats, true, cancel)?
+    let right: Vec<Vec<SqlValue>> = []
+    if stmt.join.is_some() {
+        right = relation_right(mut db, plan, left, budget, mut stats, cancel)?
+    }
+    let subset: Vec<Vec<SqlValue>> = []
+    if stmt.membership is .Some(m) {
+        subset = relation_source(mut db, m.source, budget, mut stats, false, cancel)?
+    }
+    finish_select(stmt, move plan, left, right, move subset, budget, stats, cancel)?
+}
+
+// A historical scan must never probe the live indexes. Once the inputs have
+// been selected, both read paths use identical joins, grouping and ranking.
+priv fn finish_select(stmt: Select, move plan: RelationalPlan, left: Vec<Vec<SqlValue>>,
+    right: Vec<Vec<SqlValue>>, move subset: Vec<Vec<SqlValue>>, budget: QueryBudget,
+    before: QueryStats, cancel: (QueryStats) -> bool) -> QueryResult fails { Error, QueryCancelled } {
+    let stats = before
+    let members: Set<str> = Set.new()
+    for row in move subset {
+        relation_poll(stats,cancel)?
+        if !(row[0] is .Null) { let _ = members.insert(sql_hash_key(row[0])) }
+    }
+    let data = join_inputs(plan, left, right, members, budget, mut stats, cancel)?
+    relation_poll(stats,cancel)?
+    let result = if plan.grouped { aggregate_until(plan, data, budget, stats, cancel)? }
+        else { project_until(plan, data, budget, stats, cancel)? }
+    relation_poll(stats,cancel)?
+    if plan.order != NO_COLUMN {
+        let sort_stats = stats
+        let key = plan.order
+        let interval: u64 = 64
+        result.rows.sort_by { a, b =>
+            interval -= 1
+            if interval == 0 {
+                relation_poll(sort_stats,cancel)?
+                interval = 64
+            }
+            if stmt.descending { sql_order(b[key], a[key]) } else { sql_order(a[key], b[key]) }
+        }?
+    }
+    let rows = if result.rows.len() > stmt.limit { result.rows.slice(0, stmt.limit) }
+        else { move result.rows }
+    stats.returned = rows.len()
+    QueryResult { columns: move plan.columns, rows, stats }
+}
+
+
+priv fn relation_poll(progress: QueryStats, cancel: (QueryStats) -> bool) fails { QueryCancelled } {
+    if cancel(progress) { fail QueryCancelled { stats: progress } }
+}
+
+// Keep counters cumulative across all source queries. Matching counts joined
+// rows, so records that pass a source filter do not yet count as matches.
+priv fn relation_progress(before: QueryStats, step: QueryStats, left: bool) -> QueryStats {
+    let progress = before
+    if left { progress.plan = step.plan }
+    progress.examined += step.examined
+    progress
+}
+
+priv fn relation_source(mut db: Database, query: Query, budget: QueryBudget, mut progress: QueryStats,
+    left: bool, cancel: (QueryStats) -> bool)
+    -> Vec<Vec<SqlValue>> needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let remaining = budget
+    remaining.max_examined -= progress.examined
+    let before = progress
+    let source = db.query_until(query, remaining, { step => cancel(relation_progress(before,step,left)) }) catch {
+        QueryCancelled { stats } => fail QueryCancelled { stats: relation_progress(before,stats,left) }
+        _ => ?
+    }
+    progress = relation_progress(before,source.stats,left)
+    move source.rows
+}
+
+priv fn constrained_join_path(path: AccessPath, field: str, catalog: Catalog) -> bool {
+    if path.plan == .Primary { return field == "id" }
+    if path.plan == .Name { return field == "name" }
+    if path.plan == .Secondary {
+        for ix in catalog.indexes {
+            if ix.name != path.index_name { continue }
+            for i in 0..path.equality_columns {
+                if matches_property(field,ix.fields[i]) { return true }
+            }
+        }
+    }
+    false
+}
+
+// A small driving set can skip unrelated right-hand records entirely.
+// Preflight all keys because a sparse index might not cover every binding
+// (for instance the empty name). Otherwise keep the general hash join.
+priv fn relation_right(mut db: Database, plan: RelationalPlan, rows: Vec<Vec<SqlValue>>, budget: QueryBudget,
+    mut progress: QueryStats, cancel: (QueryStats) -> bool)
+    -> Vec<Vec<SqlValue>> needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let source = plan.sources.right
+    let field = source.columns[plan.right_key]
+    let seen: Set<str> = Set.new()
+    let keys: Vec<SqlValue> = []
+    for row in rows {
+        relation_poll(progress,cancel)?
+        let value = row[plan.left_key]
+        if value is .Null || !seen.insert(sql_hash_key(value)) { continue }
+        if keys.len() == 64 {
+            return relation_source(mut db,source,budget,mut progress,false,cancel)?
+        }
+        keys.push(value.clone())
+    }
+    if keys.is_empty() { return [] }
+    let catalog = db.catalog()?
+    let probe = source.clone()
+    let slot = probe.predicates.len()
+    probe.predicates.push(Predicate { field: field.clone(), op: .Eq })
+    for value in keys {
+        relation_poll(progress,cancel)?
+        probe.predicates[slot].value = value.clone()
+        if !constrained_join_path(db.explain(probe)?,field,catalog) {
+            return relation_source(mut db,source,budget,mut progress,false,cancel)?
+        }
+    }
+    let result = Relation { remaining: budget.max_bytes }
+    for value in keys {
+        probe.predicates[slot].value = value.clone()
+        let part = relation_source(mut db,probe,budget,mut progress,false,cancel)?
+        for row in move part {
+            result.add(move row,budget.max_buffered_rows)?
+        }
+    }
+    move result.rows
+}

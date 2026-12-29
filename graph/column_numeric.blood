@@ -1,0 +1,154 @@
+namespace vein
+
+/// Measures are integer, unsigned or float. Range predicates also support
+/// timestamps and booleans. A missing filter applies bounds to the measure.
+@derive(Copy)
+pub enum NumericValue {
+    Integer(i64), Unsigned(u64), Float(f64), Timestamp(i64), Bool(bool),
+}
+
+pub struct NumericQuery {
+    pub kind: str,
+    pub measure: str,
+    pub datatype: FieldType = .Float,
+    pub filter: str = "",
+    pub filter_type: FieldType = .Float,
+    pub low: Option<NumericValue> = .None,
+    pub high: Option<NumericValue> = .None,
+    pub mode: ColumnMode = .Adaptive,
+}
+
+pub struct NumericStats {
+    pub plan: ColumnPlan,
+    pub revision: u64,
+    pub examined: u64 = 0,
+    pub row_reads: u64 = 0,
+    pub matched: u64 = 0,
+    pub count: u64 = 0,
+    pub sum: NumericValue = .Integer(0),
+    pub min: Option<NumericValue> = .None,
+    pub max: Option<NumericValue> = .None,
+    pub average: Option<f64> = .None,
+    pub batches: u64 = 0,
+    pub pruned: u64 = 0,
+    pub cache_bytes: u64 = 0,
+    pub prior_rows: u64 = 0,
+}
+
+pub struct NumericCache {
+    priv columns: ColumnCache = ColumnCache {},
+    priv datatype: FieldType = .Float,
+    priv filter_type: FieldType = .Float,
+    priv cumulative: u64 = 0,
+    priv source_rows: u64 = 0,
+}
+
+pub fn NumericCache.new() -> NumericCache { NumericCache {} }
+pub fn NumericCache.clear(mut cache: NumericCache) { cache = NumericCache {} }
+pub fn NumericCache.bytes(cache: NumericCache) -> u64 { cache.columns.bytes }
+
+priv const NUMERIC_SIGN: u64 = 9223372036854775808
+
+// The existing 64-bit column pages compare signed lanes. Bias unsigned
+// values and order finite IEEE encodings, preserving all integer bits.
+priv fn unsigned_lane(n: u64) -> i64 {
+    if n < NUMERIC_SIGN { std.i64.MIN + n.to_i64() } else { (n - NUMERIC_SIGN).to_i64() }
+}
+
+priv fn lane_unsigned(n: i64) -> u64 {
+    if n < 0 { (n - std.i64.MIN).to_u64() } else { NUMERIC_SIGN + n.to_u64() }
+}
+
+priv fn float_lane(n: f64) -> i64 fails { Error } {
+    if !n.is_finite() { fail .InvalidRecord }
+    if n == 0.0 { return 0 }
+    let bits = n.to_bits()
+    if bits < NUMERIC_SIGN { bits.to_i64() } else { -1 - (bits - NUMERIC_SIGN).to_i64() }
+}
+
+priv fn lane_float(n: i64) -> f64 {
+    if n >= 0 { std.f64.from_bits(n.to_u64()) }
+    else { std.f64.from_bits(NUMERIC_SIGN + (-1 - n).to_u64()) }
+}
+
+priv fn numeric_value(n: i64, kind: FieldType) -> NumericValue {
+    if kind == .Float { return .Float(lane_float(n)) }
+    if kind == .Unsigned { return .Unsigned(lane_unsigned(n)) }
+    .Integer(n)
+}
+
+priv fn numeric_bound(value: NumericValue, kind: FieldType) -> i64 fails { Error } {
+    match value {
+        .Integer(n) => { if kind == .Integer { return n } }
+        .Unsigned(n) => { if kind == .Unsigned { return unsigned_lane(n) } }
+        .Float(n) => { if kind == .Float { return float_lane(n)? } }
+        .Timestamp(n) => { if kind == .Timestamp { return n } }
+        .Bool(flag) => { if kind == .Bool { return if flag { 1 } else { 0 } } }
+    }
+    fail .InvalidRecord
+}
+
+priv fn numeric_lane(bytes: [u8], id: u64, field: str, kind: FieldType) -> Option<i64> fails { Error } {
+    let .Some(value) = vertex_typed_field(bytes, id, field, kind, true)? else { return .None }
+    match value {
+        .Integer(n) => .Some(n)
+        .Unsigned(n) => .Some(unsigned_lane(n))
+        .Float(n) => .Some(float_lane(n)?)
+        .Timestamp(n) => .Some(n)
+        .Bool(flag) => .Some(if flag { 1 } else { 0 })
+        _ => fail .InvalidRecord
+    }
+}
+
+priv struct NumericState {
+    stats: NumericStats,
+    datatype: FieldType,
+    filter_type: FieldType,
+    lower: i64 = std.i64.MAX,
+    upper: i64 = std.i64.MIN,
+    signed: i64 = 0,
+    unsigned: u64 = 0,
+    floating: f64 = 0.0,
+    correction: f64 = 0.0,
+}
+
+priv fn add_measure(mut state: NumericState, lane: i64, valid: u8) fails { Error } {
+    state.stats.matched += 1
+    if (valid & 1) == 0 { return }
+    state.stats.count += 1
+    if lane < state.lower { state.lower = lane }
+    if lane > state.upper { state.upper = lane }
+    if state.datatype == .Integer {
+        state.signed = state.signed.checked_add(lane) catch { _ => fail Error.TooLarge }
+    } else if state.datatype == .Unsigned {
+        state.unsigned = state.unsigned.checked_add(lane_unsigned(lane)) catch { _ => fail Error.TooLarge }
+    } else {
+        // Neumaier compensated summation in source order across all pages.
+        let x = lane_float(lane)
+        let total = state.floating + x
+        if !total.is_finite() { fail .TooLarge }
+        if state.floating.abs() >= x.abs() { state.correction += (state.floating - total) + x }
+        else { state.correction += (x - total) + state.floating }
+        state.floating = total
+    }
+}
+
+priv fn finish_numeric(mut state: NumericState) fails { Error } {
+    let sum: f64 = 0.0
+    if state.datatype == .Integer {
+        state.stats.sum = .Integer(state.signed)
+        sum = state.signed.to_f64()
+    } else if state.datatype == .Unsigned {
+        state.stats.sum = .Unsigned(state.unsigned)
+        sum = state.unsigned.to_f64()
+    } else {
+        sum = state.floating + state.correction
+        if !sum.is_finite() { fail .TooLarge }
+        state.stats.sum = .Float(sum)
+    }
+    if state.stats.count > 0 {
+        state.stats.min = .Some(numeric_value(state.lower, state.datatype))
+        state.stats.max = .Some(numeric_value(state.upper, state.datatype))
+        state.stats.average = .Some(sum / state.stats.count.to_f64())
+    }
+}

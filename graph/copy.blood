@@ -1,0 +1,43 @@
+namespace vein
+
+/// Copy live key/value pairs into a separate database with fresh files.
+/// Hold a single read version by exclusively borrowing the owner. Withhold
+/// the identity record until every page and the destination agree.
+pub fn Database.copy_to(mut db: Database, path: str, budget: ScrubBudget) -> Counts
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    if budget.max_keys == 0 || budget.max_bytes == 0 { fail Error.InvalidLimit }
+    let cursor = db.scrub()?
+    std.sys.Fs.create_dir(path) catch { e => {
+        if e.kind is .Exists { fail Error.AlreadyExists }
+        fail e
+    } }
+    let parent = std.path.parent(path) ?? "."
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
+    let destination = kv.KvDb.open_with(path, config())?
+    {
+        errdefer destination.close_quiet()
+        let expected: u64 = 0
+        while !cursor.done() {
+            let items: Vec<kv.Entry> = []
+            let _ = checked_page(mut db, mut cursor, budget, mut items)?
+            let batch = kv.WriteBatch.new()
+            for item in items {
+                if std.bytes.eq(item.key, b"!") { continue }
+                expected = std.hash.xxh64(item.value, std.hash.xxh64(item.key, expected))
+                batch.put(item.key, item.value)
+            }
+            if batch.len() > 0 { destination.write_batch(batch)? }
+        }
+        destination.flush()?
+        let actual: u64 = 0
+        let stats = destination.scan_each_while(.None, .None, { key, value =>
+            actual = std.hash.xxh64(value, std.hash.xxh64(key, actual))
+            true
+        })?
+        if stats.rows + 1 != cursor.keys() || actual != expected { fail Error.Corrupt }
+        let .Some(marker) = db.raw.get(b"!")? else { fail Error.Corrupt }
+        destination.put(b"!", marker)?
+    }
+    destination.close()?
+    cursor.counts()
+}

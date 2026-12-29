@@ -1,0 +1,138 @@
+/// Embedded stark dark-mode interactive playground HTML served directly from the VeinDB binary.
+namespace web_explorer
+
+pub fn index_html() -> str {
+    r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>VeinDB Web Explorer — Single-Binary Blood Playground</title>
+<style>
+:root{--bg:#09090b;--sf:#111115;--sf2:#18181d;--bd:#27272a;--tx:#fafafa;--mt:#a1a1aa;--ac:#e11d48;--ac2:#fb7185;--mono:ui-monospace,'JetBrains Mono',SFMono-Regular,Menlo,monospace;--sans:Inter,system-ui,-apple-system,sans-serif}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font-family:var(--sans);line-height:1.5}
+header{border-bottom:1px solid var(--bd);background:#0c0c10;padding:14px 24px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+.brand{font-weight:800;font-size:1.1rem;letter-spacing:-.02em}.brand span{color:var(--ac)}.pill{font-family:var(--mono);font-size:.74rem;color:var(--ac2);background:rgba(225,29,72,.14);border:1px solid rgba(225,29,72,.35);padding:3px 10px;border-radius:999px}
+.stats{display:flex;gap:14px;font-family:var(--mono);font-size:.78rem;color:var(--mt)}.stats strong{color:var(--tx)}
+main{max-width:1240px;margin:0 auto;padding:24px;display:grid;grid-template-columns:1.25fr .75fr;gap:20px}
+.card{background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:18px;display:flex;flex-direction:column;gap:12px}
+h2{margin:0;font-size:.92rem;font-family:var(--mono);letter-spacing:.06em;color:var(--ac2);text-transform:uppercase}
+.presets{display:flex;flex-wrap:wrap;gap:6px}
+button{appearance:none;background:var(--sf2);border:1px solid var(--bd);color:var(--tx);font-family:var(--mono);font-size:.76rem;padding:7px 11px;border-radius:8px;cursor:pointer}
+button:hover{border-color:var(--ac);background:rgba(225,29,72,.12)}
+button.primary{background:var(--ac);border-color:var(--ac);color:#fff;font-weight:600}
+button.primary:hover{background:#be123c}
+textarea,input{width:100%;background:#0a0a0d;border:1px solid var(--bd);border-radius:8px;color:var(--tx);font-family:var(--mono);font-size:.82rem;padding:10px 12px}
+textarea{min-height:92px;resize:vertical}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.row input{width:auto;flex:1;min-width:80px}
+pre{margin:0;background:#0a0a0d;border:1px solid var(--bd);border-radius:8px;padding:12px;font-family:var(--mono);font-size:.78rem;color:#e4e4e7;overflow:auto;max-height:300px;white-space:pre-wrap}
+svg.map{width:100%;height:230px;background:#0a0a0d;border:1px solid var(--bd);border-radius:8px}
+.muted{color:var(--mt);font-size:.82rem}
+@media(max-width:920px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <div class="row"><span class="brand">Vein<span>DB</span> Web Explorer</span><span class="pill">SINGLE-BINARY BLOOD HTTP</span></div>
+  <div class="stats" id="stats">Loading store stats...</div>
+</header>
+<main>
+  <section class="card">
+    <h2>1. Live SQL · Cypher MATCH · Historical AS OF · EXPLAIN ANALYZE</h2>
+    <div class="presets">
+      <button onclick="setQ('SELECT id, name, stars FROM Project ORDER BY stars DESC LIMIT 6')">SQL Top Projects</button>
+      <button onclick="setQ('MATCH (p:Project)-[:Uses*1..2]->(t:Tech) RETURN p.name, t.name ORDER BY p.name LIMIT 10')">Cypher MATCH 2-Hop</button>
+      <button onclick="setQ('EXPLAIN ANALYZE SELECT name, stars FROM Project WHERE stars >= 100 ORDER BY stars DESC')">EXPLAIN ANALYZE</button>
+      <button onclick="setQ('SELECT SUM(stars) AS total FROM Project AS OF launch_snap')">Historical AS OF</button>
+    </div>
+    <textarea id="sql">SELECT id, name, stars FROM Project ORDER BY stars DESC LIMIT 6</textarea>
+    <div class="row">
+      <button class="primary" onclick="runQuery()">Run Query</button>
+      <span class="muted" id="q-timing"></span>
+    </div>
+    <pre id="q-out">Click "Run Query" to execute against the in-process VeinDB store.</pre>
+  </section>
+
+  <section class="card">
+    <h2>2. Spatial R-Tree + Temporal Interval Filter</h2>
+    <div class="row">
+      <label class="muted">X:</label><input id="minx" type="number" value="0" step="1"/><input id="maxx" type="number" value="6" step="1"/>
+      <label class="muted">Y:</label><input id="miny" type="number" value="0" step="1"/><input id="maxy" type="number" value="6" step="1"/>
+    </div>
+    <div class="row">
+      <label class="muted">Window:</label><input id="t0" type="number" value="2024"/><input id="t1" type="number" value="2027"/>
+      <button class="primary" onclick="runSpatial()">Intersect</button>
+    </div>
+    <svg class="map" id="map" viewBox="0 0 100 100"></svg>
+    <pre id="sp-out">Press Intersect to run live R-tree + Interval bitmap intersection.</pre>
+  </section>
+
+  <section class="card">
+    <h2>3. Unified Hybrid SQL (BM25 + HNSW Vector + Graph Distance)</h2>
+    <div class="row">
+      <input id="htext" value="embedded" placeholder="BM25 term (embedded, graph, sql, runtime)"/>
+      <button class="primary" onclick="runHybrid()">Run Hybrid</button>
+    </div>
+    <pre id="hy-out">Executes relational JOIN + text_match + vector_similarity + graph_distance in ONE snapshot.</pre>
+  </section>
+
+  <section class="card">
+    <h2>4. Copy-on-Write Branch &amp; Live Diff Lab</h2>
+    <div class="row">
+      <input id="bname" value="star_boost"/>
+      <input id="bval" type="number" value="999"/>
+      <button class="primary" onclick="runBranch(false)">Branch &amp; Diff (Discard)</button>
+      <button onclick="runBranch(true)">Branch, Diff &amp; Merge</button>
+    </div>
+    <pre id="br-out">Forks launch_snap, edits VeinDB stars on a CoW branch, returns exact diff, and optionally merges.</pre>
+  </section>
+</main>
+<script>
+const NODES=[
+  {id:10,name:'VeinDB',x:2,y:2},{id:11,name:'BloodLang',x:3,y:4},{id:12,name:'RuneUI',x:5,y:3},
+  {id:13,name:'KvEngine',x:1,y:5},{id:14,name:'AtlasSQL',x:8,y:8},{id:15,name:'CloudMesh',x:9,y:2}
+];
+function setQ(s){document.getElementById('sql').value=s;runQuery();}
+async function loadOverview(){
+  const r=await fetch('/api/overview').then(x=>x.json());
+  document.getElementById('stats').innerHTML=`<span>Vertices: <strong>${r.vertices}</strong></span><span>Edges: <strong>${r.edges}</strong></span><span>Rev: <strong>${r.revision}</strong></span>`;
+}
+async function runQuery(){
+  const sql=document.getElementById('sql').value;
+  const r=await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sql})}).then(x=>x.json());
+  document.getElementById('q-timing').textContent=r.elapsed_us!==undefined?`Executed in ${r.elapsed_us} µs`:'';
+  document.getElementById('q-out').textContent=JSON.stringify(r,null,2);
+}
+async function runSpatial(){
+  const body={min_x:+minx.value,min_y:+miny.value,max_x:+maxx.value,max_y:+maxy.value,start:+t0.value,end:+t1.value};
+  const r=await fetch('/api/spatial',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(x=>x.json());
+  document.getElementById('sp-out').textContent=JSON.stringify(r,null,2);
+  drawMap(body,new Set(r.matched_ids||[]));
+}
+function drawMap(box,hit){
+  const svg=document.getElementById('map');
+  const rx=box.min_x*10,ry=100-box.max_y*10,rw=(box.max_x-box.min_x)*10,rh=(box.max_y-box.min_y)*10;
+  let h=`<rect x="${rx}" y="${ry}" width="${rw}" height="${rh}" fill="rgba(225,29,72,0.16)" stroke="#fb7185" stroke-width="1"/>`;
+  NODES.forEach(n=>{
+    const cx=n.x*10,cy=100-n.y*10,on=hit.has(n.id);
+    h+=`<circle cx="${cx}" cy="${cy}" r="${on?4:2.5}" fill="${on?'#e11d48':'#52525b'}" stroke="${on?'#fff':'none'}" stroke-width="1"/>`;
+    h+=`<text x="${cx+4}" y="${cy+1.5}" fill="${on?'#fafafa':'#71717a'}" font-size="4.2" font-family="monospace">${n.name}</text>`;
+  });
+  svg.innerHTML=h;
+}
+async function runHybrid(){
+  const text=document.getElementById('htext').value;
+  const r=await fetch('/api/hybrid',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})}).then(x=>x.json());
+  document.getElementById('hy-out').textContent=JSON.stringify(r,null,2);
+}
+async function runBranch(merge){
+  const r=await fetch('/api/branch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({branch:bname.value,stars:+bval.value,merge})}).then(x=>x.json());
+  document.getElementById('br-out').textContent=JSON.stringify(r,null,2);
+  loadOverview();
+}
+loadOverview();runQuery();runSpatial();runHybrid();
+</script>
+</body>
+</html>"##
+}

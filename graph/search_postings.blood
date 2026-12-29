@@ -1,0 +1,154 @@
+namespace vein
+
+// Bare X/name stores corpus statistics. Suffix 5/term/NUL/id stores
+// frequency and document length. Word bytes never contain NUL.
+@derive(Copy, std.Eq)
+priv struct Corpus { docs: u64 = 0, tokens: u64 = 0 }
+
+priv fn posting_prefix(name: str, word: str) -> std.bytes.Bytes fails { Error } {
+    let key = secondary_prefix(name)?
+    if word.len() > 65535 - key.len() - 10 { fail Error.TooLarge }
+    key.push_byte(5)
+    if !word.is_empty() {
+        key.push_str(word)
+        key.push_byte(0)
+    }
+    key
+}
+
+priv fn count_pair(a: u64, b: u64) -> Vec<u8> {
+    let data = std.bytes.Bytes.with_capacity(16)
+    data.push_u64_be(a)
+    data.push_u64_be(b)
+    data.into_vec()
+}
+
+priv fn add_corpus(a: Corpus, b: Corpus) -> Corpus fails { Error } {
+    if std.u64.MAX - a.docs < b.docs || std.u64.MAX - a.tokens < b.tokens { fail .TooLarge }
+    Corpus { docs: a.docs + b.docs, tokens: a.tokens + b.tokens }
+}
+
+priv fn text_entries(ix: Index, row: Vertex, mut totals: Map<str, Corpus>) -> Vec<kv.Entry>
+    fails { Error } {
+    let entries: Vec<kv.Entry> = []
+    if ix.kind != row.kind { return entries }
+    if ix.fields.len() != 1 { fail Error.InvalidRecord }
+    let raw = property_json(row.props, ix.fields[0])? ?? "null"
+    if raw == "null" { return entries }
+    let .String(s) = typed_value(raw, .String)? else { fail Error.InvalidRecord }
+    let terms = term_counts(folded_text(s)?)
+    let length: u64 = 0
+    for word in terms.keys_view() { length += terms.lookup(word) ?? 0 }
+    let old = totals.lookup(ix.name) ?? Corpus {}
+    totals.insert(ix.name.clone(), add_corpus(old, Corpus { docs: 1, tokens: length })?)
+    for word in terms.keys_view() {
+        let key = posting_prefix(ix.name, word)?
+        key.push_u64_be(row.id)
+        let freq = terms.lookup(word) ?? 0
+        entries.push(kv.Entry { key: key.into_vec(), value: count_pair(freq, length) })
+    }
+    entries
+}
+
+priv fn read_corpus(mut db: Database, name: str) -> Corpus needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(data) = db.raw.get(secondary_prefix(name)?)? else { fail Error.Corrupt }
+    if data.len() != 16 { fail Error.Corrupt }
+    let docs = std.bytes.load_u64_be(data, 0)
+    let tokens = std.bytes.load_u64_be(data, 8)
+    if docs == 0 && tokens != 0 { fail Error.Corrupt }
+    Corpus { docs, tokens }
+}
+
+// Apply net changes once per index. A restore or rebuild always starts at zero.
+priv fn stage_corpora(mut db: Database, mut batch: kv.WriteBatch, c: Catalog,
+    added: Map<str, Corpus>, removed: Map<str, Corpus>, fresh: bool)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    for ix in c.indexes {
+        if !ix.full_text { continue }
+        let plus = added.lookup(ix.name) ?? Corpus {}
+        let minus = removed.lookup(ix.name) ?? Corpus {}
+        if !fresh && plus == minus { continue }
+        let old = if fresh { Corpus {} } else { read_corpus(mut db, ix.name)? }
+        if old.docs < minus.docs || old.tokens < minus.tokens { fail Error.Corrupt }
+        let base = Corpus { docs: old.docs - minus.docs, tokens: old.tokens - minus.tokens }
+        let total = add_corpus(base, plus)?
+        batch.put(secondary_prefix(ix.name)?, count_pair(total.docs, total.tokens))
+    }
+}
+
+priv fn load_posting(mut index: SearchIndex, mut slots: Map<u64, u64>, offset: u64,
+    key: [u8], data: [u8]) fails { Error } {
+    if key.len() < offset + 10 || data.len() != 16 { fail .Corrupt }
+    let cut = key.len() - 9
+    if key[cut] != 0 { fail .Corrupt }
+    let id = std.bytes.load_u64_be(key, cut + 1)
+    let freq = std.bytes.load_u64_be(data, 0)
+    let length = std.bytes.load_u64_be(data, 8)
+    if freq == 0 || freq > length || length > index.inverted.tokens { fail .Corrupt }
+    let word = std.text.from_utf8_slice(key[offset..cut]) catch { _ => fail Error.Corrupt }
+    for i in 0..word.len() {
+        if !word_byte(word.byte(i)) { fail .Corrupt }
+    }
+    let slot = slots.lookup(id) ?? index.docs.len()
+    if slot == index.docs.len() {
+        if slot >= index.inverted.docs { fail .Corrupt }
+        slots.insert(id, slot)
+        index.docs.push(SearchDoc { id, tokens: length })
+    } else if index.docs[slot].tokens != length { fail .Corrupt }
+    add_term(mut index.inverted, word, slot, freq)
+}
+
+priv fn posting_index(mut db: Database, name: str, text: Option<str>) -> SearchIndex
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let c = db.catalog()?
+    let options = SearchOptions { kind: "" }
+    for ix in c.indexes {
+        if ix.name == name && ix.full_text && ix.fields.len() == 1 {
+            options.kind = ix.kind.clone()
+            options.text_field = ix.fields[0].clone()
+        }
+    }
+    if options.kind.is_empty() { fail Error.InvalidRecord }
+    let counts = read_corpus(mut db, name)?
+    let index = SearchIndex {
+        instance: db.instance, generation: db.revision()?, options, words_only: true,
+        inverted: Inverted { docs: counts.docs, tokens: counts.tokens },
+    }
+    let base = posting_prefix(name, "")?
+    let prefixes: Vec<std.bytes.Bytes> = []
+    if text is .Some(query) {
+        let terms = term_counts(folded_text(query)?)
+        for word in terms.keys_view() {
+            // An unindexable token cannot match any row.
+            if word.len() <= 65535 - base.len() - 9 { prefixes.push(posting_prefix(name, word)?) }
+        }
+    } else { prefixes.push(base.clone()) }
+    let fault: Option<Error> = .None
+    let slots: Map<u64, u64> = Map.new()
+    for prefix in prefixes {
+        let _ = db.raw.scan_prefix_each_while(prefix, { key, data =>
+            let result = try load_posting(mut index, mut slots, base.len(), key, data)
+            if result is .Err(e) { fault = .Some(e) }
+            fault.is_none()
+        })?
+        if fault is .Some(e) { fail e }
+    }
+    index
+}
+
+/// Load an immutable BM25 cache from a declared full-text index without
+/// reading vertex records. Use search_current to require the current revision.
+pub fn Database.word_index(mut db: Database, name: str) -> SearchIndex
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    posting_index(mut db, name, .None)?
+}
+
+/// Seek only the requested posting lists. Scoring uses corpus-wide statistics
+/// even for an ID-restricted request.
+pub fn Database.search_postings(mut db: Database, name: str, query: SearchQuery) -> Vec<SearchHit>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if query.mode != .Words || query.text.is_empty() || !query.vector.is_empty() { fail Error.InvalidRecord }
+    check_search_limits(query)?
+    let index = posting_index(mut db, name, .Some(query.text.clone()))?
+    index.search(query)?
+}

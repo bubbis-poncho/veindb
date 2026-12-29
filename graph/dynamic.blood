@@ -1,0 +1,329 @@
+namespace vein
+
+/// Immutable CSR baseline plus the latest version of each changed source row.
+/// Refresh consolidates all changes to one source with one disk prefix scan.
+/// Untouched CSR rows are shared across refreshes and never rebuilt.
+pub struct DynamicProjection {
+    priv owner: u64,
+    priv label: str,
+    priv dir: Direction,
+    priv version: u64,
+    priv base: Projection,
+    priv payload: u64 = 0,
+    priv changed: Map<u64, Adjacent> = Map.new(),
+    priv membership: Map<u64, bool> = Map.new(),
+    priv removed_at: Map<u64, u64> = Map.new(),
+}
+
+priv struct Adjacent {
+    priv version: u64,
+    priv bytes: Vec<u8> = [],
+}
+
+pub fn Database.dynamic_project(mut db: Database, label: str, dir: Direction)
+    -> DynamicProjection needs { std.sys.Fs } fails { Error, kv.Error } {
+    let version = db.revision()?
+    let base = db.project(label, dir)?
+    DynamicProjection { owner: db.instance, label: label.clone(), dir, version, base }
+}
+
+pub fn DynamicProjection.revision(p: DynamicProjection) -> u64 { p.version }
+pub fn DynamicProjection.changed_rows(p: DynamicProjection) -> u64 { p.changed.len() }
+
+priv fn DynamicProjection.has_vertex(p: DynamicProjection, id: u64) -> bool {
+    if p.membership.lookup(id) is .Some(live) { return live }
+    locate(p.base.ids, id).is_some()
+}
+
+priv fn DynamicProjection.visible(p: DynamicProjection, id: u64, row_version: u64) -> bool {
+    // Deleting an ID and then creating it again does not restore its former
+    // incident edges. Only an explicit link after the deletion can do that.
+    if p.removed_at.lookup(id) is .Some(at) { return at < row_version }
+    true
+}
+
+priv struct ProjectionDelta {
+    priv dirty: Set<u64> = Set.new(),
+    priv membership: Map<u64, bool> = Map.new(),
+    priv tombstones: Map<u64, u64> = Map.new(),
+}
+
+priv fn ProjectionDelta.track(mut delta: ProjectionDelta, p: DynamicProjection, row: Edge) {
+    if row.label != p.label { return }
+    let src = if p.dir == .Out { row.src } else { row.dst }
+    let _ = delta.dirty.insert(src)
+}
+
+priv fn ProjectionDelta.add(mut delta: ProjectionDelta, p: DynamicProjection, event: Change) {
+    for id in event.deleted_ids() {
+        delta.membership.insert(id, false)
+        delta.tombstones.insert(id, event.revision)
+    }
+    for v in event.batch.vertices {
+        if delta.tombstones.contains(v.id) || !p.has_vertex(v.id) {
+            delta.membership.insert(v.id, true)
+        }
+    }
+    for link in event.batch.edges { delta.track(p, link) }
+    for link in event.batch.unlinks { delta.track(p, link) }
+}
+
+// The ordered adjacency prefix yields increasing u64s. Encode gaps as
+// unsigned base-128 values. The first target may be zero or u64.MAX.
+priv fn append_gap(mut out: Vec<u8>, gap: u64) {
+    let n = gap
+    while n >= 128 {
+        out.push(((n & 127) | 128).to_u8())
+        n = n >> 7
+    }
+    out.push(n.to_u8())
+}
+
+// Only internally generated, immutable data reaches this reader.
+priv fn next_gap(bytes: Vec<u8>, mut offset: u64) -> u64 {
+    let bits: u64 = 0
+    let gap: u64 = 0
+    loop {
+        let b = bytes[offset].to_u64()
+        offset += 1
+        gap = gap | ((b & 127) << bits)
+        if b < 128 { return gap }
+        bits += 7
+    }
+}
+
+/// Encoded target payload excluding keys, row metadata and allocator slack.
+pub fn DynamicProjection.overlay_bytes(p: DynamicProjection) -> u64 {
+    p.payload
+}
+
+// An overlay can be discarded once the effective CSR row is identical.
+// Reusing a deleted vertex must never resurrect the old incident edges.
+priv fn matches_baseline(p: DynamicProjection, src: u64, row: Adjacent) -> bool {
+    if p.removed_at.contains(src) { return row.bytes.is_empty() }
+    let .Some(idx) = locate(p.base.ids, src) else { return row.bytes.is_empty() }
+    let offset: u64 = 0
+    let actual: u64 = 0
+    for i in p.base.offsets[idx].to_u64()..p.base.offsets[idx + 1].to_u64() {
+        let target = p.base.ids[p.base.targets[i].to_u64()]
+        if p.removed_at.contains(target) { continue }
+        if offset == row.bytes.len() { return false }
+        actual += next_gap(row.bytes, mut offset)
+        if actual != target { return false }
+    }
+    offset == row.bytes.len()
+}
+
+priv fn read_adjacency(db: Database, p: DynamicProjection, id: u64, version: u64, cap: u64) -> Adjacent
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let key = relation(p.label, p.dir)?
+    key.push_u64_be(id)
+    let size = key.len()
+    let row = Adjacent { version }
+    let last: u64 = 0
+    let bad = false
+    let _ = db.raw.scan_prefix_each_while(key, { k, _ =>
+        if k.len() != size + 8 { bad = true }
+        else {
+            let target = std.bytes.load_u64_be(k, size)
+            if !row.bytes.is_empty() && target <= last { bad = true }
+            else {
+                append_gap(mut row.bytes, target - last)
+                last = target
+            }
+        }
+        !bad && row.bytes.len() <= cap
+    })?
+    if bad { fail Error.Corrupt }
+    if row.bytes.len() > cap { fail Error.TooLarge }
+    row
+}
+
+priv fn projection_head(mut db: Database, p: DynamicProjection)
+    -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != p.owner { fail kv.Error.Usage }
+    let head = db.revision()?
+    if head < p.version { fail Error.Corrupt }
+    head
+}
+
+/// Update to the current revision. Read all fallible inputs before publishing
+/// any rows so that a damaged journal never leaves a half-updated projection.
+pub fn Database.refresh_projection(mut db: Database, mut p: DynamicProjection)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.refresh_bounded(mut p, ProjectionBudget {})?
+}
+
+/// Logical peak overlay includes the prior overlay, staged rows and journal
+/// edit metadata. The CSR baseline and one decoded journal event are separate.
+@derive(Copy)
+pub struct ProjectionBudget {
+    pub max_overlay_bytes: u64 = std.u64.MAX,
+    pub max_edits: u64 = std.u64.MAX,
+    pub max_replay: u64 = std.u64.MAX,
+    pub max_rebase_bytes: u64 = 0,
+}
+
+pub fn DynamicProjection.overlay_cost(p: DynamicProjection) -> u64 {
+    p.payload + 40 * p.changed.len() + 16 * (p.membership.len() + p.removed_at.len())
+}
+
+pub fn Database.refresh_bounded(mut db: Database, mut p: DynamicProjection, budget: ProjectionBudget)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let head = projection_head(mut db, p)?
+    if p.overlay_cost() > budget.max_overlay_bytes || head - p.version > budget.max_replay {
+        fail Error.TooLarge
+    }
+    let remaining = budget.max_overlay_bytes - p.overlay_cost()
+    let edits = budget.max_edits
+    if head == p.version { return }
+    let delta = ProjectionDelta {}
+    let after = p.version
+    while after < head {
+        let events = db.changes(after, 1)?
+        if events.is_empty() { fail Error.Corrupt }
+        for event in events {
+            if after == head || event.revision != after + 1 { fail Error.Corrupt }
+            let count = event.batch.vertices.len() + event.batch.edges.len() + event.batch.unlinks.len() +
+                event.deleted_ids().len()
+            if count > edits { fail Error.TooLarge }
+            edits -= count
+            delta.add(p, event)
+            if delta.dirty.len() * 48 + 32 * (delta.membership.len() + delta.tombstones.len()) > remaining {
+                fail Error.TooLarge
+            }
+            after = event.revision
+        }
+    }
+    remaining -= delta.dirty.len() * 48 + 32 * (delta.membership.len() + delta.tombstones.len())
+    let rows: Vec<Adjacent> = []
+    for src in delta.dirty.items_view() {
+        let row = read_adjacency(db, p, src, head, remaining)?
+        remaining -= row.bytes.len()
+        rows.push(move row)
+    }
+    delta.membership.for_each { id, present => p.membership.insert(id, present) }
+    delta.tombstones.for_each { id, rev =>
+        p.removed_at.insert(id, rev)
+        if p.changed.get_view(id) is .Some(old) { p.payload -= old.bytes.len() }
+        let _ = p.changed.remove(id)
+    }
+    let i: u64 = 0
+    for row in move rows {
+        let src = delta.dirty.items_view()[i]
+        if p.changed.get_view(src) is .Some(old) { p.payload -= old.bytes.len() }
+        if p.has_vertex(src) && !matches_baseline(p, src, row) {
+            p.payload += row.bytes.len()
+            p.changed.insert(src, move row)
+        }
+        else { let _ = p.changed.remove(src) }
+        i += 1
+    }
+    p.version = head
+}
+
+priv fn enqueue_neighbor(mut result: Walk, mut seen: Set<u64>, id: u64, depth: u64, limit: u64) {
+    if !seen.insert(id) { return }
+    if result.rows.len() == limit { result.truncated = true }
+    else { result.rows.push(Visit { id, depth }) }
+}
+
+/// Point-in-time query. The original projection remains valid until refresh.
+/// A property-only revision can keep using the dense, generation-stamped path.
+pub fn DynamicProjection.walk(p: DynamicProjection, mut scratch: Scratch,
+    roots: [u64], depth: u64, limit: u64) -> Walk fails { Error } {
+    if p.changed.len() == 0 && p.membership.len() == 0 {
+        return p.base.walk(mut scratch, roots, depth, limit)?
+    }
+    if limit == 0 { fail Error.InvalidLimit }
+    let result = Walk {}
+    let seen: Set<u64> = Set.new()
+    for id in roots {
+        if !seen.insert(id) { continue }
+        if !p.has_vertex(id) { fail Error.MissingVertex }
+        if result.rows.len() == limit { fail Error.InvalidLimit }
+        result.rows.push(Visit { id, depth: 0 })
+    }
+    let at: u64 = 0
+    while at < result.rows.len() {
+        let cur = result.rows[at]
+        if cur.depth == depth { break }
+        let next = cur.depth + 1
+        if p.changed.get_view(cur.id) is .Some(row) {
+            let offset: u64 = 0
+            let id: u64 = 0
+            while offset < row.bytes.len() {
+                id += next_gap(row.bytes, mut offset)
+                if p.visible(id, row.version) {
+                    enqueue_neighbor(mut result, mut seen, id, next, limit)
+                    if result.truncated { return result }
+                }
+            }
+        } else if !p.removed_at.contains(cur.id) {
+            if locate(p.base.ids, cur.id) is .Some(idx) {
+                let start = p.base.offsets[idx].to_u64()
+                let end = p.base.offsets[idx + 1].to_u64()
+                for i in start..end {
+                    let id = p.base.ids[p.base.targets[i].to_u64()]
+                    if !p.removed_at.contains(id) {
+                        enqueue_neighbor(mut result, mut seen, id, next, limit)
+                        if result.truncated { return result }
+                    }
+                }
+            }
+        }
+        at += 1
+    }
+    result
+}
+
+@derive(Copy, std.Eq)
+pub enum WalkPath { Direct, Projected, Refreshed, Rebased }
+
+pub struct PlannedWalk {
+    pub path: WalkPath,
+    pub revision: u64,
+    pub result: Walk,
+}
+
+/// Serve the current revision. Prefer disk-backed adjacency if outstanding
+/// journal entries exceed the caller's replay budget. Zero forbids refresh.
+pub fn Database.auto_walk(mut db: Database, mut p: DynamicProjection, mut scratch: Scratch,
+    roots: [u64], depth: u64, limit: u64, max_replay: u64)
+    -> PlannedWalk needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.walk_bounded(mut p, mut scratch, roots, depth, limit, ProjectionBudget { max_replay })?
+}
+
+pub fn Database.walk_bounded(mut db: Database, mut p: DynamicProjection, mut scratch: Scratch,
+    roots: [u64], depth: u64, limit: u64, budget: ProjectionBudget)
+    -> PlannedWalk needs { std.sys.Fs } fails { Error, kv.Error } {
+    let revision = projection_head(mut db, p)?
+    let floor = db.history_start()?
+    let path: WalkPath = if p.version == revision { .Projected } else { .Refreshed }
+    if floor > 1 && p.version < floor { path = .Direct }
+    else {
+        db.refresh_bounded(mut p, budget) catch {
+            Error.TooLarge => { path = .Direct }
+            e => fail e
+        }
+    }
+    if path == .Direct && budget.max_rebase_bytes > 0 {
+        let base = db.project_bounded(p.label, p.dir, budget.max_rebase_bytes) catch {
+            Error.TooLarge => {
+                let result = db.walk(roots, p.label, p.dir, depth, limit)?
+                return PlannedWalk { path, revision, result }
+            }
+            e => fail e
+        }
+        p.base = move base
+        p.changed = Map.new()
+        p.membership = Map.new()
+        p.removed_at = Map.new()
+        p.payload = 0
+        p.version = revision
+        path = .Rebased
+    }
+    let result = if path == .Direct { db.walk(roots, p.label, p.dir, depth, limit)? }
+        else { p.walk(mut scratch, roots, depth, limit)? }
+    PlannedWalk { path, revision, result }
+}

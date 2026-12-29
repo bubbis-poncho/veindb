@@ -1,0 +1,34 @@
+namespace vein
+
+test "roaring mixes dense, sparse and high containers without narrowing IDs" {
+    let a: Vec<u64> = [std.u64.MAX, 65536, 65535, 65535, 999999]
+    let b: Vec<u64> = [std.u64.MAX, 65537, 65535]
+    for i in 0..12000 {
+        if i % 2 == 0 { a.push(i) }
+        if i % 3 != 0 { b.push(i) }
+    }
+    let x = Roaring.from_ids(a)
+    let y = Roaring.from_ids(b)
+    assert x.groups[0].words.len() == 1024
+    let both = x.intersection(y)
+    let either = x.union(y)
+    let only = x.difference(y)
+    assert both.groups[0].words.is_empty()
+    assert both.len() == 4002
+    assert both.contains(std.u64.MAX)
+    assert !both.contains(65536)
+    assert either.contains(65536) && either.contains(65537)
+    assert either.len() == x.len() + y.len() - both.len()
+    assert only.len() + both.len() == x.len()
+    assert only.union(both).ids() == x.ids()
+    let small = Roaring.from_ids([2, 4, 6, 8, 65535, 65536, std.u64.MAX])
+    assert small.intersection(y).ids() == y.intersection(small).ids()
+    assert small.intersection(y).ids() == [2, 4, 8, 65535, std.u64.MAX]
+    assert small.difference(y).ids() == [6, 65536]
+    assert small.union(y).difference(y).ids() == [6, 65536]
+    assert x.difference(x).len() == 0
+    for i in 0..12000 {
+        assert both.contains(i) == (i % 2 == 0 && i % 3 != 0)
+        assert only.contains(i) == (i % 6 == 0)
+    }
+}

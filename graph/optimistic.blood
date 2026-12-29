@@ -1,0 +1,158 @@
+namespace vein
+
+// Only the writer owns pins. Client IDs have no pointers and never alias a
+// reused slot. A bounded vector keeps registration cheap for small workloads.
+priv linear struct Optimistic {
+    priv token: u64,
+    priv pin: kv.Snapshot,
+    priv seen: Set<u64> = Set.new(),
+    priv vertices: Map<u64, Vertex> = Map.new(),
+    priv links: Map<Vec<u8>, Edge> = Map.new(),
+    priv deleted: Set<Vec<u8>> = Set.new(),
+    priv charged: u64 = 0,
+    priv ops: u64 = 0,
+}
+
+priv fn optimistic_index(tx: Transaction, token: u64) -> u64 fails { Error } {
+    for i in 0..tx.pending.len_linear() {
+        if tx.pending[i].token == token { return i }
+    }
+    fail Error.Conflict
+}
+
+pub fn Transaction.active_optimistic(tx: Transaction) -> u64 { tx.pending.len_linear() }
+
+/// Pin the committed view without copying any stored vertices or edges.
+pub fn Transaction.begin_optimistic(mut tx: Transaction) -> u64 fails { Error } {
+    if !tx.vertices.is_empty() || !tx.links.is_empty() || !tx.marks.is_empty() { fail Error.Conflict }
+    if tx.pending.len_linear() >= 64 { fail Error.TooLarge }
+    let token = std.sync.next_unique_id()
+    if token == 0 || token > std.i64.MAX.to_u64() { fail Error.TooLarge }
+    tx.pending.push_linear(Optimistic { token, pin: tx.db.snapshot() })
+    token
+}
+
+/// Negative lookups are tracked too. Insertion into a previously empty slot
+/// conflicts just like modification of a previously present value.
+pub fn Transaction.optimistic_vertex(mut tx: Transaction, token: u64, id: u64)
+    -> Option<Vertex> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let i = optimistic_index(tx, token)?
+    if tx.pending[i].vertices.get_view(id) is .Some(v) { return .Some(v.to_owned()) }
+    if !tx.pending[i].seen.contains(id) {
+        if tx.pending_reads >= 65536 { fail Error.TooLarge }
+        let _ = tx.pending[i].seen.insert(id)
+        tx.pending_reads += 1
+    }
+    tx.db.vertex_at(tx.pending[i].pin, id)?
+}
+
+// Charge all input, even when replacing an older staged value. Account for
+// limits before mutating the overlay so failed stages have no visible prefix.
+priv fn optimistic_charge(b: Batch) -> u64 fails { Error } {
+    let bytes: u64 = 0
+    for v in b.vertices {
+        if !valid_vertex(v) { fail Error.InvalidRecord }
+        bytes += 8 + v.kind.len() + v.name.len() + v.props.len()
+    }
+    for e in b.edges {
+        if !valid_props(e.props) { fail Error.InvalidRecord }
+        let _ = relation(e.label, .Out)?
+        bytes += 16 + e.label.len() + e.props.len()
+    }
+    for e in b.unlinks {
+        let _ = relation(e.label, .Out)?
+        bytes += 16 + e.label.len() + e.props.len()
+    }
+    bytes
+}
+
+/// The last operation on each key wins, including unlinks after edge upserts.
+pub fn Transaction.stage_optimistic(mut tx: Transaction, token: u64, b: Batch) fails { Error } {
+    let i = optimistic_index(tx, token)?
+    let ops = b.vertices.len() + b.edges.len() + b.unlinks.len()
+    if ops == 0 { fail Error.InvalidRecord }
+    if ops > 65536 - tx.pending_ops { fail Error.TooLarge }
+    let bytes = optimistic_charge(b)?
+    if bytes > 67108864 - tx.pending_bytes { fail Error.TooLarge }
+    for v in b.vertices { tx.pending[i].vertices.insert(v.id, v.clone()) }
+    for e in b.edges {
+        let key = overlay_edge_key(e)?
+        let _ = tx.pending[i].deleted.remove(key)
+        tx.pending[i].links.insert(move key, e.clone())
+    }
+    for e in b.unlinks {
+        let key = overlay_edge_key(e)?
+        let _ = tx.pending[i].deleted.insert(key.clone())
+        tx.pending[i].links.insert(move key, e.clone())
+    }
+    tx.pending[i].charged += bytes
+    tx.pending[i].ops += ops
+    tx.pending_bytes += bytes
+    tx.pending_ops += ops
+}
+
+priv fn check_point(mut db: Database, pin: kv.Snapshot, key: [u8])
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.raw.get_at(key, pin)? != db.raw.get(key)? { fail Error.Conflict }
+}
+
+priv fn validate_points(mut db: Database, slot: Optimistic)
+    -> Batch needs { std.sys.Fs } fails { Error, kv.Error } {
+    let changes = Batch {}
+    for id in slot.seen.items_view() { check_point(mut db, slot.pin, vertex_key(id))? }
+    for id in slot.vertices.keys_view() {
+        if !slot.seen.contains(id) { check_point(mut db, slot.pin, vertex_key(id))? }
+        let .Some(v) = slot.vertices.get_view(id) else { fail Error.Corrupt }
+        changes.vertices.push(v.to_owned())
+    }
+    for key in slot.links.keys_view() {
+        check_point(mut db, slot.pin, key)?
+        let .Some(edge) = slot.links.get_view(key) else { fail Error.Corrupt }
+        if slot.deleted.contains(key) { changes.unlinks.push(edge.to_owned()) }
+        else {
+            check_point(mut db, slot.pin, vertex_key(edge.src))?
+            check_point(mut db, slot.pin, vertex_key(edge.dst))?
+            changes.edges.push(edge.to_owned())
+        }
+    }
+    if slot.ops > 0 { check_point(mut db, slot.pin, b"C")? }
+    changes
+}
+
+priv fn release_pending(mut db: Database, move slot: Optimistic) {
+    let Optimistic { pin, .. } = move slot
+    release_owned_pin(mut db, move pin)
+}
+
+priv fn invalid_pin_owner() { assert false }
+
+priv fn release_owned_pin(mut db: Database, move pin: kv.Snapshot) {
+    let result = db.release_snapshot(move pin)
+    match move result {
+        std.Result.Ok { .. } => ()
+        std.Result.Err { error: foreign } => {
+            // Only pins from this very owner enter its private vector.
+            invalid_pin_owner()
+            release_owned_pin(mut db, move foreign)
+        }
+    }
+}
+
+pub fn Transaction.rollback_optimistic(mut tx: Transaction, token: u64) fails { Error } {
+    let i = optimistic_index(tx, token)?
+    let slot = tx.pending.swap_remove(i) catch { _ => fail Error.Corrupt }
+    tx.pending_reads -= slot.seen.len()
+    tx.pending_ops -= slot.ops
+    tx.pending_bytes -= slot.charged
+    release_pending(mut tx.db, move slot)
+}
+
+/// Validate and publish under the same linear owner. On conflict the slot
+/// remains live so the caller can inspect its view before rolling it back.
+pub fn Transaction.commit_optimistic(mut tx: Transaction, token: u64)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let i = optimistic_index(tx, token)?
+    let changes = validate_points(mut tx.db, tx.pending[i])?
+    if tx.pending[i].ops != 0 { publish_changes(mut tx, changes)? }
+    tx.rollback_optimistic(token)?
+}

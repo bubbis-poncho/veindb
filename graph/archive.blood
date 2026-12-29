@@ -1,0 +1,56 @@
+namespace vein
+
+// B03 stores the retained checkpoint and log plus all named heads. Every
+// derived index is rebuilt rather than trusting an archived physical index.
+@derive(std.Json)
+priv struct Archive {
+    pub events: Vec<Change> = [],
+    pub marks: Vec<Reference> = [],
+}
+
+priv fn saved_refs(mut db: Database) -> Vec<Reference> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let refs: Vec<Reference> = []
+    for item in db.raw.scan_prefix(b"H")? {
+        let name = std.text.from_utf8_slice(item.key.view_of()[1..]) catch { _ => fail Error.Corrupt }
+        refs.push(reference(mut db, name)?)
+    }
+    refs
+}
+
+priv fn pack_archive(archive: Archive) -> Vec<u8> {
+    let newer = needs_extension(archive.events, archive.marks)
+    let payload = if newer { std.json.encode(archive) }
+        else { std.json.encode(legacy_archive(archive.events, archive.marks)) }
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 16)
+    out.push_str(if newer { "VEINDB04" } else { "VEINDB03" })
+    out.push_u64_be(std.hash.xxh64(payload, 0))
+    out.push_str(payload)
+    out.into_vec()
+}
+
+priv fn decode_archive(data: [u8]) -> Archive fails { Error } {
+    if data.len() < 16 { fail .WrongFormat }
+    let newer = std.bytes.eq(data[..8], b"VEINDB04")
+    if !newer && !std.bytes.eq(data[..8], b"VEINDB03") { fail .WrongFormat }
+    if std.bytes.load_u64_be(data, 8) != std.hash.xxh64(data[16..], 0) { fail .Corrupt }
+    let text = std.text.from_utf8_slice(data[16..]) catch { _ => fail Error.Corrupt }
+    let archive = std.json.decode<Archive>(text) catch { _ => fail Error.Corrupt }
+    if newer != needs_extension(archive.events, archive.marks) { fail .Corrupt }
+    archive
+}
+
+priv fn stage_archive(mut batch: kv.WriteBatch, saved: Archive) fails { Error } {
+    let start = saved.events[0].revision
+    let end = saved.events[saved.events.len() - 1].revision
+    batch.put(b"!", b"vein/2")
+    let token = std.bytes.Bytes.new()
+    token.push_u64_be(end)
+    batch.put(b"S", token)
+    if start > 1 {
+        token.clear()
+        token.push_u64_be(start)
+        batch.put(b"F", token)
+    }
+    for event in saved.events { batch.put(journal_key(event.revision), encode_change(event)) }
+    for mark in saved.marks { batch.put(ref_key(mark.name)?, encode_reference(mark)) }
+}

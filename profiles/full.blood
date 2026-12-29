@@ -1,0 +1,149 @@
+/// Full consumer adds versioned search, spatial and temporal filters,
+/// reactive sums, columnar analytics, branches and differential restore.
+namespace profiles.full
+
+priv fn find(mut db: vein.Database)
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let opts = vein.SearchOptions {
+        kind: "Doc", text_field: "text", vector_field: "vec", dimensions: 2, storage: .HnswPacked,
+    }
+    let catalog = db.catalog()?
+    catalog.version += 1
+    catalog.indexes.push(vein.Index { name: "terms", kind: "Doc", fields: ["text"], full_text: true })
+    catalog.indexes.push(vein.Index.spatial("locations", "Doc", "point"))
+    catalog.indexes.push(vein.Index.interval("periods", "Doc", vein.IntervalFields { begin: "start", end: "end" }))
+    catalog.indexes.push(vein.Index.search("rank", opts))
+    db.migrate(catalog)?
+    if db.substring_ids("rank", "NER", 8)?.ids() != [4] { fail vein.Error.Corrupt }
+    let places = db.stored_spatial("locations")?
+    let periods = db.stored_intervals("periods")?
+    let area = db.spatial_current(places, vein.Box2D { min_x: 0.0, min_y: 0.0, max_x: 2.0, max_y: 2.0 })?
+    let valid = db.interval_current(periods, 8, 12)?
+    let overlap = valid.intersection(area)
+    if overlap.len() != 1 || !overlap.contains(4) { fail vein.Error.Corrupt }
+    let persisted = db.search_postings("terms", vein.SearchQuery { text: "energy" })?
+    if persisted.len() != 1 || persisted[0].id != 4 { fail vein.Error.Corrupt }
+    let index = db.stored_search("rank", opts.storage)?
+    let neighbors = db.search_current(index, vein.SearchQuery { vector: [1.0, 0.0], ef: 8, limit: 1 })?
+    if neighbors.len() != 1 || neighbors[0].id != 4 { fail vein.Error.Corrupt }
+    let text = db.search_current(index, vein.SearchQuery { text: "ner", mode: .Substring })?
+    if text.len() != 1 || text[0].id != 4 { fail vein.Error.Corrupt }
+    let hits = db.hybrid(index, vein.HybridQuery {
+        kind: "Doc", predicates: [vein.Predicate { field: "price", op: .Ge, value: .UInt(10) }],
+        neighborhood: .Some(vein.Neighborhood {
+            roots: [1], label: "Wrote", direction: .In, hops: 1,
+            foreign_key: "author", target_kind: "Author",
+        }),
+        ranking: vein.SearchQuery { text: "energy", vector: [1.0, 0.0], ids: .Some(overlap.ids()), limit: 1 },
+        min_cosine: 0.8,
+    }, vein.QueryBudget {})?
+    if hits.rows.len() != 1 || hits.rows[0].hit.id != 4 { fail vein.Error.Corrupt }
+    let .Some(author) = hits.rows[0].related else { fail vein.Error.Corrupt }
+    if author.name != "Ada" { fail vein.Error.Corrupt }
+    let sql = vein.HybridSql.prepare(r#"SELECT d.id, a.name, hybrid_score(d) AS score
+        FROM Doc d JOIN Author a ON d.author=a.id
+        WHERE d.price >= 10 AND text_match(d.text, 'energy')
+        AND vector_similarity(d.vec, $v) > 0.8 AND graph_distance(a, $book) <= 1
+        ORDER BY score DESC LIMIT 1"#)?
+    let args = vein.HybridArgs { values: Map.new(), label: "Wrote", direction: .In }
+    args.values.insert("v", .Vector([1.0,0.0]))
+    args.values.insert("book", .Scalar(.UInt(1)))
+    let ranked = db.hybrid_sql(index, sql, args, vein.QueryBudget {})?
+    if ranked.rows.len() != 1 { fail vein.Error.Corrupt }
+    let .Some(edit) = db.vertex(5)? else { fail vein.Error.Corrupt }
+    edit.name = "reservoir"
+    db.commit(vein.Batch { vertices: [edit] })?
+    let refresh = db.refresh_search(mut index)?
+    if refresh.touched != 1 || db.hybrid_sql(index, sql, args, vein.QueryBudget {})?.rows.len() != 1 {
+        fail vein.Error.Corrupt
+    }
+}
+
+priv fn analyze(mut db: vein.Database)
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let vectors = db.adaptive_vectors(vein.SearchOptions {
+        kind: "Doc", vector_field: "vec", dimensions: 2,
+    }, vein.VectorPolicy { min_samples: 1, min_comparisons: 2, min_saving: 1 })?
+    let best = db.adaptive_search(mut vectors, vein.SearchQuery { vector: [0.0,1.0], limit: 1 })?
+    if best.hits.len() != 1 || best.hits[0].id != 5 || best.stats.plan != .Packed { fail vein.Error.Corrupt }
+    db.undo_vectors(mut vectors)?
+    if vectors.stats().plan != .Flat { fail vein.Error.Corrupt }
+    let advisor = vein.Advisor.new(db, 20)
+    let stmt = vein.Query.prepare("SELECT id FROM Doc WHERE price = 20")?
+    let answer = advisor.query(mut db, stmt, vein.QueryBudget {})?
+    let report = advisor.report(mut db, vein.AdvicePolicy {})?
+    if answer.rows.len() != 1 || report.samples.len() != 1 || report.samples[0].returned != 1 {
+        fail vein.Error.Corrupt
+    }
+    let cache = vein.ColumnCache.new()
+    let q = vein.ColumnQuery { kind: "Doc", measure: "price" }
+    let budget = vein.ColumnBudget { promote_rows: 1 }
+    let initial = db.analyze_int(mut cache, q, budget)?
+    let compiled = db.analyze_int(mut cache, q, budget)?
+    let reused = db.analyze_int(mut cache, q, budget)?
+    if initial.sum != 30 || compiled.plan != .Build || reused.plan != .Cached ||
+        reused.sum != initial.sum || reused.row_reads != 0 { fail vein.Error.Corrupt }
+}
+
+priv fn versioned(mut db: vein.Database, dest: str)
+    needs { std.sys.Fs } fails { vein.Error, kv.Error, std.sys.IoError } {
+    let prior = db.revision()?
+    let backup = db.backup()?
+    db.name_snapshot("original")?
+    db.branch("proposal", "original")?
+    let changes = vein.Batch {
+        vertices: [vein.Vertex { id: 5, kind: "Doc", props: r#"{"price":22,"dept":"A"}"# }],
+    }
+    db.edit_branch("proposal", changes)?
+    if db.diff("proposal")?.vertices.len() != 1 { fail vein.Error.Corrupt }
+    let sub = db.subscribe_bound("SUBSCRIBE SELECT dept, SUM(price) FROM Doc WHERE price >= ? GROUP BY dept",
+        [.UInt(10)])?
+    let q = vein.Query.prepare("SELECT price FROM Doc WHERE price >= 10")?
+    let w = db.watch(q, vein.QueryBudget {})?
+    db.merge("proposal")?
+    let changed = db.poll_rows(mut w, 1)?
+    if changed.len() != 1 || changed[0].id != 5 { fail vein.Error.Corrupt }
+    let events = db.poll(mut sub, 1)?
+    if events.len() != 1 || sub.total("A") != .Some(vein.Aggregate { count: 2, sum: 32 }) {
+        fail vein.Error.Corrupt
+    }
+    if db.view("original")?.valid_at("Doc", "start", "end", 9)?.len() != 1 { fail vein.Error.Corrupt }
+    let historical = db.read("SELECT price FROM Doc VALID AT ? USING (start, end) AS OF original",
+        [.Int(12)], vein.QueryBudget {})?
+    if historical.rows.len() != 1 || historical.rows[0][0] != .UInt(20) { fail vein.Error.Corrupt }
+    let delta = db.differential(prior)?
+    let restored = vein.Database.restore_differential(dest, backup, delta)?
+    {
+        errdefer restored.close_quiet()
+        if db.backup()? != restored.backup()? || restored.verify()?.edges != 1 { fail vein.Error.Corrupt }
+    }
+    restored.close()?
+}
+
+pub fn main() fails { vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let root = profiles.minimal.root()?
+        let db = profiles.minimal.seed(std.path.join(root, "store"))?
+        {
+            errdefer db.close_quiet()
+            profiles.standard.probe(mut db)?
+            db.commit(vein.Batch { vertices: [
+                vein.Vertex { id: 4, kind: "Doc", props: r#"{"text":"energy","author":2,"price":10,"dept":"A","point":[1,1],"start":1,"end":10,"vec":[1,0]}"# },
+                vein.Vertex { id: 5, kind: "Doc", props: r#"{"text":"water","author":2,"price":20,"dept":"A","point":[8,4],"start":11,"end":20,"vec":[0,1]}"# },
+            ] })?
+            find(mut db)?
+            let disk = db.project_disk(std.path.join(root, "adjacency"), "Wrote", .Out)?
+            {
+                errdefer disk.close_quiet()
+                if disk.verify()?.edges != 1 || disk.walk([2], 1, 5)?.rows.len() != 2 { fail vein.Error.Corrupt }
+            }
+            disk.close()?
+            analyze(mut db)?
+            versioned(mut db, std.path.join(root, "restored"))?
+            let copied = db.copy_to(std.path.join(root, "copy"), vein.ScrubBudget { max_keys: 4 })?
+            if copied != db.counts()? { fail vein.Error.Corrupt }
+        }
+        db.close()?
+        std.sys.Stdio.write_out("full ok\n")?
+    }
+}

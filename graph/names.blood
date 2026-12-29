@@ -1,0 +1,54 @@
+namespace vein
+
+priv fn name_key(kind: str, name: str) -> std.bytes.Bytes fails { Error } {
+    if kind.is_empty() || kind.len() > 1024 || name.is_empty() || name.len() > 8192 {
+        fail Error.InvalidRecord
+    }
+    let key = std.bytes.Bytes.with_capacity(3 + kind.len() + name.len())
+    key.push_str("N")
+    key.push_u16_be(kind.len().to_u16())
+    key.push_str(kind)
+    key.push_str(name)
+    key
+}
+
+/// Resolve an application key (e.g. a repo-relative path) within its vertex kind.
+pub fn Database.resolve(mut db: Database, kind: str, name: str) -> Option<u64>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(value) = db.raw.get(name_key(kind, name)?)? else { return .None }
+    if value.len() != 8 { fail Error.Corrupt }
+    .Some(std.bytes.load_u64_be(value, 0))
+}
+
+// First reserve all final names. A batch can swap two names without an
+// intermediate conflict. Only remove former names that nobody will own.
+priv fn stage_names(mut db: Database, mut batch: kv.WriteBatch, rows: Vec<Vertex>,
+    changed: Set<u64>, fresh: bool) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let reserved: Set<Vec<u8>> = Set.new()
+    for v in rows {
+        if v.name.is_empty() { continue }
+        let key = name_key(v.kind, v.name)?
+        if !fresh {
+            if db.resolve(v.kind, v.name)? is .Some(owner) {
+                if !changed.contains(owner) { fail Error.Duplicate }
+            }
+        }
+        let value = std.bytes.Bytes.new()
+        value.push_u64_be(v.id)
+        batch.put(key, value)
+        if !reserved.insert(std.bytes.Bytes.into_vec(move key)) { fail Error.Duplicate }
+    }
+    if fresh { return }
+    for v in rows {
+        // A read-modify-write may already have decoded the previous vertex.
+        // Only reuse proof of an absent name at that exact KV sequence.
+        if db.unnamed_seq != 0 && db.unnamed_id == v.id && db.unnamed_seq == db.raw.stats().next_seq {
+            continue
+        }
+        let .Some(old) = db.vertex(v.id)? else { continue }
+        if old.name.is_empty() { continue }
+        let key = name_key(old.kind, old.name)?
+        let bytes = std.bytes.Bytes.into_vec(move key)
+        if !reserved.contains(bytes) { batch.delete(bytes) }
+    }
+}

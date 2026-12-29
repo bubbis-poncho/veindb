@@ -1,0 +1,92 @@
+namespace vein
+
+test "SQL binds do not rewrite quoted text or mutate originals" {
+    let stmt = Query.prepare("select id, props.score FROM Item WHERE name = ? and score >= -3 ORDER BY score DESC LIMIT 20;")?
+    assert stmt.explain() == .Scan
+    let bound = stmt.bind([.Text("a")])?
+    assert bound.explain() == .Name
+    assert stmt.predicates[0].value == .Param
+    assert bound.columns[1] == "props.score"
+    assert bound.limit == 20
+    assert bound.descending
+    assert Query.prepare("SELECT * FROM Item WHERE name='O''B?☃'")?.predicates[0].value == .Text("O'B?☃")
+    assert (try stmt.bind([])).is_err()
+    assert (try stmt.bind([.Text("x"), .UInt(2)])).is_err()
+    assert (try Query.prepare("SELECT * FROM Item WHERE name = 'abc")).is_err()
+    assert (try Query.prepare("SELECT * FROM Item; DELETE FROM Item")).is_err()
+    assert (try Query.prepare("SELECT * FROM Item WHERE id = 4OR id = 1")).is_err()
+}
+
+test "SELECT filters property values, sorts with stable ties and uses built-in indexes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-query")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 2, kind: "Item", name: "b", props: r#"{"score":7,"ok":true}"# },
+            Vertex { id: 1, kind: "Item", name: "a", props: r#"{"score":-1,"ok":false}"# },
+            Vertex { id: 3, kind: "Item", name: "c", props: r#"{"score":7,"ok":true}"# },
+            Vertex { id: 4, kind: "Item", props: r#"{"score":null}"# },
+            Vertex { id: 5, kind: "Other", props: r#"{"score":10}"# },
+        ] })?
+        let budget = QueryBudget {}
+        let ordered = Query.prepare("select id, name, score FROM Item WHERE score >= ? ORDER BY score DESC LIMIT 2")?
+        let answer = db.query(ordered.bind([.Int(-1)])?, budget)?
+        assert answer.stats.plan == .Scan
+        assert answer.stats.examined == 5
+        assert answer.stats.matched == 3
+        assert answer.rows.len() == 2
+        assert answer.rows[0][0] == .UInt(2)
+        assert answer.rows[1][1] == .Text("c")
+        let exact = Query.prepare("SELECT id FROM Item WHERE name = ? AND ok = true")?
+        let one = db.query(exact.bind([.Text("b")])?, budget)?
+        assert one.stats.plan == .Name
+        assert one.stats.examined == 1
+        assert one.rows[0][0] == .UInt(2)
+        assert db.query(exact.bind([.Text("a")])?, budget)?.rows.is_empty()
+        let by_id = Query { kind: "Item", predicates: [Predicate { field: "id", op: .Eq, value: .UInt(5) }] }
+        let wrong_kind = db.query(by_id, budget)?
+        assert wrong_kind.stats.plan == .Primary
+        assert wrong_kind.rows.is_empty()
+        assert db.query(Query.prepare("select id from Item where score IS NULL")?, budget)?.rows[0][0] == .UInt(4)
+    }
+}
+
+test "unordered cursor stops on demand, resource limits fail explicitly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-query")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Item" }, Vertex { id: 2, kind: "Item" },
+            Vertex { id: std.u64.MAX, kind: "Item" },
+        ] })?
+        let q = Query.prepare("select id from Item")?
+        let stop = db.query_each(q, QueryBudget { max_buffered_rows: 0 }, { _ => false })?
+        assert stop.examined == 1 && stop.returned == 1 && stop.stopped
+        let tiny: Option<QueryResult> = try db.query(q, QueryBudget { max_bytes: 31 })
+        assert tiny.is_none()
+        let few: Option<QueryResult> = try db.query(q, QueryBudget { max_buffered_rows: 2 })
+        assert few.is_none()
+        let selective: Option<QueryResult> = try db.query(q, QueryBudget { max_examined: 2 })
+        assert selective.is_none()
+        let ordered = Query.prepare("select id from Item order by id desc limit 1")?
+        assert db.query(ordered, QueryBudget { max_buffered_rows: 1 })?.rows[0][0] == .UInt(std.u64.MAX)
+        let full = Query.prepare("select id from Item order by id desc")?
+        let too_many: Option<QueryResult> = try db.query(full, QueryBudget { max_buffered_rows: 2 })
+        assert too_many.is_none()
+        let unbound = Query.prepare("select id from Item where id = ?")?
+        let missing: Option<QueryResult> = try db.query(unbound, QueryBudget {})
+        assert missing.is_none()
+        let zero = Query.prepare("select * from Item limit 0")?
+        assert db.query(zero, QueryBudget {})?.stats.examined == 0
+        let one = Query.prepare("select * from Item limit 1")?
+        assert db.query(one, QueryBudget {})?.stats.examined == 1
+        let wide = Query.prepare("select id from Item where id=18446744073709551615")?
+        assert db.query(wide, QueryBudget {})?.rows[0][0] == .UInt(std.u64.MAX)
+        let signed = Query.prepare("select id from Item where id > -1")?
+        assert db.query(signed, QueryBudget {})?.stats.returned == 3
+    }
+}

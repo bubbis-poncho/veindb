@@ -1,0 +1,143 @@
+namespace pilot
+
+priv const FILES: u64 = 4096
+priv const QUERIES: u64 = 128
+
+priv fn build_fixture(mut db: vein.Database)
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let changes = vein.Batch {}
+    for i in 0..FILES {
+        changes.vertices.push(file(i, "src/mod_$i.rs"))
+        // Distinct odd offsets, all three maps are permutations. Every vertex
+        // has three dependents and the ring edge keeps the graph connected.
+        changes.edges.push(link(i, (i + 1) % FILES))
+        changes.edges.push(link(i, (5 * i + 3) % FILES))
+        changes.edges.push(link(i, (9 * i + 5) % FILES))
+    }
+    db.commit(changes)?
+    db.flush()?
+}
+
+priv fn seeds(i: u64) -> Vec<u64> {
+    let base = i * 31 % FILES
+    [base, (base + 1) % FILES]
+}
+
+priv fn measure(path: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.create(path)?
+    {
+        errdefer db.close_quiet()
+        let t0 = std.perf.now_ns()
+        build_fixture(mut db)?
+        let t1 = std.perf.now_ns()
+        let count = db.counts()?
+        if count.vertices != FILES || count.edges != FILES * 3 { fail Failure.WrongResult }
+        let start = std.perf.now_ns()
+        let p = db.project("Imports", .In)?
+        let built = std.perf.now_ns()
+        let scratch = vein.Scratch.new()
+        let buffer = vein.Walk {}
+        let storage = Vec.filled<vein.Visit>(100, vein.Visit { id: 0, depth: 0 })
+        let cold: u64 = 0
+        let first = std.perf.now_ns()
+        for i in 0..QUERIES {
+            cold += db.walk(seeds(i), "Imports", .In, 3, 100)?.rows.len()
+        }
+        let primed = std.perf.now_ns()
+        let total: u64 = 0
+        for i in 0..QUERIES {
+            let ids = seeds(i)
+            let live = db.walk(ids, "Imports", .In, 3, 100)?
+            let cached = p.walk(mut scratch, ids, 3, 100)?
+            p.walk_into(mut scratch, ids, 3, 100, mut buffer)?
+            let n = p.walk_buffer(mut scratch, ids, 3, mut storage.slice_mut(0, 100))?
+            if live != cached || live != buffer || live.truncated ||
+                n.truncated || n.visits != live.rows.len() { fail Failure.WrongResult }
+            for j in 0..n.visits {
+                if storage[j] != live.rows[j] { fail Failure.WrongResult }
+            }
+            total += live.rows.len()
+        }
+        let before = std.perf.now_ns()
+        let direct: u64 = 0
+        for i in 0..QUERIES {
+            direct += db.walk(seeds(i), "Imports", .In, 3, 100)?.rows.len()
+        }
+        let after = std.perf.now_ns()
+        let projected: u64 = 0
+        for i in 0..QUERIES {
+            projected += p.walk(mut scratch, seeds(i), 3, 100)?.rows.len()
+        }
+        let done = std.perf.now_ns()
+        let reused: u64 = 0
+        for i in 0..QUERIES {
+            let base = i * 31 % FILES
+            p.walk_into(mut scratch, [base, (base + 1) % FILES], 3, 100, mut buffer)?
+            reused += buffer.rows.len()
+        }
+        let end = std.perf.now_ns()
+        let buffered: u64 = 0
+        for i in 0..QUERIES {
+            let base = i * 31 % FILES
+            let n = p.walk_buffer(mut scratch, [base, (base + 1) % FILES], 3, mut storage.slice_mut(0, 100))?
+            buffered += n.visits
+        }
+        let filled = std.perf.now_ns()
+        if total != cold || total != direct || direct != projected || total != reused ||
+            total != buffered { fail Failure.WrongResult }
+        std.sys.Stdio.write_out("vertices=$FILES edges=${count.edges} queries=$QUERIES visits=$total\n")?
+        std.sys.Stdio.write_out("fixture_flush_ns=${t1 - t0} projection_ns=${built - start} payload_bytes=${p.bytes()}\n")?
+        std.sys.Stdio.write_out("direct_ns=${after - before} projected_ns=${done - after} cold_direct_ns=${primed - first} reused_ns=${end - done} buffered_ns=${filled - end}\n")?
+    }
+    db.close()?
+}
+
+/// Alternate stable graph writes and batches of traversals. Rebuilding the
+/// projection is outside both read timers and supplies the reference cost.
+priv fn updates(path: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.create(path)?
+    {
+        errdefer db.close_quiet()
+        build_fixture(mut db)?
+        let p = db.dynamic_project("Imports", .In)?
+        let scratch = vein.Scratch.new()
+        let rebuild: u64 = 0
+        let refresh: u64 = 0
+        let commits: u64 = 0
+        let live: u64 = 0
+        let projected: u64 = 0
+        let visits: u64 = 0
+        for i in 0..16 {
+            let root = 31 * i
+            let change = vein.Batch { edges: [link(root + 2, root)] }
+            let start = std.perf.now_ns()
+            db.commit(change)?
+            let saved = std.perf.now_ns()
+            db.refresh_projection(mut p)?
+            let current = std.perf.now_ns()
+            if p.changed_rows() != i + 1 || p.revision() != db.revision()? { fail Failure.WrongResult }
+            let begin = std.perf.now_ns()
+            let rebuilt = db.project("Imports", .In)?
+            let end = std.perf.now_ns()
+            commits += saved - start
+            refresh += current - saved
+            rebuild += end - begin
+            for j in 0..8 {
+                let roots = seeds(i + j)
+                let before = std.perf.now_ns()
+                let result = db.walk(roots, "Imports", .In, 3, 100)?
+                let between = std.perf.now_ns()
+                let cached = p.walk(mut scratch, roots, 3, 100)?
+                let after = std.perf.now_ns()
+                if result != cached || result != rebuilt.walk(mut scratch, roots, 3, 100)? { fail Failure.WrongResult }
+                visits += result.rows.len()
+                live += between - before
+                projected += after - between
+            }
+        }
+        std.sys.Stdio.write_out("updates=16 queries=128 visits=$visits changed_rows=${p.changed_rows()} overlay_bytes=${p.overlay_bytes()} commits_ns=$commits refresh_ns=$refresh rebuild_ns=$rebuild direct_ns=$live projected_ns=$projected\n")?
+    }
+    db.close()?
+}

@@ -1,0 +1,23 @@
+namespace profiles.sql
+
+pub fn main() fails { vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let path = std.path.join(profiles.minimal.root()?, "store")
+        let db = profiles.minimal.seed(path)?
+        {
+            errdefer db.close_quiet()
+            db.commit(vein.Batch { vertices: [
+                vein.Vertex { id: 2, kind: "Sale", props: r#"{"book":1,"qty":3}"# },
+            ] })?
+            let stmt = vein.Select.prepare("SELECT Book.name, Sale.qty * Book.price AS total FROM Sale JOIN Book ON Sale.book = Book.id WHERE Sale.qty > ?")?
+            let budget = vein.QueryBudget {}
+            let sales = db.select(stmt.bind([.UInt(2)])?, budget)?
+            if sales.rows.len() != 1 || sales.rows[0][0] != .Text("A") || sales.rows[0][1] != .Int(60) {
+                fail vein.Error.Corrupt
+            }
+            if !db.select(stmt.bind([.UInt(3)])?, budget)?.rows.is_empty() { fail vein.Error.Corrupt }
+        }
+        db.close()?
+        std.sys.Stdio.write_out("sql ok\n")?
+    }
+}

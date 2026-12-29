@@ -1,0 +1,115 @@
+namespace vein
+
+/// A durable committed delta. Deleting a vertex implies removal of its incident edges.
+@derive(std.Json, std.Eq)
+pub struct Change {
+    pub revision: u64 = 0,
+    pub batch: Batch = Batch {},
+    pub removed: Option<u64> = .None,
+    pub schema: Option<Catalog> = .None,
+    /// Present only on atomic branch merges with deletion or schema changes.
+    pub merge_deletes: Option<Vec<u64>> = .None,
+}
+
+/// Includes both legacy one-record deletes and atomic branch deletions.
+pub fn Change.deleted_ids(event: Change) -> Vec<u64> {
+    if event.removed is .Some(id) { return [id] }
+    if event.merge_deletes is .Some(ids) { return ids.clone() }
+    []
+}
+
+priv fn journal_key(revision: u64) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.new()
+    key.push_str("J")
+    key.push_u64_be(revision)
+    key
+}
+
+pub fn Database.revision(mut db: Database) -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(seq) = db.raw.get(b"S")? else { return 0 }
+    if seq.len() != 8 { fail Error.Corrupt }
+    std.bytes.load_u64_be(seq, 0)
+}
+
+priv fn record_change(mut db: Database, mut batch: kv.WriteBatch, move event: Change)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let last = db.revision()?
+    if last == 0 && db.raw.contains(b"!")? {
+        // A legacy store has no history. Preserve its initial state in the
+        // same atomic publication that upgrades the format on first write.
+        let prior = inspect(mut db)?
+        let Image { catalog, vertices, edges } = move prior
+        let first = Change { revision: 1, batch: Batch { vertices, edges }, schema: .Some(catalog) }
+        batch.put(journal_key(1), encode_change(first))
+        batch.put(b"!", b"vein/2")
+        last = 1
+    }
+    if last == std.u64.MAX { fail Error.TooLarge }
+    event.revision = last + 1
+    let token = std.bytes.Bytes.new()
+    token.push_u64_be(event.revision)
+    if last == 0 { batch.put(b"!", b"vein/2") }
+    batch.put(b"S", token)
+    batch.put(journal_key(event.revision), encode_change(event))
+}
+
+pub fn Database.changes(mut db: Database, after: u64, limit: u64) -> Vec<Change>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let floor = db.history_start()?
+    if floor > 1 && after < floor { fail Error.Conflict }
+    replay_page(mut db, after, limit)?
+}
+
+priv fn replay_page(mut db: Database, after: u64, limit: u64) -> Vec<Change>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if limit == 0 { fail Error.InvalidLimit }
+    let head = db.revision()?
+    if after > head || after < db.history_start()? - 1 { fail Error.InvalidRecord }
+    let events: Vec<Change> = []
+    let pos = after
+    while pos < head && events.len() < limit {
+        pos += 1
+        let .Some(bytes) = db.raw.get(journal_key(pos))? else { fail Error.Corrupt }
+        let event = decode_change(bytes)?
+        if event.revision != pos { fail Error.Corrupt }
+        events.push(event)
+    }
+    events
+}
+
+// Each retained revision is independently addressable. Preserve ordinary
+// JSON for small deltas, old stores and records outside the bounded decoder.
+priv fn encode_change(event: Change) -> Vec<u8> {
+    let raw = if event.merge_deletes.is_some() { "EJ04${std.json.encode(event)}" }
+        else { std.json.encode(legacy_event(event)) }
+    let out = std.bytes.Bytes.new()
+    if raw.len() >= 4096 && raw.len() <= 16777216 {
+        let block = std.compress.zstd.compress(raw)
+        if block.len() + 16 < raw.len() {
+            out.push_str("EJZ1")
+            out.push_u32_be(raw.len().to_u32())
+            out.push_u64_be(std.hash.xxh64(raw, 0))
+            out.push_bytes(block)
+            return out.into_vec()
+        }
+    }
+    out.push_str(raw)
+    out.into_vec()
+}
+
+priv fn decode_change(bytes: [u8]) -> Change fails { Error } {
+    let text = if bytes.len() >= 16 && std.bytes.eq(bytes[..4], b"EJZ1") {
+        let size = std.bytes.load_u32_be(bytes, 4).to_u64()
+        if size < 4096 || size > 16777216 { fail Error.Corrupt }
+        let scratch = std.compress.zstd.DecompressScratch.new()
+        let raw: Vec<u8> = []
+        let n = std.compress.zstd.decompress_with_scratch_into(bytes[16..], size, mut scratch, mut raw) catch { _ => fail Error.Corrupt }
+        if n != size || std.hash.xxh64(raw, 0) != std.bytes.load_u64_be(bytes, 8) { fail Error.Corrupt }
+        std.text.from_utf8(raw) catch { _ => fail Error.Corrupt }
+    } else { std.text.from_utf8_slice(bytes) catch { _ => fail Error.Corrupt } }
+    let newer = text.starts_with("EJ04")
+    let start: u64 = if newer { 4 } else { 0 }
+    let event = std.json.decode<Change>(text[start..]) catch { _ => fail Error.Corrupt }
+    if event.merge_deletes.is_some() != newer { fail .Corrupt }
+    event
+}

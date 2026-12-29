@@ -1,0 +1,228 @@
+namespace vein
+
+/// Shape keys omit literal and bound values. Catalog versions separate
+/// observations across schema changes, including reuse of an index name.
+@derive(std.Eq)
+pub struct QueryShape {
+    pub kind: str,
+    pub columns: Vec<str>,
+    pub fields: Vec<str>,
+    pub comparisons: Vec<Compare>,
+    pub order_by: str,
+    pub descending: bool,
+    pub limit: u64,
+    pub plan: QueryPlan,
+    pub index_name: str,
+    pub version: u64,
+}
+
+pub struct QuerySample {
+    pub shape: QueryShape,
+    pub calls: u64 = 0,
+    pub total_ns: u64 = 0,
+    pub longest_ns: u64 = 0,
+    pub examined: u64 = 0,
+    pub matched: u64 = 0,
+    pub returned: u64 = 0,
+}
+
+@derive(Copy)
+pub struct AdvicePolicy {
+    pub min_calls: u64 = 3,
+    pub min_examined: u64 = 1000,
+    pub slow_ns: u64 = 10000000,
+    pub memtable_warn_bytes: u64 = 1572864,
+    pub level_zero_warn_files: u64 = 4,
+    pub kv_ops_per_change_warn: u64 = 8,
+}
+
+/// Storage counters cover the whole open handle. Operation counts cover
+/// successful batches submitted through this advisor only.
+pub struct StorageReport {
+    pub engine: kv.Stats,
+    pub live_entries: u64,
+    pub live_bytes: u64,
+    pub table_bytes: u64,
+    pub flushed_space_ratio: Option<f64>,
+    pub observed_mutations: u64,
+    pub observed_kv_operations: u64,
+    pub kv_operations_per_mutation: Option<f64>,
+    pub memtable_pressure: bool,
+    pub check_compaction: bool,
+    pub high_fanout: bool,
+}
+
+pub struct Advice {
+    pub samples: Vec<QuerySample>,
+    pub dropped: u64,
+    pub slow: Vec<u64> = [],
+    pub low_yield: Vec<u64> = [],
+    pub missing: Vec<Index> = [],
+    pub unobserved: Vec<str> = [],
+    pub storage: StorageReport,
+}
+
+pub struct Advisor {
+    priv identity: u64,
+    priv instance: u64,
+    priv max_shapes: u64,
+    priv samples: Vec<QuerySample> = [],
+    priv dropped: u64 = 0,
+    priv mutations: u64 = 0,
+    priv operations: u64 = 0,
+}
+
+pub fn Advisor.new(db: Database, max_shapes: u64) -> Advisor {
+    Advisor { identity: std.sync.next_unique_id(), instance: db.instance, max_shapes }
+}
+
+priv fn plus_count(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { return std.u64.MAX }
+    a + b
+}
+
+priv fn observe(mut sample: QuerySample, stats: QueryStats, elapsed: u64) {
+    sample.calls = plus_count(sample.calls, 1)
+    sample.total_ns = plus_count(sample.total_ns, elapsed)
+    if elapsed > sample.longest_ns { sample.longest_ns = elapsed }
+    sample.examined = plus_count(sample.examined, stats.examined)
+    sample.matched = plus_count(sample.matched, stats.matched)
+    sample.returned = plus_count(sample.returned, stats.returned)
+}
+
+/// Time the actual db.query call, excluding the observer's metadata reads.
+pub fn Advisor.query(mut a: Advisor, mut db: Database, q: Query, budget: QueryBudget) -> QueryResult
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != a.instance { fail Error.Conflict }
+    let path = db.explain(q)?
+    let version = db.catalog()?.version
+    let start = std.perf.now_ns()
+    let result = db.query(q, budget)?
+    let elapsed = std.perf.now_ns() - start
+    let shape = QueryShape {
+        kind: q.kind.clone(), columns: q.columns.clone(), fields: [], comparisons: [],
+        order_by: q.order_by.clone(), descending: q.descending, limit: q.limit,
+        plan: path.plan, index_name: path.index_name.clone(), version,
+    }
+    for p in q.predicates {
+        shape.fields.push(p.field.clone())
+        shape.comparisons.push(p.op)
+    }
+    for sample in mut a.samples {
+        if sample.shape == shape {
+            observe(mut sample, result.stats, elapsed)
+            return result
+        }
+    }
+    if a.samples.len() >= a.max_shapes {
+        a.dropped = plus_count(a.dropped, 1)
+    } else {
+        let sample = QuerySample { shape }
+        observe(mut sample, result.stats, elapsed)
+        a.samples.push(sample)
+    }
+    result
+}
+
+/// Count mutations submitted and the corresponding kv sequence advance.
+/// This measures logical index/journal fan-out, not device bytes written.
+pub fn Advisor.commit(mut a: Advisor, mut db: Database, changes: Batch)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if a.instance != db.instance { fail Error.Conflict }
+    let before = db.raw.stats().next_seq
+    db.commit(changes)?
+    let count = changes.vertices.len() + changes.edges.len() + changes.unlinks.len()
+    a.mutations = plus_count(a.mutations, count)
+    a.operations = plus_count(a.operations, db.raw.stats().next_seq - before)
+}
+
+priv fn storage_report(a: Advisor, db: Database, policy: AdvicePolicy) -> StorageReport
+    needs { std.sys.Fs } fails { kv.Error } {
+    let stats = db.raw.stats()
+    let live = db.raw.scan_stats()?
+    let tables: u64 = 0
+    for size in stats.level_bytes { tables = plus_count(tables, size) }
+    let ratio: Option<f64> = .None
+    if stats.mem_entries == 0 && live.bytes != 0 {
+        ratio = .Some(plus_count(tables, stats.blob_bytes).to_f64() / live.bytes.to_f64())
+    }
+    let factor: Option<f64> = .None
+    let fanout = false
+    if a.mutations != 0 {
+        factor = .Some(a.operations.to_f64() / a.mutations.to_f64())
+        fanout = a.operations / a.mutations >= policy.kv_ops_per_change_warn
+    }
+    let pressure = stats.mem_bytes >= policy.memtable_warn_bytes
+    let compact = stats.auto_compact_faults > 0 ||
+        stats.level_counts[0].to_u64() >= policy.level_zero_warn_files || (ratio ?? 0.0) >= 2.0
+    StorageReport {
+        engine: stats, live_entries: live.rows, live_bytes: live.bytes, table_bytes: tables,
+        flushed_space_ratio: ratio, observed_mutations: a.mutations, observed_kv_operations: a.operations,
+        kv_operations_per_mutation: factor, memtable_pressure: pressure,
+        check_compaction: compact, high_fanout: fanout,
+    }
+}
+
+// Use the same eligibility order as the scalar planner. Place equality
+// components first and include at most one final range component.
+priv fn suggestion(s: QueryShape, catalog: Catalog, ordinal: u64) -> Option<Index> {
+    let fields: Vec<str> = []
+    let range: str = ""
+    for i in 0..s.fields.len() {
+        let raw = s.fields[i]
+        if raw == "id" || raw == "kind" || raw == "props" || raw == "name" { continue }
+        let field = if raw.starts_with("props.") { raw[6..raw.len()].clone() } else { raw.clone() }
+        if field.is_empty() || fields.contains(field) { continue }
+        let op = s.comparisons[i]
+        if op == .Eq { fields.push(field) }
+        else if range.is_empty() && (op == .Gt || op == .Ge || op == .Lt || op == .Le) { range = field }
+    }
+    if !range.is_empty() && !fields.contains(range) { fields.push(range) }
+    if fields.is_empty() { return .None }
+    let version = s.version
+    let name = "auto_${version}_$ordinal"
+    for ix in catalog.indexes {
+        if ix.name == name { return .None }
+        if !ix.full_text && !ix.projected() && ix.kind == s.kind && ix.fields == fields && ix.where_true.is_empty() { return .None }
+    }
+    .Some(Index { name, kind: s.kind.clone(), fields })
+}
+
+priv fn suggestions(a: Advisor, catalog: Catalog, policy: AdvicePolicy, mut out: Advice) {
+    let used: Set<str> = Set.new()
+    let observed = false
+    for i in 0..a.samples.len() {
+        let sample = a.samples[i]
+        if sample.shape.version != catalog.version || sample.shape.limit == 0 { continue }
+        observed = true
+        if sample.shape.plan == .Secondary { let _ = used.insert(sample.shape.index_name.clone()) }
+        if sample.longest_ns >= policy.slow_ns { out.slow.push(i) }
+        if sample.calls < policy.min_calls || sample.examined < policy.min_examined ||
+            sample.examined == 0 || sample.matched > sample.examined / 4 { continue }
+        out.low_yield.push(i)
+        if sample.shape.plan != .Scan { continue }
+        let .Some(ix) = suggestion(sample.shape, catalog, i) else { continue }
+        let duplicate = false
+        for existing in out.missing {
+            if ix.fields == existing.fields && ix.kind == existing.kind { duplicate = true }
+        }
+        if !duplicate { out.missing.push(ix) }
+    }
+    if !observed || a.dropped != 0 { return }
+    for ix in catalog.indexes {
+        if !ix.full_text && !ix.projected() && !used.contains(ix.name) { out.unobserved.push(ix.name.clone()) }
+    }
+}
+
+/// Includes one full live key/value size scan. An unobserved index is a
+/// review candidate only. No user index is dropped or modified.
+pub fn Advisor.report(a: Advisor, mut db: Database, policy: AdvicePolicy) -> Advice
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if a.instance != db.instance { fail Error.Conflict }
+    let out = Advice {
+        samples: a.samples.clone(), dropped: a.dropped,
+        storage: storage_report(a, db, policy)?,
+    }
+    suggestions(a, db.catalog()?, policy, mut out)
+    out
+}

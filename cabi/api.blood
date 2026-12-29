@@ -1,0 +1,164 @@
+namespace vein_abi
+
+/// The C boundary owns no long-lived resources. Every call opens, performs
+/// exactly one operation and closes a fresh database owner. All slices are
+/// borrowed only for the duration of a call. See bindings/vein.h.
+@derive(Copy, std.Eq)
+priv enum Operation { Create, Batch, Get, Query, Many }
+
+priv fn text(bytes: [u8]) -> str fails { vein.Error } {
+    std.text.from_utf8_slice(bytes) catch { _ => fail vein.Error.InvalidRecord }
+}
+
+priv fn parameters(bytes: [u8]) -> Vec<vein.SqlValue> fails { vein.Error } {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<vein.SqlValue> = []
+    loop {
+        let next = c.next_elem() catch { _ => fail vein.Error.InvalidRecord }
+        let .Some(v) = next else { break }
+        if (try v.as_null()).is_ok() { out.push(.Null) }
+        else if (try v.as_bool()) is .Ok(b) { out.push(.Bool(b)) }
+        else if (try v.as_u64()) is .Ok(n) { out.push(.UInt(n)) }
+        else if (try v.as_i64()) is .Ok(i) { out.push(.Int(i)) }
+        else if (try v.as_str()) is .Ok(s) { out.push(.Text(s)) }
+        else { fail vein.Error.InvalidRecord }
+    }
+    if !c.at_end() { fail vein.Error.InvalidRecord }
+    out
+}
+
+// A batch retains one owner and one prepared statement. Do not copy any
+// output to the caller until every argument set has succeeded.
+priv fn query_many(mut db: vein.Database, input: [u8], args: [u8]) -> str
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    if args.len() > 8388608 { fail vein.Error.TooLarge }
+    let stmt = vein.Query.prepare(text(input)?)?
+    let cursor = std.json.Cursor.new(args)
+    let out = "["
+    let count: u64 = 0
+    let budget = vein.QueryBudget {}
+    loop {
+        let next = cursor.next_elem() catch { _ => fail vein.Error.InvalidRecord }
+        let .Some(set) = next else { break }
+        if count == 4096 { fail vein.Error.TooLarge }
+        let raw = set.raw() catch { _ => fail vein.Error.InvalidRecord }
+        let q = stmt.bind(parameters(raw)?)?
+        let result = db.query(q, budget)?
+        budget.max_examined -= result.stats.examined
+        let json = result.json()?
+        if count > 0 { out.push(",") }
+        if out.len() + json.len() >= 67108864 { fail vein.Error.TooLarge }
+        out.push(json)
+        count += 1
+    }
+    if !cursor.at_end() || count == 0 { fail vein.Error.InvalidRecord }
+    out.push("]")
+    out
+}
+
+priv fn execute(op: Operation, directory: [u8], id: u64, input: [u8], args: [u8])
+    -> str needs { std.sys.Fs } fails { vein.Error, kv.Error, std.sys.IoError } {
+    if directory.is_empty() || directory.len() > 4096 { fail vein.Error.InvalidRecord }
+    for byte in directory { if byte == 0 { fail vein.Error.InvalidRecord } }
+    let path = text(directory)?
+    if op == .Create {
+        let fresh = vein.Database.create(path)?
+        fresh.close()?
+        return ""
+    }
+    let db = if op == .Many { vein.Database.open_mapped(path)? } else { vein.Database.open(path)? }
+    let answer = {
+        errdefer db.close_quiet()
+        match op {
+            .Batch => {
+                let payload = text(input)?
+                let b = std.json.decode<vein.Batch>(payload) catch { _ => fail vein.Error.InvalidRecord }
+                if b.vertices.is_empty() && b.edges.is_empty() && b.unlinks.is_empty() {
+                    fail vein.Error.InvalidRecord
+                }
+                db.commit(b)?
+                ""
+            }
+            .Many => query_many(mut db, input, args)?
+            .Get => {
+                let .Some(v) = db.vertex(id)? else { fail kv.Error.NotFound }
+                std.json.encode(v)
+            }
+            .Query => {
+                let result = db.read(text(input)?, parameters(args)?, vein.QueryBudget {})?
+                result.json()?
+            }
+            .Create => fail vein.Error.InvalidRecord
+        }
+    }
+    db.close()?
+    answer
+}
+
+priv fn invoke(op: Operation, path: [u8], id: u64, input: [u8], args: [u8], mut out: [u8])
+    -> i64 needs { std.sys.Fs } {
+    let payload = execute(op, path, id, input, args) catch {
+        vein.Error.AlreadyExists => return -2
+        vein.Error.MissingStore => return -3
+        vein.Error.WrongFormat => return -4
+        kv.Error.NotFound => return -5
+        vein.Error.Duplicate => return -6
+        vein.Error.MissingVertex => return -7
+        kv.Error.Locked => return -8
+        kv.Error.Corrupt => return -9
+        vein.Error.Corrupt => return -9
+        kv.Error.CommitUnknown => return -10
+        kv.Error.Poisoned => return -11
+        vein.Error.TooLarge => return -12
+        kv.Error.Exhausted => return -12
+        vein.Error.Conflict => return -13
+        vein.Error.InvalidRecord => return -1
+        vein.Error.InvalidLimit => return -1
+        vein.Error.HasEdges => return -13
+        kv.Error.Io => return -14
+        kv.Error.KeyOutOfOrder => return -1
+        kv.Error.KeyTooLarge => return -12
+        kv.Error.InvalidOption => return -1
+        kv.Error.Usage => return -1
+        std.sys.IoError { .. } => return -14
+    }
+    if op == .Batch || op == .Create { return 1 }
+    if payload.len() <= out.len() {
+        for i in 0..payload.len() { out[i] = payload.byte(i) }
+    }
+    payload.len().to_i64()
+}
+
+@export("vein_v1_version")
+pub fn version() -> u32 { 1 }
+
+@export("vein_v1_create")
+pub fn create(path: [u8]) -> i64 {
+    provide { std.sys.Host } {
+        let empty: Vec<u8> = []
+        invoke(.Create, path, 0, b"", b"", mut empty)
+    }
+}
+
+@export("vein_v1_batch")
+pub fn batch(path: [u8], spec: [u8]) -> i64 {
+    provide { std.sys.Host } {
+        let empty: Vec<u8> = []
+        invoke(.Batch, path, 0, spec, b"", mut empty)
+    }
+}
+
+@export("vein_v1_get")
+pub fn get(path: [u8], id: u64, mut out: [u8]) -> i64 {
+    provide { std.sys.Host } { invoke(.Get, path, id, b"", b"", mut out) }
+}
+
+@export("vein_v1_query")
+pub fn query(path: [u8], sql: [u8], args: [u8], mut out: [u8]) -> i64 {
+    provide { std.sys.Host } { invoke(.Query, path, 0, sql, args, mut out) }
+}
+
+@export("vein_v1_query_many")
+pub fn many(path: [u8], sql: [u8], args: [u8], mut out: [u8]) -> i64 {
+    provide { std.sys.Host } { invoke(.Many, path, 0, sql, args, mut out) }
+}

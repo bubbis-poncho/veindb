@@ -1,0 +1,40 @@
+/// Standard consumer adds relational SQL, live adjacency and bounded MATCH.
+namespace profiles.standard
+
+pub fn probe(mut db: vein.Database) needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let before = db.dynamic_project("Wrote", .Out)?
+    db.commit(vein.Batch {
+        vertices: [
+            vein.Vertex { id: 2, kind: "Author", name: "Ada" },
+            vein.Vertex { id: 3, kind: "Order", props: r#"{"book":1,"qty":2}"# },
+        ],
+        edges: [vein.Edge { src: 2, dst: 1, label: "Wrote" }],
+    })?
+    let s = vein.Scratch.new()
+    let walk = db.auto_walk(mut before, mut s, [2], 1, 5, 1)?
+    if walk.path != .Refreshed || walk.result.rows.len() != 2 || walk.result.rows[1].id != 1 {
+        fail vein.Error.Corrupt
+    }
+    let budget = vein.QueryBudget {}
+    let sql = vein.Select.prepare("SELECT Book.name, Order.qty * Book.price AS total FROM Order JOIN Book ON Order.book = Book.id WHERE Order.qty > ?")?
+    let answer = db.select(sql.bind([.UInt(1)])?, budget)?
+    if answer.rows.len() != 1 || answer.rows[0][0] != .Text("A") || answer.rows[0][1] != .Int(40) {
+        fail vein.Error.Corrupt
+    }
+    let q = vein.Pattern.prepare("MATCH (a:Author)-[:Wrote]->(b:Book) WHERE a.id = 2 RETURN b.name")?
+    let matches = db.pattern(q, budget)?
+    if matches.rows.len() != 1 || matches.rows[0][0] != .Text("A") { fail vein.Error.Corrupt }
+}
+
+pub fn main() fails { vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let path = std.path.join(profiles.minimal.root()?, "store")
+        let db = profiles.minimal.seed(path)?
+        {
+            errdefer db.close_quiet()
+            probe(mut db)?
+        }
+        db.close()?
+        std.sys.Stdio.write_out("standard ok\n")?
+    }
+}

@@ -1,0 +1,155 @@
+namespace vein
+
+priv fn secondary_prefix(name: str) -> std.bytes.Bytes fails { Error } {
+    if name.is_empty() || name.len() > 1024 { fail .InvalidRecord }
+    let out = std.bytes.Bytes.new()
+    out.push_str("X")
+    out.push_u16_be(name.len().to_u16())
+    out.push_str(name)
+    out
+}
+
+// Prefix-free components. NUL escapes preserve lexicographic UTF-8 order.
+priv fn append_scalar(mut key: std.bytes.Bytes, input: str) fails { Error } {
+    let raw = input.trim()
+    if raw.starts_with("\"") {
+        let text = std.json.decode<str>(raw) catch { _ => fail Error.InvalidRecord }
+        key.push_byte(4)
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            key.push_byte(b)
+            if b == 0 { key.push_byte(255) }
+        }
+        key.push_u16_be(0)
+    } else if raw == "true" || raw == "false" {
+        key.push_byte(if raw == "true" { 1 } else { 0 })
+    } else if raw.starts_with("-") && raw != "-0" {
+        let value = std.json.decode<i64>(raw) catch { _ => fail Error.InvalidRecord }
+        key.push_byte(2)
+        key.push_u64_be((value - std.i64.MIN).to_u64())
+    } else {
+        let n = if raw == "-0" { 0 } else { std.json.decode<u64>(raw) catch { _ => fail Error.InvalidRecord } }
+        key.push_byte(3)
+        key.push_u64_be(n)
+    }
+    if key.len() > 65526 { fail .TooLarge }
+}
+
+priv fn index_entries(ix: Index, row: Vertex, mut totals: Map<str, Corpus>) -> Vec<kv.Entry> fails { Error } {
+    if ix.projected() { return projected_entries(ix, row)? }
+    if ix.full_text { return text_entries(ix, row, mut totals)? }
+    if secondary_entry(ix, row)? is .Some(entry) { return [entry] }
+    []
+}
+
+priv fn secondary_entry(ix: Index, row: Vertex) -> Option<kv.Entry> fails { Error } {
+    if ix.full_text || ix.projected() || ix.kind != row.kind { return .None }
+    if !ix.where_true.is_empty() && property_json(row.props, ix.where_true)? != .Some("true") { return .None }
+    let key = secondary_prefix(ix.name)?
+    for field in ix.fields {
+        let .Some(raw) = property_json(row.props, field)? else { return .None }
+        if raw == "null" { return .None }
+        append_scalar(mut key, raw)?
+    }
+    if !ix.unique { key.push_u64_be(row.id) }
+    let value = std.bytes.Bytes.new()
+    value.push_u64_be(row.id)
+    if !ix.include.is_empty() {
+        let cover: Vec<str> = []
+        for field in ix.include { cover.push(property_json(row.props, field)? ?? "null") }
+        value.push_str(std.json.encode(cover))
+    }
+    .Some(kv.Entry { key: key.into_vec(), value: value.into_vec() })
+}
+
+priv fn stage_indexes(mut db: Database, mut batch: kv.WriteBatch, c: Catalog,
+    rows: Vec<Vertex>, changed: Set<u64>, fresh: bool) needs { std.sys.Fs } fails { Error, kv.Error } {
+    if c.indexes.is_empty() && c.columns.is_empty() { return }
+    let added: Map<str, Corpus> = Map.new()
+    let removed: Map<str, Corpus> = Map.new()
+    let reserved: Set<Vec<u8>> = Set.new()
+    for row in rows {
+        validate_columns(c, row)?
+        for ix in c.indexes {
+            for entry in index_entries(ix, row, mut added)? {
+                if ix.unique && !fresh {
+                    if db.raw.get(entry.key)? is .Some(prior) {
+                        if prior.len() < 8 { fail Error.Corrupt }
+                        if !changed.contains(std.bytes.load_u64_be(prior, 0)) { fail Error.Duplicate }
+                    }
+                }
+                batch.put(entry.key, entry.value)
+                if !reserved.insert(entry.key.clone()) { fail Error.Duplicate }
+            }
+        }
+    }
+    if !fresh && !c.indexes.is_empty() {
+        for row in rows {
+            let .Some(old) = db.vertex(row.id)? else { continue }
+            for ix in c.indexes {
+                for entry in index_entries(ix, old, mut removed)? {
+                    if !reserved.contains(entry.key) { batch.delete(entry.key) }
+                }
+            }
+        }
+    }
+    stage_corpora(mut db, mut batch, c, added, removed, fresh)?
+}
+
+@derive(std.Eq)
+pub struct IndexHit { pub id: u64, pub included: Vec<str> }
+
+priv fn read_hit(value: [u8]) -> IndexHit fails { Error } {
+    if value.len() < 8 { fail .Corrupt }
+    let id = std.bytes.load_u64_be(value, 0)
+    if value.len() == 8 { return IndexHit { id, included: [] } }
+    let data = std.text.from_utf8_slice(value[8..]) catch { _ => fail Error.Corrupt }
+    let included = std.json.decode<Vec<str>>(data) catch { _ => fail Error.Corrupt }
+    IndexHit { id, included }
+}
+
+/// Exact prefix (zero or more JSON scalar components), optional half-open range
+/// on the next column, and a hard limit. Values include requested cover fields.
+pub fn Database.index_range(mut db: Database, name: str, prefix: [str],
+    lower: Option<str>, upper: Option<str>, limit: u64) -> Vec<IndexHit>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if limit == 0 { fail Error.InvalidLimit }
+    let catalog = db.catalog()?
+    let width: u64 = 0
+    for ix in catalog.indexes {
+        if !ix.full_text && !ix.projected() && ix.name == name { width = ix.fields.len() }
+    }
+    if width == 0 || prefix.len() > width || (prefix.len() == width && (lower.is_some() || upper.is_some())) {
+        fail Error.InvalidRecord
+    }
+    let left = secondary_prefix(name)?
+    for part in prefix { append_scalar(mut left, part)? }
+    let right = left.clone()
+    if lower is .Some(lo) { append_scalar(mut left, lo)? }
+    if upper is .Some(hi) { append_scalar(mut right, hi)? }
+    else { right = prefix_end(right)? }
+    let hits: Vec<IndexHit> = []
+    if !(std.bytes.cmp(left, right) is .Less) { return hits }
+    let bad = false
+    let _ = db.raw.scan_each_while(.Some(left.view_of()), .Some(right.view_of()), { _, value =>
+        match try read_hit(value) {
+            .Ok(hit) => hits.push(hit)
+            .Err(_) => { bad = true }
+        }
+        !bad && hits.len() < limit
+    })?
+    if bad { fail Error.Corrupt }
+    hits
+}
+
+// True lexicographic upper bound also includes suffixes beginning with ff.
+priv fn prefix_end(prefix: std.bytes.Bytes) -> std.bytes.Bytes fails { Error } {
+    let n = prefix.len()
+    let data = prefix.view_of()
+    while n > 0 && data[n - 1] == 255 { n -= 1 }
+    if n == 0 { fail Error.InvalidRecord }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(data[..n - 1])
+    out.push_byte(data[n - 1] + 1)
+    out
+}

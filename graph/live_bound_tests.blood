@@ -1,0 +1,117 @@
+namespace vein
+
+priv fn compare_live_totals(mut db: Database, s: Subscription, fresh: Select)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let rows = db.select(fresh, QueryBudget {})?
+    if s.revision() != db.revision()? || s.keys().len() != rows.rows.len() { fail Error.Corrupt }
+    for row in rows.rows {
+        let .Text(key) = row[0] else { fail Error.Corrupt }
+        let .UInt(count) = row[1] else { fail Error.Corrupt }
+        let .Int(sum) = row[2] else { fail Error.Corrupt }
+        if s.total(key) != .Some(Aggregate { count, sum }) { fail Error.Corrupt }
+    }
+}
+
+test "bound grouped subscription agrees with fresh aggregate on entry, exit, regroup, correction and removal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live-bound")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            product(1,"a",7,true), product(2,"a",10,false), product(3,"b",12,true),
+            product(4,"b",3,true), Vertex { id: 5, kind: "Product", props: r#"{"active":false}"# },
+        ] })?
+        let args: Vec<SqlValue> = [.Bool(true), .Int(5)]
+        let sql = "subscribe SELECT Product.sku, SUM(Product.price) FROM Product WHERE Product.active=? AND props.price>=? AND excluded IS NULL GROUP BY Product.sku"
+        let s = db.subscribe_bound(sql, args)?
+        let fresh = Select.prepare("SELECT sku, COUNT(*), SUM(price) FROM Product WHERE active=? AND price>=? AND excluded IS NULL GROUP BY sku")?.bind(args)?
+        args[0] = .Bool(false)
+        compare_live_totals(mut db, s, fresh)?
+        assert s.total("a") == .Some(Aggregate { count: 1, sum: 7 })
+        db.commit(Batch { vertices: [
+            product(1,"a",7,false), product(2,"a",10,true), product(3,"a",12,true), product(4,"b",6,true),
+        ] })?
+        let changed = db.poll(mut s, 1)?
+        assert changed.len() == 2
+        for diff in changed {
+            if diff.key == "a" {
+                assert diff.before == .Some(Aggregate { count: 1, sum: 7 })
+                assert diff.after == .Some(Aggregate { count: 2, sum: 22 })
+            } else {
+                assert diff.key == "b" && diff.before == .Some(Aggregate { count: 1, sum: 12 })
+                assert diff.after == .Some(Aggregate { count: 1, sum: 6 })
+            }
+        }
+        compare_live_totals(mut db, s, fresh)?
+        db.commit(Batch { vertices: [product(3,"a",0,true), product(4,"c",8,true)] })?
+        db.commit(Batch { vertices: [product(3,"a",12,true),product(4,"b",6,true)] })?
+        assert db.poll(mut s, 2)?.is_empty()
+        compare_live_totals(mut db, s, fresh)?
+        db.remove(4, .Restrict)?
+        let gone = db.poll(mut s, 1)?
+        assert gone.len() == 1 && gone[0].key == "b" && gone[0].after.is_none()
+        compare_live_totals(mut db, s, fresh)?
+        db.commit(Batch { vertices: [
+            Vertex { id: 2, kind: "Other" },
+            Vertex { id: 3, kind: "Product", props: r#"{"active":true,"price":12,"excluded":true}"# },
+            product(4,"c",8,true),
+        ] })?
+        assert db.poll(mut s, 1)?.len() == 2
+        compare_live_totals(mut db, s, fresh)?
+    }
+}
+
+test "bound grouped subscription keeps parameters literal and refuses incompatible or unsafe forms" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live-bound")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let literal = "x' OR active=true; -- ?"
+        db.commit(Batch { vertices: [product(1,literal,-2,true),product(2,"y",9,true)] })?
+        let sql = "SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE sku=? GROUP BY sku"
+        let s = db.subscribe_bound(sql, [.Text(literal.clone())])?
+        assert s.keys().len() == 1 && s.total(literal) == .Some(Aggregate { count: 1, sum: -2 })
+        let missing: Option<Subscription> = try db.subscribe_bound(sql, [])
+        let extra: Option<Subscription> = try db.subscribe_bound(sql, [.Text("y"), .Int(1)])
+        let placeholder: Option<Subscription> = try db.subscribe_bound(sql, [.Param])
+        assert missing.is_none() && extra.is_none() && placeholder.is_none()
+        let original: Option<Subscription> = try db.subscribe("SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE active=true GROUP BY sku")
+        assert original.is_none()
+        let bad: Vec<str> = [
+            "SELECT sku, SUM(price) FROM Product GROUP BY sku",
+            "SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE Alien.price=1 GROUP BY sku",
+            "SUBSCRIBE SELECT sku, SUM(price) FROM Product GROUP BY sku; SELECT * FROM Product",
+            "SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE sku IN (SELECT sku FROM Other) GROUP BY sku",
+            "SUBSCRIBE SELECT sku, SUM(price) FROM Product JOIN Other ON Product.id=Other.id GROUP BY sku",
+            "SUBSCRIBE SELECT sku, SUM(price) FROM Product GROUP BY sku ORDER BY sku",
+            "SUBSCRIBE SELECT sku, SUM(price) FROM Product GROUP BY sku LIMIT 1",
+        ]
+        for invalid in bad {
+            let refused: Option<Subscription> = try db.subscribe_bound(invalid, [])
+            assert refused.is_none()
+        }
+    }
+}
+
+test "bound grouped subscription evaluates only qualifying contributions and keeps cursor on failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live-bound")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let sql = "SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE active=? GROUP BY sku"
+        let s = db.subscribe_bound(sql, [.Bool(true)])?
+        db.commit(Batch { vertices: [product(1,"a",9,true)] })?
+        db.commit(Batch { vertices: [Vertex { id: 1, kind: "Product", props: r#"{"active":false}"# }] })?
+        assert db.poll(mut s, 1)?.len() == 1 && s.total("a") == .Some(Aggregate { count: 1, sum: 9 })
+        assert db.poll(mut s, 1)?.len() == 1 && s.total("a").is_none()
+        let before = s.revision()
+        db.commit(Batch { vertices: [
+            product(2,"b",7,true), Vertex { id: 3, kind: "Product", props: r#"{"active":true}"# },
+        ] })?
+        let bad: Option<Vec<Difference>> = try db.poll(mut s, 1)
+        assert bad.is_none() && s.revision() == before && s.keys().is_empty()
+    }
+}

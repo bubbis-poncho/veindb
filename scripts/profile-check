@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Build the same source tree for each entry point. All probes use fresh stores.
+set -euo pipefail
+ulimit -c 0
+cd "$(dirname "$0")/.."
+work=$(mktemp -d "$PWD/.profile-check.XXXXXXXX")
+trap 'rm -r -- "$work"' EXIT
+source_hash() {
+    sha256sum workspace.blood package.lock graph/*.blood profiles/*.blood | sha256sum | cut -d ' ' -f1
+}
+start=$(source_hash)
+for profile in minimal standard full; do
+    blood --frozen build "profiles.$profile.main" --release -o "$work/$profile" >&2
+    output=$("$work/$profile" "$work/$profile-run")
+    if [[ $output != "$profile ok" ]]; then
+        printf 'Unexpected response for %s: %s\n' "$profile" "$output" >&2
+        exit 1
+    fi
+    printf '%s\n' "$output" >&2
+done
+if [[ $(source_hash) != "$start" ]]; then
+    echo "The source changed while measuring. Rerun against a stable workspace." >&2
+    exit 1
+fi
+python3 - "$work" "$start" "$(blood --version)" <<'PY'
+from pathlib import Path
+import hashlib
+import json
+import platform
+import sys
+
+root = Path(sys.argv[1])
+trials = {}
+for name, mib in (("minimal", 2), ("standard", 8), ("full", 20)):
+    binary = root / name
+    size = binary.stat().st_size
+    limit = mib * 1024**2
+    trials[name] = {
+        "entry": f"profiles.{name}.main",
+        "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "bytes": size,
+        "exclusive_limit_bytes": limit,
+        "under_limit": size < limit,
+        "smoke_passed": True,
+    }
+print(json.dumps({
+    "platform": f"{platform.system()} {platform.machine()}",
+    "toolchain": sys.argv[3],
+    "source_sha256": sys.argv[2],
+    "mode": "release",
+    "profiles": trials,
+}, indent=2))
+if not all(t["under_limit"] for t in trials.values()):
+    raise SystemExit("One or more executable size targets missed")
+PY

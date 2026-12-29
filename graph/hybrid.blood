@@ -1,0 +1,334 @@
+namespace vein
+
+/// Join a filtered set of documents to referenced vertices inside a graph
+/// neighborhood. Score only the surviving documents. The FK is a u64 ID.
+pub struct Neighborhood {
+    pub roots: Vec<u64>,
+    pub label: str,
+    pub direction: Direction,
+    pub hops: u64,
+    pub foreign_key: str = "id",
+    pub target_kind: str = "",
+    pub predicates: Vec<Predicate> = [],
+}
+
+pub struct HybridQuery {
+    pub kind: str,
+    pub predicates: Vec<Predicate> = [],
+    pub neighborhood: Option<Neighborhood> = .None,
+    pub ranking: SearchQuery,
+    pub min_cosine: f64 = -1.0,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FirstStep { Lookup, Text, Graph, Records, Vectors }
+
+pub struct Ranked {
+    pub hit: SearchHit,
+    pub document: Vertex,
+    pub related: Option<Vertex>,
+}
+
+pub struct HybridResult {
+    pub start: FirstStep,
+    pub rows: Vec<Ranked>,
+    pub candidates: u64,
+    pub revision: u64,
+}
+
+priv fn qualify_id(dbrow: Vertex, query: HybridQuery, ids: Set<u64>) -> bool fails { Error } {
+    if dbrow.kind != query.kind { return false }
+    for p in query.predicates {
+        if !satisfies(sql_field(dbrow, p.field)?, p) { return false }
+    }
+    if query.neighborhood is .Some(n) {
+        let .UInt(id) = sql_field(dbrow, n.foreign_key)? else { return false }
+        if !ids.contains(id) { return false }
+    }
+    true
+}
+
+priv fn neighborhood_ids(mut db: Database, query: HybridQuery, budget: QueryBudget, mut work: HybridWork)
+    -> Set<u64> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let ids: Set<u64> = Set.new()
+    let .Some(n) = query.neighborhood else { return ids }
+    let walk = db.walk(n.roots, n.label, n.direction, n.hops, budget.max_examined)?
+    if walk.truncated { fail Error.TooLarge }
+    work.graph_visited = walk.rows.len()
+    for row in walk.rows {
+        if !n.target_kind.is_empty() || !n.predicates.is_empty() {
+            let .Some(v) = db.vertex(row.id)? else { fail Error.Corrupt }
+            if !n.target_kind.is_empty() && v.kind != n.target_kind { continue }
+            let matches = true
+            for p in n.predicates {
+                if !satisfies(sql_field(v, p.field)?, p) { matches = false }
+            }
+            if !matches { continue }
+        }
+        let _ = ids.insert(row.id)
+    }
+    work.related_ids = ids.len()
+    ids
+}
+
+// Sum of posting lengths bounds the number of matching documents.
+// Overlap is unknown until execution. Literal trigrams can take the rarest
+// posting because every literal match must contain all query trigrams.
+priv fn text_cost(index: SearchIndex, ranking: SearchQuery) -> u64 fails { Error } {
+    let n = index.docs.len()
+    let text = folded_text(ranking.text)?
+    let cost: u64 = 0
+    if ranking.mode == .Words {
+        let terms = term_counts(text)
+        for word in terms.keys_view() {
+            if index.inverted.terms.lookup(word) is .Some(i) {
+                cost = std.num.min(n, cost + index.inverted.lists[i].len())
+            }
+        }
+        return cost
+    }
+    let grams = trigrams(text)
+    if grams.len() == 0 { return n }
+    if ranking.mode == .Substring { cost = n }
+    for gram in grams.items_view() {
+        let count = if index.inverted.grams.lookup(gram) is .Some(i) { index.inverted.gram_lists[i].len() } else { 0 }
+        if ranking.mode == .Substring { cost = std.num.min(cost, count) }
+        else { cost = std.num.min(n, cost + count) }
+    }
+    cost
+}
+
+priv struct HybridPlan {
+    source: Query,
+    path: AccessPath,
+    start: FirstStep,
+    estimate: u64,
+    capped: bool = false,
+    lexical: u64 = 0,
+    vectors: u64 = 0,
+    direct: bool = false,
+    unit: Vec<f64> = [],
+    revision: u64,
+}
+
+@derive(Copy)
+priv struct HybridWork {
+    graph_visited: u64 = 0,
+    related_ids: u64 = 0,
+    scalar_examined: u64 = 0,
+    input_ids: u64 = 0,
+    document_checks: u64 = 0,
+    lexical_matches: u64 = 0,
+    cosines: u64 = 0,
+    qualified: u64 = 0,
+}
+
+// The compiler and runner use the same validated plan. Probing scalar indexes
+// is bounded. Planning does not traverse the graph or score any documents.
+priv fn hybrid_plan(mut db: Database, index: SearchIndex, query: HybridQuery, budget: QueryBudget)
+    -> HybridPlan needs { std.sys.Fs } fails { Error, kv.Error } {
+    let revision = db.revision()?
+    if db.instance != index.instance || revision != index.generation { fail Error.Conflict }
+    let ranking = query.ranking
+    if index.words_only && ranking.mode != .Words { fail Error.InvalidRecord }
+    let text = !ranking.text.is_empty()
+    let vector = !ranking.vector.is_empty()
+    if query.kind != index.options.kind || !query.min_cosine.is_finite() ||
+        query.min_cosine < -1.0 || query.min_cosine > 1.0 ||
+        (query.min_cosine > -1.0 && !vector) || (!text && !vector) ||
+        (text && index.options.text_field.is_empty()) ||
+        (vector && ranking.vector.len() != index.options.dimensions) { fail Error.InvalidRecord }
+    if !ranking.min_cosine.is_finite() || ranking.min_cosine < -1.0 || ranking.min_cosine > 1.0 {
+        fail Error.InvalidRecord
+    }
+    check_search_limits(ranking)?
+    if ranking.limit > budget.max_buffered_rows ||
+        (ranking.ef > 0 && (!vector || !linked(index.options.storage) || ranking.ef < ranking.limit)) {
+        fail Error.InvalidLimit
+    }
+    for p in query.predicates { if p.value is .Param { fail Error.InvalidRecord } }
+    let direct = false
+    if query.neighborhood is .Some(n) {
+        let _ = relation(n.label, n.direction)?
+        for p in n.predicates { if p.value is .Param { fail Error.InvalidRecord } }
+        direct = n.foreign_key == "id"
+    }
+    let source = Query { kind: query.kind.clone(), predicates: query.predicates.clone(), columns: ["id"] }
+    let path = db.explain(source)?
+    let plan = HybridPlan {
+        source, path, start: .Records, estimate: std.u64.MAX, revision, direct,
+        lexical: if text { text_cost(index, ranking)? } else { 0 },
+        vectors: index.graph.nodes.len() - index.graph.retired,
+        unit: if vector { unit_vector(ranking.vector)? } else { [] },
+    }
+    if plan.path.plan == .Primary || plan.path.plan == .Name || plan.path.unique {
+        plan.start = .Lookup
+        plan.estimate = 1
+        return plan
+    }
+    if plan.path.plan == .Secondary {
+        if plan.path.estimated_rows is .Some(n) { plan.estimate = n }
+        else { plan.estimate = range_cost(mut db, plan.path)? }
+        plan.capped = plan.estimate == PROBE_ROWS
+    }
+    if text && plan.lexical < plan.estimate {
+        plan.start = .Text
+        plan.estimate = plan.lexical
+        plan.capped = false
+    }
+    if vector && plan.vectors < plan.estimate {
+        plan.start = .Vectors
+        plan.estimate = plan.vectors
+        plan.capped = false
+    }
+    // A zero-hop direct join is bounded by the root count. For other direct
+    // joins the exact neighborhood size becomes available during execution.
+    if query.neighborhood is .Some(n) {
+        if direct && n.hops == 0 && n.roots.len() < plan.estimate {
+            plan.start = .Graph
+            plan.estimate = n.roots.len()
+            plan.capped = false
+        }
+    }
+    plan
+}
+
+priv fn scalar_candidates(mut db: Database, plan: HybridPlan, budget: QueryBudget, mut work: HybridWork)
+    -> Vec<u64> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let rows = db.query(plan.source, budget)?
+    work.scalar_examined = rows.stats.examined
+    let ids: Vec<u64> = []
+    for row in rows.rows {
+        let .UInt(id) = row[0] else { fail Error.Corrupt }
+        ids.push(id)
+    }
+    ids
+}
+
+priv fn hybrid_input(mut db: Database, index: SearchIndex, query: HybridQuery, plan: HybridPlan,
+    budget: QueryBudget, mut out: HybridResult, mut work: HybridWork, mut scores: Map<u64, f64>)
+    -> Vec<u64> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let candidates: Vec<u64> = []
+    if plan.start == .Lookup { candidates = scalar_candidates(mut db, plan, budget, mut work)? }
+    let related = neighborhood_ids(mut db, query, budget, mut work)?
+    if plan.direct && plan.start != .Lookup && related.len() < plan.estimate { out.start = .Graph }
+    if query.neighborhood.is_some() && related.len() == 0 { return [] }
+    let cap = std.num.min(budget.max_examined, std.num.min(budget.max_buffered_rows, budget.max_bytes / 8))
+    if out.start == .Graph {
+        if related.len() > cap { fail Error.TooLarge }
+        for id in related.items_view() { candidates.push(id) }
+    } else if out.start == .Vectors {
+        if index.graph.nodes.len() - index.graph.retired > cap { fail Error.TooLarge }
+        for node in index.graph.nodes {
+            if !node.retired { candidates.push(index.docs[node.slot].id) }
+        }
+    } else if out.start == .Text {
+        scores = lexical_scores(index.inverted, index.docs, query.ranking.text, query.ranking.mode)?
+        if scores.len() > cap { fail Error.TooLarge }
+        for slot in scores.keys_view() { candidates.push(index.docs[slot].id) }
+    } else if out.start == .Records {
+        candidates = scalar_candidates(mut db, plan, budget, mut work)?
+    }
+    if candidates.len() > cap { fail Error.TooLarge }
+    work.input_ids = candidates.len()
+    let matched: Vec<u64> = []
+    let requested: Set<u64> = Set.new()
+    if query.ranking.ids is .Some(ids) {
+        for id in ids { let _ = requested.insert(id) }
+    }
+    for id in candidates {
+        if query.ranking.ids.is_some() && !requested.contains(id) { continue }
+        work.document_checks += 1
+        let .Some(v) = db.vertex(id)? else { fail Error.Corrupt }
+        if qualify_id(v, query, related)? { matched.push(id) }
+    }
+    matched
+}
+
+// Filtered ranking always uses exact eligible-vector scoring, including on an
+// HNSW-backed index. Keep one lexical score map across selection and ranking.
+priv fn hybrid_rank(index: SearchIndex, ranking: SearchQuery, plan: HybridPlan, ids: Vec<u64>,
+    scores: Map<u64, f64>, mut work: HybridWork) -> Vec<SearchHit> {
+    let hits: Vec<SearchHit> = []
+    let allowed: Set<u64> = Set.new()
+    for id in ids { let _ = allowed.insert(id) }
+    if !ranking.text.is_empty() {
+        for slot in scores.keys_view() {
+            let id = index.docs[slot].id
+            if !allowed.contains(id) { continue }
+            let lexical = scores.lookup(slot) ?? 0.0
+            let similarity: f64 = 0.0
+            let score = lexical
+            if !plan.unit.is_empty() {
+                let .Some(node) = index.docs[slot].vector else { continue }
+                work.cosines += 1
+                similarity = cosine(index.graph.nodes[node], plan.unit)
+                if similarity < ranking.min_cosine || (ranking.strict_cosine && similarity == ranking.min_cosine) {
+                    continue
+                }
+                let bounded = if ranking.mode == .Words { lexical / (1.0 + lexical) } else { lexical }
+                score = ranking.text_weight * bounded + (1.0 - ranking.text_weight) * (1.0 + similarity) / 2.0
+            }
+            work.qualified += 1
+            top_hit(mut hits, SearchHit { id, lexical, score, cosine: similarity }, ranking.limit)
+        }
+    } else {
+        for id in ids {
+            let .Some(slot) = index.by_id.lookup(id) else { continue }
+            let .Some(node) = index.docs[slot].vector else { continue }
+            work.cosines += 1
+            let score = cosine(index.graph.nodes[node], plan.unit)
+            if score < ranking.min_cosine || (ranking.strict_cosine && score == ranking.min_cosine) { continue }
+            work.qualified += 1
+            top_hit(mut hits, SearchHit { id, lexical: 0.0, score, cosine: score }, ranking.limit)
+        }
+    }
+    hits
+}
+
+priv fn run_hybrid(mut db: Database, index: SearchIndex, query: HybridQuery, plan: HybridPlan,
+    budget: QueryBudget, mut work: HybridWork) -> HybridResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    let result = HybridResult { start: plan.start, candidates: index.docs.len(), rows: [], revision: plan.revision }
+    let ranking = query.ranking.clone()
+    // A stricter inclusive lower bound supersedes a weaker strict bound.
+    // Equal bounds retain the strict comparison.
+    if query.min_cosine > ranking.min_cosine {
+        ranking.min_cosine = query.min_cosine
+        ranking.strict_cosine = false
+    }
+    let hits: Vec<SearchHit> = []
+    if !query.predicates.is_empty() || query.neighborhood.is_some() {
+        let scores: Map<u64, f64> = Map.new()
+        let ids = hybrid_input(mut db, index, query, plan, budget, mut result, mut work, mut scores)?
+        result.candidates = ids.len()
+        if !ids.is_empty() {
+            if result.start != .Text && !ranking.text.is_empty() {
+                scores = lexical_scores(index.inverted, index.docs, ranking.text, ranking.mode)?
+            }
+            hits = hybrid_rank(index, ranking, plan, ids, scores, mut work)
+        }
+        work.lexical_matches = scores.len()
+    } else {
+        if !ranking.text.is_empty() { result.start = .Text }
+        if result.candidates > budget.max_examined { fail Error.TooLarge }
+        hits = db.search_current(index, ranking)?
+    }
+    for hit in hits {
+        let .Some(document) = db.vertex(hit.id)? else { fail Error.Corrupt }
+        let related: Option<Vertex> = .None
+        if query.neighborhood is .Some(n) {
+            let .UInt(fk) = sql_field(document, n.foreign_key)? else { fail Error.Corrupt }
+            related = db.vertex(fk)?
+            if related.is_none() { fail Error.Corrupt }
+        }
+        result.rows.push(Ranked { hit, document, related })
+    }
+    result
+}
+
+pub fn Database.hybrid(mut db: Database, index: SearchIndex, query: HybridQuery, budget: QueryBudget)
+    -> HybridResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    let plan = hybrid_plan(mut db, index, query, budget)?
+    let work = HybridWork {}
+    run_hybrid(mut db, index, query, plan, budget, mut work)?
+}

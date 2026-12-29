@@ -1,0 +1,194 @@
+namespace vein
+
+priv fn scrub_records(mut db: Database) needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.commit(Batch {
+        vertices: [
+            Vertex { id: 1, kind: "Doc", name: "one", props: r#"{"body":"tree tree leaf","rank":1}"# },
+            Vertex { id: 2, kind: "Doc", props: r#"{"body":"branch","rank":2}"# },
+        ],
+        edges: [Edge { src: 2, dst: 1, label: "sees" }],
+    })?
+    db.migrate(Catalog { version: 1, indexes: [
+        Index { name: "r", kind: "Doc", fields: ["rank"], unique: true, include: ["body"] },
+        Index { name: "t", kind: "Doc", fields: ["body"], full_text: true },
+    ] })?
+    db.name_snapshot("pin")?
+}
+
+priv fn scrub_all(mut db: Database) -> Counts needs { std.sys.Fs } fails { Error, kv.Error } {
+    let cursor = db.scrub()?
+    while !cursor.done() {
+        let page = db.scrub_page(mut cursor, ScrubBudget { max_keys: 3 })?
+        assert page.keys <= 3
+    }
+    cursor.counts()
+}
+
+test "scrub walks a flushed store in bounded pages, supports retry and proves final cardinality" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scrub")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        scrub_records(mut db)?
+        db.flush()?
+        let cursor = db.scrub()?
+        assert cursor.revision() == db.revision()?
+        let invalid: Option<ScrubPage> = try db.scrub_page(mut cursor, ScrubBudget { max_keys: 0 })
+        let small: Option<ScrubPage> = try db.scrub_page(mut cursor, ScrubBudget { max_bytes: 3 })
+        let probes: Option<ScrubPage> = try db.scrub_page(mut cursor, ScrubBudget { max_probes: 1 })
+        assert invalid.is_none() && small.is_none() && probes.is_none()
+        assert cursor.keys() == 0 && !cursor.done()
+        let mut_count: u64 = 0
+        while !cursor.done() {
+            let page = db.scrub_page(mut cursor, ScrubBudget { max_keys: 1, max_bytes: 4096 })?
+            assert page.keys <= 1 && page.bytes <= 4096 && page.probes <= 4
+            mut_count += page.keys
+            assert cursor.keys() == mut_count
+        }
+        assert cursor.keys() == db.raw.count()?
+        assert cursor.counts() == db.verify()?
+        assert db.scrub_page(mut cursor, ScrubBudget {})?.keys == 0
+        db.retain_from(2)?
+        assert scrub_all(mut db)? == db.verify()?
+    }
+}
+
+priv fn scrub_damage(mut db: Database, key: [u8], replacement: [u8]) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(prior) = db.raw.get(key)? else { fail Error.Corrupt }
+    db.raw.put(key, replacement)?
+    let rejected: Option<Counts> = try scrub_all(mut db)
+    assert rejected.is_none()
+    db.raw.put(key, prior)?
+}
+
+test "scrub rejects isolated record, metadata, adjacency, name, posting and journal damage" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scrub-damage")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        scrub_records(mut db)?
+        let row = db.vertex(1)? ?? Vertex { id: 1, kind: "Doc" }
+        let edge = Edge { src: 2, dst: 1, label: "sees" }
+        let damaged = encode_vertex(row)?
+        damaged[damaged.len() - 1] = damaged[damaged.len() - 1] ^ 1
+        scrub_damage(mut db, vertex_key(1), damaged)?
+        scrub_damage(mut db, name_key("Doc", "one")?, b"12345678")?
+        scrub_damage(mut db, edge_key(edge, .Out)?, b"[0]")?
+        scrub_damage(mut db, edge_key(edge, .In)?, b"x")?
+        let ix = db.catalog()?.indexes[0]
+        let .Some(entry) = secondary_entry(ix, row)? else { fail Error.Corrupt }
+        scrub_damage(mut db, entry.key, b"wrong-cover")?
+        let word = posting_prefix("t", "tree")?
+        word.push_u64_be(1)
+        scrub_damage(mut db, word, count_pair(1, 3))?
+        scrub_damage(mut db, secondary_prefix("t")?, count_pair(2, 55))?
+        scrub_damage(mut db, b"!", b"vein/1")?
+        scrub_damage(mut db, b"S", b"x")?
+        scrub_damage(mut db, b"C", std.json.encode(Catalog { version: 3 }))?
+        scrub_damage(mut db, b"Hpin", std.json.encode(Reference { name: "pin", base: 4, writable: true }))?
+        scrub_damage(mut db, journal_key(2), encode_change(Change { revision: 3 }))?
+        let .Some(event) = db.raw.get(journal_key(2))? else { fail Error.Corrupt }
+        db.raw.delete(journal_key(2))?
+        let gap: Option<Counts> = try scrub_all(mut db)
+        assert gap.is_none()
+        db.raw.put(journal_key(2), event)?
+        let absent = Edge { src: 2, dst: 99, label: "sees" }
+        db.raw.put(edge_key(absent, .Out)?, b"{}")?
+        db.raw.put(edge_key(absent, .In)?, b"")?
+        let endpoint: Option<Counts> = try scrub_all(mut db)
+        assert endpoint.is_none()
+        db.raw.delete(edge_key(absent, .Out)?)?
+        db.raw.delete(edge_key(absent, .In)?)?
+        assert scrub_all(mut db)? == db.verify()?
+        db.raw.put(b"unknown", b"")?
+        let unknown: Option<Counts> = try scrub_all(mut db)
+        assert unknown.is_none()
+    }
+}
+
+test "scrub detects orphaned derived keys and substitutions at constant cardinality" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scrub-extra")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        scrub_records(mut db)?
+        let count = db.raw.count()?
+        let index = posting_prefix("t", "branch")?
+        index.push_u64_be(2)
+        let orphan = posting_prefix("t", "fake")?
+        orphan.push_u64_be(2)
+        db.raw.put(orphan, count_pair(1, 1))?
+        let extra: Option<Counts> = try scrub_all(mut db)
+        assert extra.is_none()
+        db.raw.delete(index)?
+        assert db.raw.count()? == count
+        let swapped: Option<Counts> = try scrub_all(mut db)
+        assert swapped.is_none()
+        db.raw.delete(orphan)?
+        db.raw.put(index, count_pair(1, 1))?
+        assert scrub_all(mut db)? == db.verify()?
+        db.raw.delete(secondary_prefix("t")?)?
+        let no_summary: Option<Counts> = try scrub_all(mut db)
+        assert no_summary.is_none()
+    }
+}
+
+test "scrub continuation refuses foreign handles, data revisions and reference-only changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scrub-drift")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        let cursor = db.scrub()?
+        let budget = ScrubBudget { max_keys: 1 }
+        let _ = db.scrub_page(mut cursor, budget)?
+        let foreign: Option<ScrubPage> = try other.scrub_page(mut cursor, budget)
+        assert foreign.is_none() && cursor.keys() == 1
+        db.name_snapshot("mark")?
+        assert db.revision()? == cursor.revision()
+        let drift: Option<ScrubPage> = try db.scrub_page(mut cursor, budget)
+        assert drift.is_none() && cursor.keys() == 1
+        let fresh = db.scrub()?
+        db.commit(Batch { vertices: [Vertex { kind: "A", id: 0 }] })?
+        let stale: Option<ScrubPage> = try db.scrub_page(mut fresh, budget)
+        assert stale.is_none() && fresh.keys() == 0
+        assert scrub_all(mut db)? == db.verify()?
+    }
+}
+
+test "scrub handles compressed event limits, byte-only page cuts and legacy stores" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scrub-journal")?
+        defer tmp.close_quiet()
+        let path = tmp.join("source")?
+        let raw = kv.KvDb.open(path)?
+        {
+            errdefer raw.close_quiet()
+            raw.put(b"!", b"vein/1")?
+            raw.put(vertex_key(1), std.json.encode(Vertex { kind: "A", id: 1 }))?
+        }
+        raw.close()?
+        let db = Database.open(path)?
+        defer db.close_quiet()
+        assert scrub_all(mut db)? == db.verify()?
+        let batch = Batch {}
+        for i in 1..129 { batch.vertices.push(Vertex { id: i, kind: "A", name: "entry-$i" }) }
+        db.commit(batch)?
+        let .Some(record) = db.raw.get(journal_key(2))? else { fail Error.Corrupt }
+        assert std.bytes.eq(record.view_of()[..4], b"EJZ1")
+        let cursor = db.scrub()?
+        let small = ScrubBudget { max_bytes: record.len() + 9 }
+        let partial = db.scrub_page(mut cursor, small)?
+        assert partial.keys > 0 && partial.bytes <= small.max_bytes && !cursor.done()
+        let compressed: Option<ScrubPage> = try db.scrub_page(mut cursor, small)
+        assert compressed.is_none() && cursor.keys() == partial.keys
+        while !cursor.done() { let _ = db.scrub_page(mut cursor, ScrubBudget {})? }
+        assert cursor.counts() == db.verify()?
+        assert cursor.keys() == db.raw.count()?
+    }
+}

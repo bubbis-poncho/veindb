@@ -1,0 +1,56 @@
+namespace vein
+
+test "live grouped sums apply a bounded journal and keep old results on bad input" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [product(1,"a",7,true), product(2,"a",9,true)] })?
+        let s = db.subscribe("SUBSCRIBE SELECT sku, SUM(price) FROM Product GROUP BY sku")?
+        assert s.total("a") == .Some(Aggregate { count: 2, sum: 16 })
+        db.commit(Batch { vertices: [product(1,"b",10,true)] })?
+        db.remove(2, .Restrict)?
+        let diff = db.poll(mut s, 1)?
+        assert diff.len() == 2 && s.total("a") == .Some(Aggregate { count: 1, sum: 9 })
+        assert db.poll(mut s, 10)?[0].after.is_none()
+        assert s.total("a").is_none()
+        assert s.total("b") == .Some(Aggregate { count: 1, sum: 10 })
+        assert db.poll(mut s, 3)?.is_empty()
+        let good = s.revision()
+        db.commit(Batch { vertices: [Vertex { kind: "Product", id: 8 }] })?
+        let bad: Option<Vec<Difference>> = try db.poll(mut s, 3)
+        assert bad.is_none() && good == s.revision()
+    }
+}
+
+test "qualified subscription refuses expired deltas instead of skipping a deletion" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [product(1,"x",3,true)] })?
+        let s = db.subscribe("SUBSCRIBE SELECT Product.sku, SUM(Product.price) FROM Product GROUP BY Product.sku")?
+        assert s.total("x") == .Some(Aggregate { count: 1, sum: 3 })
+        db.remove(1, .Restrict)?
+        db.retain_from(3)?
+        let expired: Option<Vec<Difference>> = try db.poll(mut s, 2)
+        assert expired.is_none() && s.revision() == 2
+        assert db.verify()?.vertices == 0
+    }
+}
+
+test "live sums remove old contributions before replacing at the integer limit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("large")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [product(1,"x",std.i64.MAX,true),product(2,"y",std.i64.MAX,true)] })?
+        let s = db.subscribe("SUBSCRIBE SELECT sku, SUM(price) FROM Product GROUP BY sku")?
+        db.commit(Batch { vertices: [product(1,"y",std.i64.MAX,true),product(2,"x",std.i64.MAX,true)] })?
+        assert db.poll(mut s, 2)?.is_empty()
+        assert s.revision() == 3
+    }
+}

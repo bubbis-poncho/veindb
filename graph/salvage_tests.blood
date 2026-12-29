@@ -1,0 +1,218 @@
+namespace vein
+
+test "retained WAL proof recovers a checked prefix in a separate store after an interior gap" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let db = Database.create("/source")?
+        let budget: u64 = 1048576
+        let image: Vec<u8> = []
+        let receipt = {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [product(1,"a",20,true), product(2,"b",30,true)], edges: [imports(1,2)] })?
+            db.migrate(products())?
+            db.flush()?
+            db.commit(Batch { vertices: [product(2,"b",31,true)] })?
+            db.name_snapshot("pin")?
+            db.branch("proposal", "pin")?
+            db.remove_branch("proposal", 2, .Cascade)?
+            image = db.backup()?
+            let saved = db.wal_receipt(budget)?
+            db.commit(Batch { vertices: [product(2,"b",33,true)] })?
+            db.commit(Batch { vertices: [product(2,"b",34,true)] })?
+            saved
+        }
+        db.close()?
+        let wal = std.path.join("/source", receipt.wal)
+        let bytes = std.sys.Fs.read(wal)?
+        let cutoff: u64 = 0
+        for f in receipt.files { if f.name == receipt.wal { cutoff = f.length } }
+        assert cutoff > 32 && cutoff + 128 < bytes.len()
+        for i in cutoff..cutoff+128 { bytes[i] = 0 }
+        std.sys.Fs.write(wal, bytes)?
+        let report = Database.recover_prefix("/source", "/rescue", receipt, budget)?
+        assert report.discarded_wal_bytes == bytes.len() - cutoff
+        let recovered = Database.open(report.output)?
+        defer recovered.close_quiet()
+        assert recovered.backup()? == image && recovered.revision()? == receipt.revision
+        assert recovered.view("proposal")?.vertex(2).is_none()
+        assert recovered.vertex(2)? == .Some(product(2,"b",31,true))
+        assert std.sys.Fs.read(wal)? == bytes
+    }
+}
+
+// Reproduce real interrupted appends using CutCrash sector persistence.
+// Unlike the injected corruption case, no test changes the damaged bytes.
+priv fn sector_recovery(migration: bool, at: u64, before: bool, seed: u64) -> bool
+    needs { std.sim.Disk, std.r#test.Asserts } fails { Error, kv.Error, std.sys.IoError } {
+    let budget: u64 = 1048576
+    let acknowledged = false
+    let wal = ""
+    let archive: Vec<u8> = []
+    let receipt = provide { std.sys.SimFs } {
+        let db = Database.create("/source")?
+        let saved = {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [product(1,"X",20,true)] })?
+            db.flush()?
+            db.commit(Batch { vertices: [product(1,"X",21,true)] })?
+            db.flush()?
+            archive = db.backup()?
+            wal = db.raw.active_wal_path()
+            let prefix = db.wal_receipt(budget)?
+            let _ = std.sim.Disk.run(.Cut { at, before })?
+            if migration {
+                let success: Option<()> = try db.migrate(products())
+                acknowledged = success.is_some()
+            } else {
+                let success: Option<()> = try db.commit(Batch {
+                    vertices: [product(2,"Y",30,true)], edges: [imports(1,2)],
+                })
+                acknowledged = success.is_some()
+            }
+            let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { fail Error.InvalidRecord }
+            assert hit
+            let _ = std.sim.Disk.run(.CutCrash { seed })?
+            prefix
+        }
+        db.close_quiet()
+        saved
+    }
+    provide { std.sys.SimFs } {
+        let damaged = std.sys.Fs.read(wal)?
+        if damaged.len() <= 512 || damaged[32] != 0 || damaged[512] != 165 {
+            let reopened = Database.open("/source")?
+            defer reopened.close_quiet()
+            let head = reopened.revision()?
+            assert head == receipt.revision || head == receipt.revision + 1
+            if acknowledged { assert head == receipt.revision + 1 }
+            assert reopened.as_of(receipt.revision)?.vertex(1) == .Some(product(1,"X",21,true))
+            let _ = reopened.verify()?
+            return false
+        }
+        assert !acknowledged
+        for pos in 32..512 { assert damaged[pos] == 0 }
+        let report = Database.recover_prefix("/source", "/rescue", receipt, budget)?
+        assert report.retained_wal_bytes == 32 && report.discarded_wal_bytes == damaged.len() - 32
+        assert report.damaged_wal_checksum == std.hash.xxh64(damaged, 0)
+        let recovered = Database.open(report.output)?
+        defer recovered.close_quiet()
+        assert recovered.backup()? == archive
+        assert std.sys.Fs.read(wal)? == damaged
+        true
+    }
+}
+
+test "interrupted WAL appends recover the last independently recorded prefix across seeds" {
+    let count: u64 = 0
+    for migration in [false, true] {
+        for before in [false, true] {
+            for seed in 0..16 {
+                provide { std.sim.SimDisk } {
+                    if sector_recovery(migration, if before { 2 } else { 1 }, before, seed)? {
+                        count += 1
+                    }
+                }
+            }
+        }
+    }
+    assert count > 0
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("wal_schedules=64 prefix_recovered=$count\n")?
+    }
+}
+
+test "recovery rejects ordinary WAL tails, mismatched receipts, changed prefix and existing paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("salvage")?
+        defer tmp.close_quiet()
+        let path = tmp.join("source")?
+        let db = Database.create(path)?
+        let log = db.raw.active_wal_path()
+        let budget: u64 = 1048576
+        let saved = {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [named(1,"a")] })?
+            let prior = db.wal_receipt(budget)?
+            db.commit(Batch { vertices: [named(2,"b")] })?
+            db.commit(Batch { vertices: [named(3,"c")] })?
+            std.json.encode(prior)
+        }
+        db.close()?
+        let receipt = std.json.decode<WalReceipt>(saved)?
+        let dest = tmp.join("safe")?
+        let existing: Option<PrefixRecovery> = try Database.recover_prefix(path, path, receipt, budget)
+        assert existing.is_none()
+        let healthy: Option<PrefixRecovery> = try Database.recover_prefix(path, dest, receipt, budget)
+        assert healthy.is_none() && !std.sys.Fs.exists(std.path.join(dest,"store"))?
+        let bytes = std.sys.Fs.read(log)?
+        let cut: u64 = 0
+        for f in receipt.files { if f.name == receipt.wal { cut = f.length } }
+        for i in cut..cut+64 { bytes[i] = 0 }
+        std.sys.Fs.write(log, bytes)?
+        let repeated: Option<PrefixRecovery> = try Database.recover_prefix(path, dest, receipt, budget)
+        assert repeated.is_none()
+        let wrong = receipt.clone()
+        wrong.archive_checksum = wrong.archive_checksum ^ 1
+        let mismatch: Option<PrefixRecovery> = try Database.recover_prefix(path, tmp.join("mismatch")?, wrong, budget)
+        assert mismatch.is_none()
+        let small: Option<PrefixRecovery> = try Database.recover_prefix(path, tmp.join("small")?, receipt, 8)
+        assert small.is_none()
+        let report = Database.recover_prefix(path, tmp.join("verified")?, receipt, budget)?
+        assert report.revision == 2 && std.sys.Fs.read(log)? == bytes
+        bytes[cut - 1] = bytes[cut - 1] ^ 1
+        std.sys.Fs.write(log, bytes)?
+        let bad: Option<PrefixRecovery> = try Database.recover_prefix(path, tmp.join("damaged")?, receipt, budget)
+        assert bad.is_none() && std.sys.Fs.read(log)? == bytes
+    }
+}
+
+
+test "reserved WAL receipt keeps only verified frames when later writes overwrite padding" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let db = Database.create("/source")?
+        let budget: u64 = 1048576
+        let saved = {
+            errdefer db.close_quiet()
+            db.reserve_writes(65536)?
+            db.commit(Batch { vertices: [product(1,"a",11,true)] })?
+            let receipt = db.wal_receipt(budget)?
+            db.commit(Batch { vertices: [product(1,"a",22,true)] })?
+            db.commit(Batch { vertices: [product(1,"a",33,true)] })?
+            receipt
+        }
+        db.close_quiet()
+        let wal = std.path.join("/source", saved.wal)
+        let bytes = std.sys.Fs.read(wal)?
+        let cutoff: u64 = 0
+        for f in saved.files { if f.name == saved.wal { cutoff = f.length } }
+        assert cutoff > 32 && cutoff + 128 < bytes.len()
+        assert bytes[cutoff] != 0
+        for i in cutoff..cutoff+128 { bytes[i] = 0 }
+        std.sys.Fs.write(wal, bytes)?
+        let report = Database.recover_prefix("/source", "/rescue", saved, budget)?
+        assert report.retained_wal_bytes == cutoff
+        let recovered = Database.open(report.output)?
+        defer recovered.close_quiet()
+        assert recovered.vertex(1)? == .Some(product(1,"a",11,true))
+        assert std.sys.Fs.read(wal)? == bytes
+    }
+}
+
+test "WAL receipt refuses damaged sector marks and nonzero reservation tails" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let db = Database.create("/source")?
+        defer db.close_quiet()
+        db.reserve_writes(8192)?
+        db.commit(Batch { vertices: [named(1,"a"), named(2,"b"), named(3,"c")] })?
+        let stats = db.raw.stats()
+        let bytes = std.sys.Fs.read(db.raw.active_wal_path())?
+        let boundary = receipt_wal_end(bytes, stats.flushed_seq, stats.next_seq)?
+        assert boundary > 512 && boundary < bytes.len() && bytes[512] == 0xa5
+        bytes[512] = 0
+        let unmarked: Option<u64> = try receipt_wal_end(bytes, stats.flushed_seq, stats.next_seq)
+        assert unmarked.is_none()
+        bytes[512] = 0xa5
+        bytes[bytes.len() - 1] = 1
+        let tail: Option<u64> = try receipt_wal_end(bytes, stats.flushed_seq, stats.next_seq)
+        assert tail.is_none()
+    }
+}

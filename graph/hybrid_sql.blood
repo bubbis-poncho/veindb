@@ -1,0 +1,345 @@
+namespace vein
+
+/// Predicate parameters, query vectors and numeric scores share a binding map.
+/// Projected rows contain Scalar or Score, preserving full f64 precision.
+pub enum HybridValue { Scalar(SqlValue), Vector(Vec<f64>), Score(f64) }
+
+pub struct HybridArgs {
+    pub values: Map<str, HybridValue>,
+    pub label: str,
+    pub direction: Direction = .In,
+    pub text_weight: f64 = 0.5,
+}
+
+pub struct HybridRows {
+    pub columns: Vec<str>,
+    pub rows: Vec<Vec<HybridValue>> = [],
+    pub revision: u64,
+    pub start: FirstStep,
+    pub candidates: u64,
+}
+
+priv struct HybridOperand {
+    priv name: str = "",
+    priv literal: HybridValue = .Scalar(.Null),
+}
+
+priv struct HybridFilter {
+    priv field: str,
+    priv op: Compare,
+    priv rhs: HybridOperand,
+    priv related: bool,
+}
+
+@derive(Copy, std.Eq)
+priv enum HybridColumn { Field, Score, Lexical, Cosine }
+
+priv struct HybridTerm {
+    priv owner: str,
+    priv field: str = "",
+    priv op: HybridColumn = .Field,
+}
+
+/// One prepared SELECT. Named values are supplied at execution. The text
+/// and vector field names must match the supplied index exactly.
+pub struct HybridSql {
+    priv explain: bool = false,
+    priv analyze: bool = false,
+    priv kind: str = "",
+    priv source: str = "",
+    priv target: str = "",
+    priv target_kind: str = "",
+    priv foreign_key: str = "",
+    priv columns: Vec<str> = [],
+    priv terms: Vec<HybridTerm> = [],
+    priv filters: Vec<HybridFilter> = [],
+    priv parameters: Vec<str> = [],
+    priv text_field: str = "",
+    priv vector_field: str = "",
+    priv text: HybridOperand = HybridOperand {},
+    priv vector: HybridOperand = HybridOperand {},
+    priv root: HybridOperand = HybridOperand {},
+    priv distance: HybridOperand = HybridOperand {},
+    priv threshold: HybridOperand = HybridOperand {},
+    priv strict: bool = false,
+    priv limit: HybridOperand = HybridOperand {},
+}
+
+pub fn HybridSql.parameters(stmt: HybridSql) -> Vec<str> { stmt.parameters.clone() }
+
+priv fn hybrid_operand(mut r: SqlReader, mut stmt: HybridSql, score: bool) -> HybridOperand fails { Error } {
+    if sql_take(mut r, "$") {
+        let name = sql_ident(mut r)?
+        for key in stmt.parameters {
+            if name == key { return HybridOperand { name } }
+        }
+        stmt.parameters.push(name.clone())
+        return HybridOperand { name }
+    }
+    if score {
+        let n = sql_decimal(mut r)?
+        return HybridOperand { literal: .Score(n) }
+    }
+    let value = sql_value(mut r)?
+    if value is .Param { fail Error.InvalidRecord }
+    HybridOperand { literal: .Scalar(value) }
+}
+
+priv fn hybrid_term(mut r: SqlReader, mut stmt: HybridSql) fails { Error } {
+    let op: HybridColumn = if sql_take(mut r, "HYBRID_SCORE") { .Score }
+        else if sql_take(mut r, "TEXT_SCORE") { .Lexical }
+        else if sql_take(mut r, "VECTOR_SCORE") { .Cosine }
+        else { .Field }
+    if op != .Field { sql_require_token(mut r, "(")? }
+    let owner = sql_ident(mut r)?
+    let field: str = ""
+    if op == .Field {
+        sql_require_token(mut r, ".")?
+        field = sql_key(mut r)?
+    } else { sql_require_token(mut r, ")")? }
+    let column = if sql_take(mut r, "AS") { sql_ident(mut r)? }
+        else if op == .Field { "$owner.$field" }
+        else { fail Error.InvalidRecord }
+    for prev in stmt.columns { if prev == column { fail Error.InvalidRecord } }
+    stmt.columns.push(column)
+    stmt.terms.push(HybridTerm { owner, field, op })
+}
+
+priv fn hybrid_search_field(mut r: SqlReader, source: str) -> str fails { Error } {
+    sql_require_token(mut r, "(")?
+    if sql_ident(mut r)? != source { fail Error.InvalidRecord }
+    sql_require_token(mut r, ".")?
+    let key = sql_ident(mut r)?
+    sql_require_token(mut r, ",")?
+    key
+}
+
+priv fn hybrid_where(mut r: SqlReader, mut stmt: HybridSql) fails { Error } {
+    let graph = false
+    loop {
+        if sql_take(mut r, "TEXT_MATCH") {
+            if !stmt.text_field.is_empty() { fail Error.InvalidRecord }
+            stmt.text_field = hybrid_search_field(mut r, stmt.source)?
+            let operand = hybrid_operand(mut r, mut stmt, false)?
+            stmt.text = operand
+            sql_require_token(mut r, ")")?
+        } else if sql_take(mut r, "VECTOR_SIMILARITY") {
+            if !stmt.vector_field.is_empty() { fail Error.InvalidRecord }
+            stmt.vector_field = hybrid_search_field(mut r, stmt.source)?
+            let vector = hybrid_operand(mut r, mut stmt, false)?
+            if vector.name.is_empty() { fail Error.InvalidRecord }
+            stmt.vector = vector
+            sql_require_token(mut r, ")")?
+            let op = sql_operator(mut r)?
+            if op != .Ge && op != .Gt { fail Error.InvalidRecord }
+            stmt.strict = op == .Gt
+            let threshold = hybrid_operand(mut r, mut stmt, true)?
+            stmt.threshold = threshold
+        } else if sql_take(mut r, "GRAPH_DISTANCE") {
+            if graph { fail Error.InvalidRecord }
+            graph = true
+            sql_require_token(mut r, "(")?
+            if sql_ident(mut r)? != stmt.target { fail Error.InvalidRecord }
+            sql_require_token(mut r, ",")?
+            let root = hybrid_operand(mut r, mut stmt, false)?
+            stmt.root = root
+            sql_require_token(mut r, ")")?
+            sql_require_token(mut r, "<=")?
+            let distance = hybrid_operand(mut r, mut stmt, false)?
+            stmt.distance = distance
+        } else {
+            let alias = sql_ident(mut r)?
+            if alias != stmt.source && alias != stmt.target { fail Error.InvalidRecord }
+            sql_require_token(mut r, ".")?
+            let field = sql_key(mut r)?
+            let op = sql_operator(mut r)?
+            let rhs = if op == .IsNull || op == .IsNotNull { HybridOperand {} }
+                else { hybrid_operand(mut r, mut stmt, false)? }
+            stmt.filters.push(HybridFilter { field, op, rhs, related: alias == stmt.target })
+        }
+        if !sql_take(mut r, "AND") { break }
+    }
+    if !graph || stmt.text_field.is_empty() || stmt.vector_field.is_empty() { fail Error.InvalidRecord }
+}
+
+pub fn HybridSql.prepare(sql: str) -> HybridSql fails { Error } {
+    if sql.len() > 65536 { fail Error.TooLarge }
+    let r: SqlReader = SqlReader { sql: sql.clone() }
+    let explain = sql_take(mut r, "EXPLAIN")
+    let analyze = explain && sql_take(mut r, "ANALYZE")
+    let stmt = HybridSql { explain, analyze }
+    sql_require_token(mut r, "SELECT")?
+    hybrid_term(mut r, mut stmt)?
+    while sql_take(mut r, ",") { hybrid_term(mut r, mut stmt)? }
+    sql_require_token(mut r, "FROM")?
+    stmt.kind = sql_ident(mut r)?
+    let _ = sql_take(mut r, "AS")
+    stmt.source = sql_ident(mut r)?
+    sql_require_token(mut r, "JOIN")?
+    stmt.target_kind = sql_ident(mut r)?
+    let _ = sql_take(mut r, "AS")
+    stmt.target = sql_ident(mut r)?
+    if stmt.source == stmt.target { fail Error.InvalidRecord }
+    let score: str = ""
+    for i in 0..stmt.terms.len() {
+        let term = stmt.terms[i]
+        if term.owner != stmt.source && (term.owner != stmt.target || term.op != .Field) {
+            fail Error.InvalidRecord
+        }
+        if term.op == .Score {
+            if !score.is_empty() { fail Error.InvalidRecord }
+            score = stmt.columns[i].clone()
+        }
+    }
+    sql_require_token(mut r, "ON")?
+    if sql_ident(mut r)? != stmt.source { fail Error.InvalidRecord }
+    sql_require_token(mut r, ".")?
+    stmt.foreign_key = sql_key(mut r)?
+    sql_require_token(mut r, "=")?
+    if sql_ident(mut r)? != stmt.target { fail Error.InvalidRecord }
+    sql_require_token(mut r, ".")?
+    if sql_ident(mut r)? != "id" { fail Error.InvalidRecord }
+    sql_require_token(mut r, "WHERE")?
+    hybrid_where(mut r, mut stmt)?
+    sql_require_token(mut r, "ORDER")?
+    sql_require_token(mut r, "BY")?
+    if sql_ident(mut r)? != score { fail Error.InvalidRecord }
+    sql_require_token(mut r, "DESC")?
+    sql_require_token(mut r, "LIMIT")?
+    let limit = hybrid_operand(mut r, mut stmt, false)?
+    stmt.limit = limit
+    let _ = sql_take(mut r, ";")
+    sql_space_skip(mut r)
+    if r.at != sql.len() { fail Error.InvalidRecord }
+    stmt
+}
+
+priv fn hybrid_resolve(operand: HybridOperand, args: HybridArgs) -> HybridValue fails { Error } {
+    if operand.name.is_empty() { return operand.literal.clone() }
+    let .Some(value) = args.values.lookup(operand.name) else { fail Error.InvalidRecord }
+    value
+}
+
+priv fn hybrid_scalar(operand: HybridOperand, args: HybridArgs) -> SqlValue fails { Error } {
+    let .Scalar(value) = hybrid_resolve(operand, args)? else { fail Error.InvalidRecord }
+    if value is .Param { fail Error.InvalidRecord }
+    value
+}
+
+priv fn hybrid_number(operand: HybridOperand, args: HybridArgs) -> u64 fails { Error } {
+    let .UInt(value) = hybrid_scalar(operand, args)? else { fail Error.InvalidRecord }
+    value
+}
+
+priv fn hybrid_bind(stmt: HybridSql, args: HybridArgs) -> HybridQuery fails { Error } {
+    if args.values.len() != stmt.parameters.len() || args.label.is_empty() { fail Error.InvalidRecord }
+    let .Text(text) = hybrid_scalar(stmt.text, args)? else { fail Error.InvalidRecord }
+    let .Vector(vector) = hybrid_resolve(stmt.vector, args)? else { fail Error.InvalidRecord }
+    let .Score(threshold) = hybrid_resolve(stmt.threshold, args)? else { fail Error.InvalidRecord }
+    if text.is_empty() || vector.is_empty() { fail Error.InvalidRecord }
+    let n = Neighborhood {
+        roots: [hybrid_number(stmt.root, args)?],
+        label: args.label.clone(),
+        direction: args.direction,
+        hops: hybrid_number(stmt.distance, args)?,
+        foreign_key: stmt.foreign_key.clone(),
+        target_kind: stmt.target_kind.clone(),
+    }
+    let predicates: Vec<Predicate> = []
+    for filter in stmt.filters {
+        let p = Predicate {
+            field: filter.field.clone(),
+            op: filter.op,
+            value: hybrid_scalar(filter.rhs, args)?,
+        }
+        if filter.related { n.predicates.push(p) }
+        else { predicates.push(p) }
+    }
+    let ranking = SearchQuery {
+        text, vector, min_cosine: threshold, strict_cosine: stmt.strict,
+        text_weight: args.text_weight, limit: hybrid_number(stmt.limit, args)?,
+    }
+    HybridQuery { kind: stmt.kind.clone(), predicates, neighborhood: .Some(n), ranking }
+}
+
+priv fn hybrid_cell(term: HybridTerm, source: str, ranked: Ranked) -> HybridValue fails { Error } {
+    if term.op == .Score { return .Score(ranked.hit.score) }
+    if term.op == .Lexical { return .Score(ranked.hit.lexical) }
+    if term.op == .Cosine { return .Score(ranked.hit.cosine) }
+    if term.owner == source { return .Scalar(sql_field(ranked.document, term.field)?) }
+    let .Some(v) = ranked.related else { fail Error.Corrupt }
+    .Scalar(sql_field(v, term.field)?)
+}
+
+priv fn route_name(route: FirstStep) -> str {
+    match route {
+        .Lookup => "Lookup"
+        .Records => "Records"
+        .Text => "Text"
+        .Vectors => "Vectors"
+        .Graph => "Graph"
+    }
+}
+
+priv fn actual_count(executed: bool, n: u64) -> HybridValue {
+    if executed { .Scalar(.UInt(n)) } else { .Scalar(.Null) }
+}
+
+priv fn hybrid_explanation(plan: HybridPlan, work: HybridWork, executed: bool, route: FirstStep,
+    candidates: u64, returned: u64) -> HybridRows {
+    let actual: HybridValue = if executed { .Scalar(.Text(route_name(route))) } else { .Scalar(.Null) }
+    HybridRows {
+        revision: plan.revision, start: route, candidates,
+        columns: ["route", "estimated_candidates", "estimate_capped", "scalar_index", "text_estimate",
+            "vector_count", "executed", "actual_route", "graph_visited", "related_ids", "scalar_examined",
+            "input_ids", "document_checks", "candidates", "lexical_matches", "cosines", "qualified",
+            "returned", "revision"],
+        rows: [[
+            .Scalar(.Text(route_name(plan.start))), .Scalar(.UInt(plan.estimate)), .Scalar(.Bool(plan.capped)),
+            .Scalar(.Text(plan.path.index_name.clone())), .Scalar(.UInt(plan.lexical)), .Scalar(.UInt(plan.vectors)),
+            .Scalar(.Bool(executed)), actual,
+            actual_count(executed, work.graph_visited), actual_count(executed, work.related_ids),
+            actual_count(executed, work.scalar_examined), actual_count(executed, work.input_ids),
+            actual_count(executed, work.document_checks), actual_count(executed, candidates),
+            actual_count(executed, work.lexical_matches), actual_count(executed, work.cosines),
+            actual_count(executed, work.qualified), actual_count(executed, returned), .Scalar(.UInt(plan.revision)),
+        ]],
+    }
+}
+
+/// Resolve named arguments before one revision-checked hybrid query. Scalar
+/// projections and scores retain the same order as the prepared SELECT.
+pub fn Database.hybrid_sql(mut db: Database, index: SearchIndex, stmt: HybridSql, args: HybridArgs,
+    budget: QueryBudget) -> HybridRows needs { std.sys.Fs } fails { Error, kv.Error } {
+    if stmt.text_field != index.options.text_field || stmt.vector_field != index.options.vector_field {
+        fail Error.InvalidRecord
+    }
+    let query = hybrid_bind(stmt, args)?
+    let plan = hybrid_plan(mut db, index, query, budget)?
+    let work = HybridWork {}
+    if stmt.explain && !stmt.analyze { return hybrid_explanation(plan, work, false, plan.start, 0, 0) }
+    let result = run_hybrid(mut db, index, query, plan, budget, mut work)?
+    let out = HybridRows {
+        columns: stmt.columns.clone(), revision: result.revision, start: result.start,
+        candidates: result.candidates,
+    }
+    let remaining = budget.max_bytes
+    for ranked in result.rows {
+        let row: Vec<HybridValue> = []
+        for term in stmt.terms {
+            let cell = hybrid_cell(term, stmt.source, ranked)?
+            let extra: u64 = 0
+            if cell is .Scalar(value) {
+                if value is .Text(s) { extra = s.len() }
+            }
+            if remaining < 32 || remaining - 32 < extra { fail Error.TooLarge }
+            remaining -= 32 + extra
+            row.push(cell)
+        }
+        out.rows.push(row)
+    }
+    if stmt.analyze {
+        return hybrid_explanation(plan, work, true, result.start, result.candidates, out.rows.len())
+    }
+    out
+}

@@ -1,0 +1,13 @@
+# QEMU 112 MiB guest capacity run (Linux x86-64 release pilot binary)
+QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)
+Copyright (c) 2003-2023 Fabrice Bellard and the QEMU Project developers
+GUEST_BEGIN
+MemTotal:          65324 kB
+SwapTotal:             0 kB
+scrub_pages=135 scrub_keys=16899 max_page_bytes=1041264
+sort_rows=16384 sort_bytes=135102464 page_rows=32 verified=descending
+rows=16384 payload_bytes=134217728 sum=134209536 batches=128
+copy_rows=16384 copy_sum=134209536
+133552	/data/db
+GUEST_PASS
+[   75.463973] reboot: Power down

@@ -1,0 +1,95 @@
+namespace vein
+
+/// Scalar values shared by native predicates, SQL bindings and result rows.
+/// Param is an unbound question mark and is rejected by the executor.
+@derive(std.Eq, std.Show)
+pub enum SqlValue { Null, Bool(bool), Int(i64), UInt(u64), Text(str), Param }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Compare { Eq, Ne, Lt, Le, Gt, Ge, IsNull, IsNotNull }
+
+pub struct Predicate {
+    pub field: str,
+    pub op: Compare,
+    pub value: SqlValue = .Null,
+}
+
+/// A single vertex kind is the source. Columns and predicates use the
+/// metadata fields id, kind, name, props or a top-level property name.
+/// Qualify a property with props. to disambiguate a metadata field.
+pub struct Query {
+    pub kind: str,
+    pub columns: Vec<str> = ["id", "kind", "name", "props"],
+    pub predicates: Vec<Predicate> = [],
+    pub order_by: str = "",
+    pub descending: bool = false,
+    pub limit: u64 = std.u64.MAX,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum QueryPlan { Primary, Name, Secondary, Scan }
+
+@derive(Copy)
+pub struct QueryBudget {
+    pub max_examined: u64 = 1000000,
+    pub max_buffered_rows: u64 = 10000,
+    pub max_bytes: u64 = 67108864,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct QueryStats {
+    pub plan: QueryPlan,
+    pub examined: u64 = 0,
+    pub matched: u64 = 0,
+    pub returned: u64 = 0,
+    pub stopped: bool = false,
+}
+
+pub struct QueryResult {
+    pub columns: Vec<str>,
+    pub rows: Vec<Vec<SqlValue>>,
+    pub stats: QueryStats,
+}
+
+/// Bind placeholders in lexical order, preserving the original statement.
+pub fn Query.bind(q: Query, args: [SqlValue]) -> Query fails { Error } {
+    let bound = q.clone()
+    let pos: u64 = 0
+    for p in mut bound.predicates {
+        if p.value is .Param {
+            if pos >= args.len() || args[pos] is .Param { fail Error.InvalidRecord }
+            p.value = args[pos].clone()
+            pos += 1
+        }
+    }
+    if pos != args.len() { fail Error.InvalidRecord }
+    bound
+}
+
+priv fn primary_filter(q: Query) -> Option<u64> {
+    for p in q.predicates {
+        if p.op == .Eq && p.field == "id" {
+            if p.value is .UInt(n) { return .Some(n) }
+            if p.value is .Int(n) { if n >= 0 { return .Some(n.to_u64()) } }
+        }
+    }
+    .None
+}
+
+priv fn name_filter(q: Query) -> Option<str> {
+    for p in q.predicates {
+        if p.op == .Eq && p.field == "name" {
+            if p.value is .Text(s) {
+                if !s.is_empty() && s.len() <= 8192 { return .Some(s.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+/// Bound equality constraints on unique keys each cost at most one candidate.
+pub fn Query.explain(q: Query) -> QueryPlan {
+    if primary_filter(q).is_some() { return .Primary }
+    if name_filter(q).is_some() { return .Name }
+    .Scan
+}

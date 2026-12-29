@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to **VeinDB** are documented here.
+
+## [0.1.0] — Initial Public Release
+
+### Core Storage & Transactions
+- Embedded single-process multi-model engine written in [Blood](https://github.com/anomalyco/blood) `0.0.25` with zero external daemon (`caps: [.Fs]`).
+- Native binary record format (`EV03`) with selective binary-search field reads, exact nibble-packed `Decimal`, `Timestamp`, `Uuid`, `Bytes`, `Vector`, and `xxh64` integrity checksums.
+- Optional typed schemas (`Catalog`), versioned atomic migrations, and transactional ordered secondary indexes (composite, unique, partial, covering).
+- Linear `Database` and `Transaction` handles with savepoints, rollback, MVCC snapshots, streaming cursors, and up to **64 overlapping optimistic transactions** per owner.
+- Explicit WAL pre-allocation (`reserve_writes`) with `fdatasync` achieving **5,127 durable updates/s** on Linux.
+- Disk-spilling SQL & historical execution, paged integrity scrubbing (`scrub`), bounded live store copies (`copy_to`), verified WAL prefix salvage (`WalReceipt`), and deterministic filesystem fault simulation via Blood algebraic effects.
+
+### Multi-Model Queries, Graph, Search & Time Travel
+- **SQL & Historical SQL:** Prepared `SELECT` with `?` bindings, indexed/hash inner joins, uncorrelated `IN` subqueries, `GROUP BY` aggregates, `ROW_NUMBER`/`RANK`/`DENSE_RANK` window functions, `EXPLAIN` / `EXPLAIN ANALYZE`, and full `AS OF <snapshot>` historical relational queries.
+- **Graph Engine & Cypher `MATCH`:** Bounded live adjacency page cache (**0.189 ms** for 128 two-root walks), reusable immutable CSR projections (`walk_into` at **14.79 µs**, `walk_buffer` at **12.74 µs**), incremental `DynamicProjection`, standalone `DiskProjection`, and mixed-direction Cypher `MATCH` chains up to 64 hops.
+- **Integrated Search & Unified Hybrid SQL:** Transactional BM25 postings, trigram substring/fuzzy search, 2D spatial R-tree, interval/temporal indexes, bitmap intersections, exact/HNSW/int8-packed `AdaptiveVectors`, and single-snapshot `HybridSql` combining relational, text, vector, and graph distance.
+- **Versioned Storage:** Copy-on-write writable branches (`branch`, `edit_branch`, `migrate_branch`, `diff`, `merge`, `drop_reference`), named snapshots (**0.186 ms** max across 134 runs), bitemporal `VALID AT ... AS OF ...` SQL, and full/differential checksummed archives (`VEINDB*` / `VEINDD*`).
+- **Analytics, Reactive Queries & Self-Tuning:** Batched columnar scans with zone maps and adaptive cache promotion, `RowWatch` and filtered `SUBSCRIBE ... GROUP BY` incremental subscriptions, and a measured reversible index `Advisor`.
+
+### Bindings, Packaging & Showcase
+- Shared library `libvein.so` (`vein_v1_*` stateless + `vein_v2_*` persistent session & optimistic transaction ABI) with C, C++17, Python, Go, and Rust bindings.
+- Whole-program dead-code elimination verified on LLVM IR (`1.38 MiB` minimal · `1.53 MiB` standard · `1.93 MiB` full).
+- Installable AI coding agent skill (`skills/veindb/SKILL.md`), dark-mode static website (`site/`), and three standalone Blood example apps (`examples/agent-brain`, `examples/web-explorer`, `examples/sbom-radar`).

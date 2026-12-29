@@ -1,0 +1,197 @@
+namespace vein
+
+@derive(std.Json)
+pub struct SearchOptions {
+    pub kind: str,
+    pub text_field: str = "",
+    pub vector_field: str = "",
+    pub dimensions: u64 = 0,
+    pub storage: VectorStorage = .Flat,
+}
+
+pub struct SearchQuery {
+    pub text: str = "",
+    pub mode: TextMatch = .Words,
+    pub vector: Vec<f64> = [],
+    pub ids: Option<Vec<u64>> = .None,
+    pub limit: u64 = 10,
+    pub ef: u64 = 0,
+    pub text_weight: f64 = 0.5,
+    pub min_cosine: f64 = -1.0,
+    pub strict_cosine: bool = false,
+}
+
+@derive(Copy)
+pub struct SearchHit {
+    pub id: u64,
+    pub score: f64,
+    pub lexical: f64,
+    pub cosine: f64,
+}
+
+priv struct SearchDoc {
+    id: u64,
+    text: str = "",
+    has_text: bool = false,
+    tokens: u64 = 0,
+    grams: u64 = 0,
+    vector: Option<u64> = .None,
+}
+
+pub struct SearchIndex {
+    priv instance: u64,
+    priv generation: u64,
+    priv options: SearchOptions,
+    priv words_only: bool = false,
+    priv docs: Vec<SearchDoc> = [],
+    priv by_id: Map<u64, u64> = Map.new(),
+    priv inverted: Inverted = Inverted {},
+    priv graph: VectorGraph = VectorGraph {},
+}
+
+pub fn SearchIndex.revision(index: SearchIndex) -> u64 { index.generation }
+pub fn SearchIndex.len(index: SearchIndex) -> u64 {
+    if index.words_only { index.inverted.docs } else { index.docs.len() }
+}
+
+priv fn add_search_document(mut index: SearchIndex, id: u64, bytes: [u8]) fails { Error } {
+    let v = decode_vertex(bytes, id)?
+    if v.kind != index.options.kind { return }
+    let slot = index.docs.len()
+    let doc = SearchDoc { id }
+    if !index.options.text_field.is_empty() {
+        if vertex_field_json(bytes, id, index.options.text_field)? is .Some(raw) {
+            if raw != "null" {
+                let .String(s) = typed_value(raw, .String)? else { fail Error.InvalidRecord }
+                doc.text = folded_text(s)?
+                index_text(mut index.inverted, slot, mut doc)
+                doc.has_text = true
+            }
+        }
+    }
+    if !index.options.vector_field.is_empty() {
+        if vertex_field_json(bytes, id, index.options.vector_field)? is .Some(raw) {
+            if raw != "null" {
+                let .Vector(vector) = typed_value(raw, .Vector)? else { fail Error.InvalidRecord }
+                if vector.len() != index.options.dimensions { fail Error.InvalidRecord }
+                doc.vector = .Some(index.graph.nodes.len())
+                append_vector(mut index.graph, index.options.storage, slot, id, vector)?
+            }
+        }
+    }
+    if doc.has_text || doc.vector.is_some() {
+        index.by_id.insert(id, slot)
+        index.docs.push(doc)
+    }
+}
+
+pub fn Database.search_index(mut db: Database, options: SearchOptions) -> SearchIndex
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if options.kind.is_empty() || (options.text_field.is_empty() && options.vector_field.is_empty()) ||
+       options.vector_field.is_empty() != (options.dimensions == 0) { fail Error.InvalidRecord }
+    let index = SearchIndex { instance: db.instance, generation: db.revision()?, options: options.clone() }
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, bytes =>
+        if k.len() != 9 { fault = .Some(.Corrupt) }
+        else {
+            let id = std.bytes.load_u64_be(k, 1)
+            if (try add_search_document(mut index, id, bytes)) is .Err(e) { fault = .Some(e) }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    index
+}
+
+priv fn hit_before(a: SearchHit, b: SearchHit) -> bool {
+    a.score > b.score || (a.score == b.score && a.id < b.id)
+}
+
+priv fn top_hit(mut list: Vec<SearchHit>, hit: SearchHit, limit: u64) {
+    if list.len() == limit && !hit_before(hit, list[limit - 1]) { return }
+    if list.len() < limit { list.push(hit) }
+    let i = list.len() - 1
+    while i > 0 && hit_before(hit, list[i - 1]) {
+        list[i] = list[i - 1]
+        i -= 1
+    }
+    list[i] = hit
+}
+
+priv fn check_search_limits(query: SearchQuery) fails { Error } {
+    if query.vector.is_empty() && (query.min_cosine > -1.0 || query.strict_cosine) { fail Error.InvalidRecord }
+    if !query.min_cosine.is_finite() || query.min_cosine < -1.0 || query.min_cosine > 1.0 { fail Error.InvalidLimit }
+    if query.limit == 0 || !query.text_weight.is_finite() ||
+       query.text_weight < 0.0 || query.text_weight > 1.0 { fail Error.InvalidLimit }
+}
+
+/// Run against the snapshot, including after its owner has changed or closed.
+/// An ef of zero scans every eligible vector. An explicit ID restriction or
+/// a text filter always scores all matching vectors to avoid post-filter loss.
+pub fn SearchIndex.search(index: SearchIndex, query: SearchQuery) -> Vec<SearchHit> fails { Error } {
+    check_search_limits(query)?
+    if index.words_only && query.mode != .Words { fail Error.InvalidRecord }
+    let text = !query.text.is_empty()
+    let vector = !query.vector.is_empty()
+    if (!text && !vector) || (text && index.options.text_field.is_empty()) ||
+       (vector && query.vector.len() != index.options.dimensions) { fail Error.InvalidRecord }
+    if query.ef > 0 && (!vector || !linked(index.options.storage) || query.ef < query.limit) {
+        fail Error.InvalidLimit
+    }
+    let unit: Vec<f64> = if vector { unit_vector(query.vector)? } else { [] }
+    let hits: Vec<SearchHit> = []
+    let allowed: Set<u64> = Set.new()
+    if query.ids is .Some(ids) {
+        if ids.is_empty() { return hits }
+        for id in ids { let _ = allowed.insert(id) }
+    }
+    if text {
+        let scores = lexical_scores(index.inverted, index.docs, query.text, query.mode)?
+        for slot in scores.keys_view() {
+            let id = index.docs[slot].id
+            if !allowed.is_empty() && !allowed.contains(id) { continue }
+            let lexical = scores.lookup(slot) ?? 0.0
+            let similarity: f64 = 0.0
+            let score = lexical
+            if vector {
+                let .Some(n) = index.docs[slot].vector else { continue }
+                similarity = cosine(index.graph.nodes[n], unit)
+                if similarity < query.min_cosine || (query.strict_cosine && similarity == query.min_cosine) { continue }
+                let bounded = if query.mode == .Words { lexical / (1.0 + lexical) } else { lexical }
+                score = query.text_weight * bounded + (1.0 - query.text_weight) * (1.0 + similarity) / 2.0
+            }
+            top_hit(mut hits, SearchHit { id, lexical, score, cosine: similarity }, query.limit)
+        }
+    } else if query.ef > 0 && allowed.is_empty() {
+        // Preserve routing through retired nodes, but never dereference their old slots.
+        let ef = std.num.min(query.ef, index.graph.nodes.len()) + index.graph.retired
+        let nearest = find_neighbors(index.graph, unit, ef)
+        for i in index.graph.nodes.len() - index.graph.recent..index.graph.nodes.len() {
+            if index.graph.nodes[i].retired { continue }
+            nearest.push(Neighbor { idx: i, score: cosine(index.graph.nodes[i], unit) })
+        }
+        for n in nearest {
+            if index.graph.nodes[n.idx].retired { continue }
+            if n.score < query.min_cosine || (query.strict_cosine && n.score == query.min_cosine) { continue }
+            let id = index.docs[index.graph.nodes[n.idx].slot].id
+            top_hit(mut hits, SearchHit { id, lexical: 0.0, score: n.score, cosine: n.score }, query.limit)
+        }
+    } else {
+        for node in index.graph.nodes {
+            if node.retired { continue }
+            let id = index.docs[node.slot].id
+            if !allowed.is_empty() && !allowed.contains(id) { continue }
+            let score = cosine(node, unit)
+            if score < query.min_cosine || (query.strict_cosine && score == query.min_cosine) { continue }
+            top_hit(mut hits, SearchHit { id, lexical: 0.0, score, cosine: score }, query.limit)
+        }
+    }
+    hits
+}
+
+/// Use the owning handle and revision to refuse cross-store or stale reads.
+pub fn Database.search_current(mut db: Database, index: SearchIndex, query: SearchQuery)
+    -> Vec<SearchHit> needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != index.instance || db.revision()? != index.generation { fail Error.InvalidRecord }
+    index.search(query)?
+}

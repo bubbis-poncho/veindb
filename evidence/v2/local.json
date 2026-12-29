@@ -1,0 +1,1352 @@
+{
+  "platform": "Linux-6.8.0-155-generic-x86_64-with-glibc2.39",
+  "cpu": "AMD Ryzen 7 7800X3D 8-Core Processor",
+  "filesystem": "ext2/ext3",
+  "binary_sha256": "8aea6a1f8a009a492bb0bda01fc937eeecbf25c5b185ca60a9638c4b9836578e",
+  "trials": [
+    {
+      "point": {
+        "count": 1024,
+        "sum": 1571328,
+        "open_ns": 500748,
+        "reads_ns": 199939,
+        "reserve_ns": 533980,
+        "named_ns": 183898,
+        "sql_reads_ns": 616136,
+        "idle_rss_kib": 3532
+      },
+      "graph": {
+        "vertices": 4096,
+        "edges": 12288,
+        "queries": 128,
+        "visits": 8233,
+        "fixture_flush_ns": 23850656,
+        "projection_ns": 939207,
+        "payload_bytes": 98308,
+        "direct_ns": 168118,
+        "projected_ns": 18535,
+        "cold_direct_ns": 1411270,
+        "reused_ns": 12604,
+        "buffered_ns": 10670
+      },
+      "durable": {
+        "reserve_ns": 2432904,
+        "wall_ns": 425455484,
+        "revision": 3003,
+        "verified": 32,
+        "steps": 3000,
+        "final_rows_sha256": "241b16c866f228dbadc699dfe6d6f3aeb84561db7d0ac4b72b1b5c0f2e8f1641",
+        "updates_per_second": 4700.844330872464
+      }
+    },
+    {
+      "point": {
+        "count": 1024,
+        "sum": 1571328,
+        "open_ns": 588052,
+        "reads_ns": 253540,
+        "reserve_ns": 562555,
+        "named_ns": 192283,
+        "sql_reads_ns": 908248,
+        "idle_rss_kib": 3480
+      },
+      "graph": {
+        "vertices": 4096,
+        "edges": 12288,
+        "queries": 128,
+        "visits": 8233,
+        "fixture_flush_ns": 38334180,
+        "projection_ns": 1507713,
+        "payload_bytes": 98308,
+        "direct_ns": 241056,
+        "projected_ns": 30558,
+        "cold_direct_ns": 2343504,
+        "reused_ns": 20589,
+        "buffered_ns": 18355
+      },
+      "durable": {
+        "reserve_ns": 2660374,
+        "wall_ns": 401953957,
+        "revision": 3003,
+        "verified": 32,
+        "steps": 3000,
+        "final_rows_sha256": "241b16c866f228dbadc699dfe6d6f3aeb84561db7d0ac4b72b1b5c0f2e8f1641",
+        "updates_per_second": 4975.694268386068
+      }
+    },
+    {
+      "point": {
+        "count": 1024,
+        "sum": 1571328,
+        "open_ns": 507871,
+        "reads_ns": 209035,
+        "reserve_ns": 525675,
+        "named_ns": 196472,
+        "sql_reads_ns": 681920,
+        "idle_rss_kib": 3372
+      },
+      "graph": {
+        "vertices": 4096,
+        "edges": 12288,
+        "queries": 128,
+        "visits": 8233,
+        "fixture_flush_ns": 27507435,
+        "projection_ns": 959064,
+        "payload_bytes": 98308,
+        "direct_ns": 152929,
+        "projected_ns": 18074,
+        "cold_direct_ns": 1447578,
+        "reused_ns": 12404,
+        "buffered_ns": 10550
+      },
+      "durable": {
+        "reserve_ns": 2358613,
+        "wall_ns": 379736981,
+        "revision": 3003,
+        "verified": 32,
+        "steps": 3000,
+        "final_rows_sha256": "241b16c866f228dbadc699dfe6d6f3aeb84561db7d0ac4b72b1b5c0f2e8f1641",
+        "updates_per_second": 5266.803340388909
+      }
+    },
+    {
+      "point": {
+        "count": 1024,
+        "sum": 1571328,
+        "open_ns": 511297,
+        "reads_ns": 198967,
+        "reserve_ns": 552636,
+        "named_ns": 189258,
+        "sql_reads_ns": 611196,
+        "idle_rss_kib": 3388
+      },
+      "graph": {
+        "vertices": 4096,
+        "edges": 12288,
+        "queries": 128,
+        "visits": 8233,
+        "fixture_flush_ns": 28182091,
+        "projection_ns": 900453,
+        "payload_bytes": 98308,
+        "direct_ns": 149472,
+        "projected_ns": 17373,
+        "cold_direct_ns": 1418815,
+        "reused_ns": 11672,
+        "buffered_ns": 10230
+      },
+      "durable": {
+        "reserve_ns": 2564883,
+        "wall_ns": 396121359,
+        "revision": 3003,
+        "verified": 32,
+        "steps": 3000,
+        "final_rows_sha256": "241b16c866f228dbadc699dfe6d6f3aeb84561db7d0ac4b72b1b5c0f2e8f1641",
+        "updates_per_second": 5048.957736207302
+      }
+    },
+    {
+      "point": {
+        "count": 1024,
+        "sum": 1571328,
+        "open_ns": 521827,
+        "reads_ns": 201882,
+        "reserve_ns": 544310,
+        "named_ns": 196101,
+        "sql_reads_ns": 605656,
+        "idle_rss_kib": 3532
+      },
+      "graph": {
+        "vertices": 4096,
+        "edges": 12288,
+        "queries": 128,
+        "visits": 8233,
+        "fixture_flush_ns": 27984057,
+        "projection_ns": 933456,
+        "payload_bytes": 98308,
+        "direct_ns": 151036,
+        "projected_ns": 22863,
+        "cold_direct_ns": 1408255,
+        "reused_ns": 12844,
+        "buffered_ns": 11282
+      },
+      "durable": {
+        "reserve_ns": 2514167,
+        "wall_ns": 397671700,
+        "revision": 3003,
+        "verified": 32,
+        "steps": 3000,
+        "final_rows_sha256": "241b16c866f228dbadc699dfe6d6f3aeb84561db7d0ac4b72b1b5c0f2e8f1641",
+        "updates_per_second": 5029.274147494026
+      }
+    },
+    {
+      "point": {
+        "count": 1024,
+        "sum": 1571328,
+        "open_ns": 509364,
+        "reads_ns": 257878,
+        "reserve_ns": 581490,
+        "named_ns": 197173,
+        "sql_reads_ns": 890355,
+        "idle_rss_kib": 3436
+      },
+      "graph": {
+        "vertices": 4096,
+        "edges": 12288,
+        "queries": 128,
+        "visits": 8233,
+        "fixture_flush_ns": 39382172,
+        "projection_ns": 824439,
+        "payload_bytes": 98308,
+        "direct_ns": 215749,
+        "projected_ns": 28754,
+        "cold_direct_ns": 1376204,
+        "reused_ns": 19828,
+        "buffered_ns": 17683
+      },
+      "durable": {
+        "reserve_ns": 2698706,
+        "wall_ns": 419986841,
+        "revision": 3003,
+        "verified": 32,
+        "steps": 3000,
+        "final_rows_sha256": "241b16c866f228dbadc699dfe6d6f3aeb84561db7d0ac4b72b1b5c0f2e8f1641",
+        "updates_per_second": 4762.053961590668
+      }
+    }
+  ],
+  "trace": {
+    "revision": 61,
+    "verified": 8,
+    "steps": 58,
+    "final_rows_sha256": "6d98b5ae21dfb35396316f53304d45ad999c05f5b26cec258969595842e7f22d",
+    "synced_before_ack": 50,
+    "events": [
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        497,
+        497
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        498,
+        498
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        498,
+        498
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        498,
+        498
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        498,
+        498
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        498,
+        498
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        498,
+        498
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        498,
+        498
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ],
+      [
+        "begin"
+      ],
+      [
+        "pwrite64",
+        4,
+        "wal-00000002.log",
+        499,
+        499
+      ],
+      [
+        "fdatasync",
+        4,
+        "wal-00000002.log",
+        0
+      ],
+      [
+        "ack"
+      ]
+    ]
+  },
+  "recovery": {
+    "revision": 61,
+    "verified": 8,
+    "steps": 58,
+    "final_rows_sha256": "6d98b5ae21dfb35396316f53304d45ad999c05f5b26cec258969595842e7f22d",
+    "signal": "SIGKILL",
+    "acknowledged": 50
+  },
+  "snapshots": {
+    "latency_ns": [
+      191091,
+      179961,
+      179800,
+      195039,
+      189068,
+      194187,
+      188957,
+      193616,
+      195059,
+      176985,
+      177455,
+      188407,
+      190841,
+      187144,
+      186413,
+      194418,
+      187494,
+      178067,
+      178698,
+      187214,
+      192324,
+      189769,
+      188737,
+      192264,
+      188516,
+      194809,
+      188026,
+      188727,
+      189859,
+      199908,
+      188817,
+      193216,
+      187946,
+      189068,
+      186092,
+      187905,
+      186733,
+      187034,
+      186392,
+      190931,
+      186653,
+      191462,
+      187034,
+      193817,
+      192425,
+      189950,
+      192083,
+      193196,
+      197894,
+      189248,
+      187454,
+      189608,
+      184800,
+      182074,
+      188166,
+      196131,
+      198917,
+      196021,
+      196030,
+      202433,
+      201601,
+      189879,
+      189298,
+      195049,
+      192124,
+      187294,
+      284919,
+      189529,
+      189509,
+      191362,
+      188567,
+      194628,
+      188326,
+      187014,
+      190570,
+      190160,
+      188577,
+      191482,
+      191833,
+      191763,
+      189428,
+      189298,
+      191663,
+      188347,
+      177977,
+      188356,
+      189468,
+      192945,
+      188366,
+      189649,
+      183247,
+      183938,
+      193405,
+      181374,
+      182265,
+      195800,
+      188787,
+      188576,
+      181794,
+      189668,
+      180982,
+      181433,
+      181103,
+      194988,
+      187665,
+      188977,
+      190380,
+      189839,
+      191463,
+      181072,
+      187916,
+      187524,
+      182365,
+      187224,
+      187274,
+      187104,
+      210187,
+      189318,
+      203124,
+      190521,
+      191141,
+      188747,
+      182816,
+      185882,
+      185901,
+      190280,
+      190240,
+      191001
+    ],
+    "reserve_ns": 1126942
+  },
+  "medians": {
+    "graph": {
+      "vertices": 4096.0,
+      "edges": 12288.0,
+      "queries": 128.0,
+      "visits": 8233.0,
+      "fixture_flush_ns": 28083074.0,
+      "projection_ns": 936331.5,
+      "payload_bytes": 98308.0,
+      "direct_ns": 160523.5,
+      "projected_ns": 20699.0,
+      "cold_direct_ns": 1415042.5,
+      "reused_ns": 12724.0,
+      "buffered_ns": 10976.0
+    },
+    "durable": {
+      "reserve_ns": 2539525.0,
+      "wall_ns": 399812828.5,
+      "revision": 3003.0,
+      "verified": 32.0,
+      "steps": 3000.0,
+      "updates_per_second": 5002.484207940047
+    },
+    "point": {
+      "count": 1024.0,
+      "sum": 1571328.0,
+      "open_ns": 510330.5,
+      "reads_ns": 205458.5,
+      "reserve_ns": 548473.0,
+      "named_ns": 194192.0,
+      "sql_reads_ns": 649028.0,
+      "idle_rss_kib": 3458.0
+    }
+  }
+}

@@ -1,0 +1,28 @@
+namespace vein
+
+test "read API separates metadata writes from explain, history and live SELECT" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("read")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a")] })?
+        assert db.control("CREATE SNAPSHOT before_import;")? == "OK"
+        assert db.control("CREATE BRANCH experiment FROM before_import")? == "OK"
+        db.edit_branch("experiment", Batch { vertices: [named(1,"b")] })?
+        assert db.control("DIFF experiment AGAINST main")?.contains("\"b\"")
+        assert db.control("MERGE experiment INTO main")? == "OK"
+        let budget = QueryBudget {}
+        let previous = db.read("SELECT name FROM File WHERE id=? AS OF before_import;", [.UInt(1)], budget)?
+        assert previous.rows[0][0] == .Text("a")
+        assert db.read("SELECT name FROM File WHERE id=1", [], budget)?.rows[0][0] == .Text("b")
+        assert db.read("EXPLAIN SELECT id FROM File", [], budget)?.stats.examined == 0
+        let actual = db.read("EXPLAIN ANALYZE SELECT id FROM File WHERE name='b'", [], budget)?
+        assert actual.stats.examined == 1 && actual.stats.plan == .Name
+        assert actual.json()?.contains("examined")
+        let invalid: Option<QueryResult> = try db.read("CREATE SNAPSHOT x", [], budget)
+        assert invalid.is_none()
+        let more: Option<str> = try db.control("CREATE SNAPSHOT x; MERGE y INTO main")
+        assert more.is_none()
+    }
+}

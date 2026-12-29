@@ -1,0 +1,144 @@
+namespace vein
+
+priv const NO_COLUMN: u64 = std.u64.MAX
+
+priv struct Sources { priv left: Query, priv right: Query }
+@derive(Copy)
+priv struct Operation {
+    priv op: Expression,
+    priv field: u64,
+    priv other: u64,
+    priv descending: bool,
+}
+priv struct RelationalPlan {
+    priv sources: Sources,
+    priv columns: Vec<str> = [],
+    priv ops: Vec<Operation> = [],
+    priv left_key: u64 = NO_COLUMN,
+    priv right_key: u64 = NO_COLUMN,
+    priv filter: u64 = NO_COLUMN,
+    priv group: u64 = NO_COLUMN,
+    priv grouped: bool = false,
+    priv order: u64 = NO_COLUMN,
+}
+
+/// Reject unknown qualifiers. Unqualified columns belong to the first source.
+priv fn Sources.resolve_field(s: Sources, raw: str) -> (bool, str) fails { Error } {
+    if raw.is_empty() || raw == "*" { fail Error.InvalidRecord }
+    let left = s.left.kind
+    let right = s.right.kind
+    if !right.is_empty() && raw.starts_with("$right.") {
+        return (true, raw[right.len()+1..raw.len()].clone())
+    }
+    if raw.starts_with("$left.") { return (false, raw[left.len()+1..raw.len()].clone()) }
+    if raw.contains(".") && !raw.starts_with("props.") { fail Error.InvalidRecord }
+    (false, raw.clone())
+}
+
+priv fn Sources.request(mut s: Sources, raw: str) fails { Error } {
+    let (right, field) = s.resolve_field(raw)?
+    if right {
+        if !s.right.columns.contains(field) { s.right.columns.push(field) }
+    } else {
+        if !s.left.columns.contains(field) { s.left.columns.push(field) }
+    }
+}
+
+priv fn Sources.slot(s: Sources, raw: str) -> u64 fails { Error } {
+    if raw.is_empty() || raw == "*" { return NO_COLUMN }
+    let (right, field) = s.resolve_field(raw)?
+    if right {
+        for i in 0..s.right.columns.len() {
+            if s.right.columns[i] == field { return s.left.columns.len() + i }
+        }
+    } else {
+        for i in 0..s.left.columns.len() {
+            if s.left.columns[i] == field { return i }
+        }
+    }
+    fail Error.InvalidRecord
+}
+
+priv fn ProjectionTerm.aggregate(t: ProjectionTerm) -> bool {
+    t.op == .Count || t.op == .Sum || t.op == .Min || t.op == .Max
+}
+
+priv fn ProjectionTerm.label(t: ProjectionTerm) -> str {
+    if !t.alias.is_empty() { return t.alias.clone() }
+    let field = t.field
+    let other = t.other
+    match t.op {
+        .Field => field.clone()
+        .Count => "COUNT($field)"
+        .Sum => "SUM($field)"
+        .Min => "MIN($field)"
+        .Max => "MAX($field)"
+        .RowNumber => "ROW_NUMBER"
+        .Rank => "RANK"
+        .DenseRank => "DENSE_RANK"
+        .Add => "$field+$other"
+        .Subtract => "$field-$other"
+        .Multiply => "$field*$other"
+    }
+}
+
+priv fn plan_relations(stmt: Select) -> RelationalPlan fails { Error } {
+    if stmt.terms.is_empty() { fail Error.InvalidRecord }
+    let src = Sources {
+        left: Query { kind: stmt.kind.clone(), columns: ["id"] },
+        right: Query { kind: "", columns: ["id"] },
+    }
+    if stmt.join is .Some(j) {
+        if j.kind == stmt.kind || j.kind.is_empty() { fail Error.InvalidRecord }
+        src.right.kind = j.kind.clone()
+        src.request(j.left)?
+        src.request(j.right)?
+    }
+    for p in stmt.predicates {
+        let (right, field) = src.resolve_field(p.field)?
+        let filter = Predicate { field, op: p.op, value: p.value.clone() }
+        if right { src.right.predicates.push(filter) } else { src.left.predicates.push(filter) }
+    }
+    if stmt.membership is .Some(m) {
+        if m.source.columns.len() != 1 { fail Error.InvalidRecord }
+        src.request(m.field)?
+    }
+    let grouped = !stmt.group_by.is_empty()
+    if grouped { src.request(stmt.group_by)? }
+    for term in stmt.terms {
+        if term.aggregate() { grouped = true }
+        if term.op != .Count || term.field != "*" { src.request(term.field)? }
+        let arithmetic = term.op == .Add || term.op == .Subtract || term.op == .Multiply
+        if arithmetic || (window_op(term.op) && !term.other.is_empty()) {
+            src.request(term.other)?
+        } else if !term.other.is_empty() { fail Error.InvalidRecord }
+    }
+    let plan = RelationalPlan { sources: move src, grouped }
+    if stmt.join is .Some(j) {
+        let a = plan.sources.slot(j.left)?
+        let b = plan.sources.slot(j.right)?
+        let n = plan.sources.left.columns.len()
+        if (a < n) == (b < n) { fail Error.InvalidRecord }
+        plan.left_key = if a < n { a } else { b }
+        plan.right_key = (if a < n { b } else { a }) - n
+    }
+    if stmt.membership is .Some(m) { plan.filter = plan.sources.slot(m.field)? }
+    plan.group = plan.sources.slot(stmt.group_by)?
+    for term in stmt.terms {
+        let field = plan.sources.slot(term.field)?
+        if grouped && !term.aggregate() && (term.op != .Field || field != plan.group) {
+            fail Error.InvalidRecord
+        }
+        let name = term.label()
+        if name == stmt.order_by {
+            if plan.order != NO_COLUMN { fail Error.InvalidRecord }
+            plan.order = plan.columns.len()
+        }
+        plan.columns.push(name)
+        plan.ops.push(Operation {
+            op: term.op, field, other: plan.sources.slot(term.other)?, descending: term.descending,
+        })
+    }
+    if !stmt.order_by.is_empty() && plan.order == NO_COLUMN { fail Error.InvalidRecord }
+    plan
+}

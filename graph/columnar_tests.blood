@@ -1,0 +1,76 @@
+namespace vein
+
+test "columnar repeat promotion, zone pruning, live writes and budget eviction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-columns")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..300 {
+            let props = "{\"time\":$i,\"amount\":${i * 3}}"
+            batch.vertices.push(Vertex { id: i, kind: "Sale", props })
+        }
+        db.commit(batch)?
+        db.flush()?
+        let cache = ColumnCache.new()
+        let budget = ColumnBudget { batch_rows: 65 }
+        let q = ColumnQuery { kind: "Sale", measure: "amount", filter: "time", low: .Some(64), high: .Some(66) }
+        let row = db.analyze_int(mut cache, q, budget)?
+        assert row.plan == .Rows && row.sum == 387 && row.count == 2
+        let build = db.analyze_int(mut cache, q, budget)?
+        assert build.plan == .Build && build.sum == row.sum
+        assert build.batches == 5 && build.pruned == 3 && build.cache_bytes > 0
+        q.low = .Some(130)
+        q.high = .Some(140)
+        let reuse = db.analyze_int(mut cache, q, budget)?
+        assert reuse.plan == .Cached && reuse.row_reads == 0
+        assert reuse.sum == 4035 && reuse.count == 10 && reuse.pruned == 4
+        assert reuse.min == .Some(390) && reuse.max == .Some(417) && reuse.average == .Some(403.5)
+        db.commit(Batch { vertices: [Vertex { id: 131, kind: "Sale", props: r#"{"time":131,"amount":1}"# }] })?
+        let fresh = db.analyze_int(mut cache, q, budget)?
+        assert fresh.plan == .Rows && fresh.sum == 3643 && cache.bytes() == 0
+        assert db.analyze_int(mut cache, q, budget)?.plan == .Build
+        budget.cache_bytes = 0
+        assert db.analyze_int(mut cache, q, budget)?.plan == .Rows
+        assert cache.bytes() == 0
+        q.mode = .Streaming
+        let stream = db.analyze_int(mut cache, q, budget)?
+        assert stream.plan == .Streaming && stream.sum == fresh.sum && stream.batches == 5
+        assert stream.cache_bytes == 0
+    }
+}
+
+test "column vectors handle nulls, signed limits, tiny batches, malformed data and overflow" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-columns")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "R", props: r#"{"x":null}"# },
+            Vertex { id: 2, kind: "R" },
+            Vertex { id: 3, kind: "R", props: r#"{"x":9223372036854775807}"# },
+            Vertex { id: 4, kind: "S", props: r#"{"x":"1"}"# },
+        ] })?
+        let cache = ColumnCache.new()
+        let q = ColumnQuery { kind: "R", measure: "x", mode: .Streaming }
+        let budget = ColumnBudget { batch_rows: 1 }
+        let all = db.analyze_int(mut cache, q, budget)?
+        assert all.sum == std.i64.MAX && all.matched == 3 && all.count == 1
+        q.high = .Some(std.i64.MAX)
+        let no = db.analyze_int(mut cache, q, budget)?
+        assert no.matched == 0 && no.average.is_none() && no.min.is_none() && no.max.is_none()
+        q.kind = "S"
+        let wrong: Option<ColumnStats> = try db.analyze_int(mut cache, q, budget)
+        assert wrong.is_none()
+        q.kind = "R"
+        q.high = .None
+        db.commit(Batch { vertices: [Vertex { id: 5, kind: "R", props: r#"{"x":1}"# }] })?
+        let overflow: Option<ColumnStats> = try db.analyze_int(mut cache, q, budget)
+        assert overflow.is_none()
+        budget.max_examined = 1
+        let refused: Option<ColumnStats> = try db.analyze_int(mut cache, q, budget)
+        assert refused.is_none()
+    }
+}

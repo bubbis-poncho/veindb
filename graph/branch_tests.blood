@@ -1,0 +1,208 @@
+namespace vein
+
+test "branch migration and cascade commit in one revision across reopen and restore" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch")?
+        defer tmp.close_quiet()
+        let path = tmp.join("source")?
+        let db = Database.create(path)?
+        let full: Vec<u8> = []
+        let pending: Vec<u8> = []
+        let prior: u64 = 0
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch {
+                vertices: [product(1,"a",20,true), product(2,"b",15,true), product(3,"c",10,true)],
+                edges: [imports(1,2), imports(2,2), imports(2,3)],
+            })?
+            db.name_snapshot("base")?
+            db.branch("proposal", "base")?
+            prior = db.revision()?
+            full = db.backup()?
+            assert std.bytes.eq(full.view_of()[..8], b"VEINDB03")
+            let denied: Option<()> = try db.remove_branch("proposal", 2, .Restrict)
+            assert denied.is_none()
+            db.remove_branch("proposal", 2, .Cascade)?
+            db.migrate_branch("proposal", products())?
+            db.edit_branch("proposal", Batch { vertices: [product(1,"b",25,true)] })?
+            assert db.revision()? == prior && db.catalog()?.version == 0
+            assert db.vertex(2)?.is_some() && db.view("base")?.counts().edges == 3
+            pending = db.backup()?
+            assert std.bytes.eq(pending.view_of()[..8], b"VEINDB04")
+        }
+        db.close()?
+        let live = Database.open(path)?
+        defer live.close_quiet()
+        let proposal = live.view("proposal")?
+        assert proposal.catalog == products() && proposal.vertex(2).is_none() && proposal.counts().edges == 0
+        let delta = live.differential(prior)?
+        let restored = Database.restore_differential(tmp.join("pending")?, full, delta)?
+        defer restored.close_quiet()
+        assert restored.backup()? == pending
+        live.merge("proposal")?
+        assert live.revision()? == prior + 1
+        assert live.verify()? == Counts { vertices: 2, edges: 0 }
+        assert live.index_range("sku", [r#""b""#], .None, .None, 2)?[0].id == 1
+        assert live.as_of(prior)?.vertex(2).is_some()
+        let changes = live.changes(prior, 10)?
+        assert changes.len() == 1 && changes[0].deleted_ids() == [2]
+        let image = live.backup()?
+        let copy = Database.restore(tmp.join("merged")?, image)?
+        defer copy.close_quiet()
+        assert copy.backup()? == image
+        let merged = live.differential(prior)?
+        let second = Database.restore_differential(tmp.join("again")?, full, merged)?
+        defer second.close_quiet()
+        assert second.backup()? == image
+    }
+}
+
+test "branch multi-delete merges refresh projections, watches and full text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [product(1,"a",20,true), product(2,"b",15,true), product(3,"c",10,true)],
+            edges: [imports(1,2), imports(2,3), imports(3,3)],
+        })?
+        let schema = products()
+        schema.indexes.push(Index { name: "terms", kind: "Product", fields: ["sku"], full_text: true })
+        db.migrate(schema)?
+        db.name_snapshot("base")?
+        db.branch("proposal", "base")?
+        let projected = db.dynamic_project("Imports", .Out)?
+        let watch = db.watch(Query.prepare("SELECT price FROM Product")?, QueryBudget {})?
+        let sub = db.subscribe("SUBSCRIBE SELECT sku, SUM(price) FROM Product GROUP BY sku")?
+        let search = db.search_index(SearchOptions { kind: "Product", text_field: "sku" })?
+        db.revise_branch("proposal", BranchDelta {
+            deleted: [3,2], batch: Batch { vertices: [product(4,"b",50,true)], edges: [imports(1,4)] },
+        }, .Cascade)?
+        db.branch("sibling", "proposal")?
+        assert db.branch_delta("sibling")?.deleted == [2,3]
+        db.merge("proposal")?
+        assert db.verify()? == Counts { vertices: 2, edges: 1 }
+        assert db.view("base")?.counts().vertices == 3 && db.view("sibling")?.vertex(4).is_some()
+        let scratch = Scratch.new()
+        assert db.auto_walk(mut projected, mut scratch, [1], 2, 10, 1)?.result.rows[1].id == 4
+        assert db.poll_rows(mut watch, 1)?.len() == 3
+        assert watch.row(2).is_none() && watch.row(3).is_none() && watch.row(4) == .Some([.UInt(50)])
+        let _ = db.poll(mut sub, 1)?
+        assert sub.total("c").is_none() && sub.total("b") == .Some(Aggregate { count: 1, sum: 50 })
+        let q = SearchQuery { text: "b" }
+        assert db.search_postings("terms", q)?[0].id == 4
+        let stats = db.refresh_search(mut search)?
+        assert stats.removed == 2 && db.search_current(search, q)?[0].id == 4
+        assert scrub_all(mut db)? == db.verify()?
+    }
+}
+
+test "branch conflicts preserve main and unmerged work on concurrent updates and new edges" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [product(1,"a",20,true), product(2,"b",15,true)] })?
+        db.name_snapshot("pin")?
+        db.branch("cut", "pin")?
+        db.branch("schema", "pin")?
+        db.remove_branch("cut", 2, .Cascade)?
+        db.migrate_branch("schema", products())?
+        db.commit(Batch { edges: [imports(1,2)], vertices: [product(3,"a",12,true)] })?
+        assert db.conflicts("cut")? == ["incident edge 1 Imports 2"]
+        assert db.conflicts("schema")? == ["unique key"]
+        db.commit(Batch { vertices: [product(2,"b",16,true)] })?
+        assert db.conflicts("cut")?.len() == 2
+        let image = db.backup()?
+        let cut: Option<()> = try db.merge("cut")
+        let schema: Option<()> = try db.merge("schema")
+        let readonly: Option<()> = try db.remove_branch("pin", 1, .Cascade)
+        assert cut.is_none() && schema.is_none() && readonly.is_none()
+        assert image == db.backup()?
+        db.migrate(Catalog { version: 1 })?
+        assert db.conflicts("schema")? == ["schema"]
+        assert db.view("schema")?.catalog == products()
+        assert db.view("cut")?.vertex(2).is_none() && db.vertex(2)?.is_some()
+    }
+}
+
+test "branch combined migration repairs old rows, restores names and cancels insertions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [Vertex { id: 1, kind: "Product", name: "Carry" }, named(2,"swap")] })?
+        db.name_snapshot("pin")?
+        db.branch("work", "pin")?
+        let wrong: Option<()> = try db.migrate_branch("work", products())
+        assert wrong.is_none() && db.view("work")?.catalog.version == 0
+        db.revise_branch("work", BranchDelta {
+            deleted: [2], schema: .Some(products()),
+            batch: Batch { vertices: [product(1,"a",4,true), named(3,"swap"), named(4,"cancel")] },
+        }, .Restrict)?
+        db.remove_branch("work", 4, .Restrict)?
+        assert db.branch_delta("work")?.deleted == [2]
+        let image = db.backup()?
+        let bad: Option<()> = try db.edit_branch("work", Batch { vertices: [product(5,"a",6,true)] })
+        assert bad.is_none() && db.backup()? == image
+        db.merge("work")?
+        assert db.resolve("Product", "Carry")?.is_none()
+        assert db.resolve("File", "swap")? == .Some(3)
+        assert db.vertex(4)?.is_none() && db.verify()?.vertices == 2
+        assert db.index_range("sku", [r#""a""#], .None, .None, 1)?[0].id == 1
+    }
+}
+
+test "archived branch records preserve B03 and D03 checksums and reject mixed markers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a"), named(2,"b")], edges: [imports(1,2)] })?
+        db.name_snapshot("pin")?
+        db.branch("proposal", "pin")?
+        let old = db.backup()?
+        let head = db.revision()?
+        let old_delta = db.differential(head)?
+        assert std.bytes.eq(old.view_of()[..8], b"VEINDB03")
+        assert std.bytes.eq(old_delta.view_of()[..8], b"VEINDD03")
+        let plain = std.text.from_utf8_slice(old.view_of()[16..]) catch { _ => fail Error.Corrupt }
+        assert !plain.contains("merge_deletes") && !plain.contains("deleted")
+        let same = Database.restore_differential(tmp.join("legacy")?, old, old_delta)?
+        defer same.close_quiet()
+        assert same.backup()? == old
+        db.remove_branch("proposal", 2, .Cascade)?
+        let full = db.backup()?
+        let bad = decode_archive(full)?
+        bad.marks[1].deleted.push(2)
+        assert (try replay_archive(bad)).is_err()
+        let missing = decode_archive(full)?
+        missing.marks[1].delta.unlinks.clear()
+        assert (try replay_archive(missing)).is_err()
+        full[7] = 51
+        assert (try decode_archive(full)).is_err()
+        let delta = db.differential(head)?
+        delta[7] = 51
+        let restored: Option<Database> = try Database.restore_differential(tmp.join("invalid")?, old, delta)
+        if move restored is .Some(other) {
+            other.close_quiet()
+            assert false
+        }
+        assert !std.sys.Fs.exists(tmp.join("invalid")?)?
+        db.merge("proposal")?
+        let merged = decode_archive(db.backup()?)?
+        let end = merged.events.len() - 1
+        merged.events[end].removed = .Some(1)
+        assert (try replay_archive(merged)).is_err()
+        db.drop_reference("pin")?
+        let retained = db.revision()?
+        db.retain_from(retained)?
+        let folded = db.backup()?
+        assert std.bytes.eq(folded.view_of()[..8], b"VEINDB03")
+    }
+}
+

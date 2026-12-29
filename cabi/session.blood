@@ -1,0 +1,238 @@
+namespace vein_abi
+
+pub extern service Bridge {
+    fn start(data: [u8], op: u64) -> i64 = "vein_link_start"
+    fn call(handle: u64, op: u64, arg: u64, input: [u8], args: [u8], mut out: [u8]) -> i64 = "vein_link_call"
+    fn wait() -> u64 = "vein_link_wait"
+    fn arg() -> u64 = "vein_link_arg"
+    fn size(i: u64) -> u64 = "vein_link_size"
+    fn copy(i: u64, mut out: [u8]) = "vein_link_copy"
+    fn reply(status: i64, data: [u8]) -> u64 = "vein_link_reply"
+}
+
+@export("vein_v2_open")
+pub fn session_open(path: [u8]) -> i64 needs { Bridge } {
+    if path.len() > 4096 { return -1 }
+    Bridge.start(path, 1)
+}
+
+@export("vein_v2_call")
+pub fn session_call(handle: u64, op: u64, arg: u64, input: [u8], args: [u8], mut out: [u8])
+    -> i64 needs { Bridge } {
+    Bridge.call(handle, op, arg, input, args, mut out)
+}
+
+priv fn incoming(i: u64) -> Vec<u8> needs { Bridge } {
+    let buf = Vec.filled<u8>(Bridge.size(i), 0)
+    Bridge.copy(i, mut buf)
+    buf
+}
+
+priv struct WriterState {
+    priv active: bool = false,
+    priv staged_bytes: u64 = 0,
+    priv staged_ops: u64 = 0,
+    priv cursors: Vec<vein.ReadCursor> = [],
+}
+
+priv fn command(mut tx: vein.Transaction, mut state: WriterState, op: u64)
+    -> str needs { Bridge, std.sys.Fs } fails { vein.Error, kv.Error } {
+    if op == 4 && !state.active && tx.active_optimistic() == 0 {
+        state.active = true
+        return ""
+    }
+    if op == 8 {
+        let .Some(v) = tx.vertex(Bridge.arg())? else { fail kv.Error.NotFound }
+        return std.json.encode(v)
+    }
+    if state.active {
+        if op == 5 {
+            let size = Bridge.size(0)
+            if size > 67108864 - state.staged_bytes { fail vein.Error.TooLarge }
+            let b = std.json.decode<vein.Batch>(text(incoming(0))?) catch { _ => fail vein.Error.InvalidRecord }
+            if b.vertices.is_empty() && b.edges.is_empty() && b.unlinks.is_empty() { fail vein.Error.InvalidRecord }
+            let ops = b.vertices.len() + b.edges.len() + b.unlinks.len()
+            if ops > 65536 - state.staged_ops { fail vein.Error.TooLarge }
+            tx.stage(b)?
+            state.staged_ops += ops
+            state.staged_bytes += size
+            return ""
+        }
+        if op == 6 { tx.commit()? }
+        else if op == 7 { tx.reset() }
+        else { fail vein.Error.Conflict }
+        state.staged_ops = 0
+        state.staged_bytes = 0
+        state.active = false
+        return ""
+    }
+    if op == 9 {
+        let result = tx.committed_read(text(incoming(0))?, parameters(incoming(1))?, vein.QueryBudget {})?
+        return result.json()?
+    }
+    if op == 10 {
+        let q = vein.Query.prepare(text(incoming(0))?)?.bind(parameters(incoming(1))?)?
+        let c = tx.cursor(q)?
+        state.cursors.clear()
+        state.cursors.push(move c)
+        return ""
+    }
+    fail vein.Error.Conflict
+}
+
+priv fn reader_command(image: vein.ReadImage, op: u64) -> str needs { Bridge }
+    fails { vein.Error, kv.Error } {
+    if op == 8 {
+        let .Some(v) = image.vertex(Bridge.arg()) else { fail kv.Error.NotFound }
+        return std.json.encode(v)
+    }
+    if op != 9 { fail vein.Error.Conflict }
+    let q = vein.Query.prepare(text(incoming(0))?)?.bind(parameters(incoming(1))?)?
+    image.query(q, vein.QueryBudget {})?.json()?
+}
+
+priv fn reader() -> i64 needs { Bridge } fails { vein.Error, kv.Error } {
+    let image = std.json.decode<vein.ReadImage>(text(incoming(0))?) catch { _ => fail vein.Error.Corrupt }
+    let _ = Bridge.reply(1, b"")
+    loop {
+        let op = Bridge.wait()
+        if op == 3 { return 1 }
+        let answer = reader_command(image, op) catch {
+            kv.Error.NotFound => { let _ = Bridge.reply(-5, b""); continue }
+            vein.Error.TooLarge => { let _ = Bridge.reply(-12, b""); continue }
+            vein.Error.Conflict => { let _ = Bridge.reply(-13, b""); continue }
+            vein.Error.InvalidRecord => { let _ = Bridge.reply(-1, b""); continue }
+            vein.Error.InvalidLimit => { let _ = Bridge.reply(-1, b""); continue }
+            e => fail e
+        }
+        let _ = Bridge.reply(answer.len().to_i64(), answer)
+    }
+}
+
+priv fn dispatch(mut tx: vein.Transaction, mut state: WriterState, op: u64)
+    -> i64 needs { Bridge, std.sys.Fs } fails { vein.Error, kv.Error } {
+    if op == 19 {
+        if state.active { fail vein.Error.Conflict }
+        tx.reserve_writes(Bridge.arg())?
+        return 1
+    }
+    if op >= 14 && op <= 18 {
+        if state.active { fail vein.Error.Conflict }
+        let token = Bridge.arg()
+        if op == 14 { return tx.begin_optimistic()?.to_i64() }
+        if op == 15 {
+            if Bridge.size(0) > 20 { fail vein.Error.InvalidRecord }
+            let id = std.num.parse_u64(text(incoming(0))?) catch { _ => fail vein.Error.InvalidRecord }
+            let .Some(v) = tx.optimistic_vertex(token, id)? else { fail kv.Error.NotFound }
+            let data = std.json.encode(v)
+            let _ = Bridge.reply(data.len().to_i64(), data)
+            return 0
+        }
+        if op == 16 {
+            let b = std.json.decode<vein.Batch>(text(incoming(0))?) catch { _ => fail vein.Error.InvalidRecord }
+            tx.stage_optimistic(token, b)?
+        }
+        if op == 17 { tx.commit_optimistic(token)? }
+        if op == 18 { tx.rollback_optimistic(token)? }
+        return 1
+    }
+    if op == 12 {
+        let image = tx.committed_image(vein.QueryBudget { max_buffered_rows: 1000000 })?
+        let data = std.json.encode(image)
+        if data.len() > 134217728 { fail vein.Error.TooLarge }
+        let token = Bridge.start(data, 2)
+        let _ = Bridge.reply(token, b"")
+        return 0
+    }
+    if op == 11 {
+        let rows = Bridge.arg()
+        if rows > 10000 || rows == 0 { fail vein.Error.InvalidLimit }
+        if state.active || state.cursors.is_empty() { fail vein.Error.Conflict }
+        let next = state.cursors[0].clone()
+        let page = tx.fetch(mut next, vein.QueryBudget { max_buffered_rows: rows })?
+        let data = page.json()?
+        // The worker serializes requests. Advance only after C has retained
+        // a complete copy, even when the caller's output span is too short.
+        if Bridge.reply(data.len().to_i64(), data) == 1 { state.cursors[0] = move next }
+        return 0
+    }
+    let answer = command(mut tx, mut state, op)?
+    if answer.is_empty() { return 1 }
+    let _ = Bridge.reply(answer.len().to_i64(), answer)
+    0
+}
+
+priv fn serve() -> i64 needs { Bridge, std.sys.Fs } fails { vein.Error, kv.Error, std.sys.IoError } {
+    let mode = Bridge.wait()
+    if mode == 2 { return reader()? }
+    if mode != 1 { return -1 }
+    let path = incoming(0)
+    for byte in path { if byte == 0 { fail vein.Error.InvalidRecord } }
+    let db = vein.Database.open_mapped(text(path)?)?
+    let tx = db.begin()
+    let state = WriterState {}
+    let _ = Bridge.reply(1, b"")
+    loop {
+        let op = Bridge.wait()
+        if op == 3 { break }
+        let status = dispatch(mut tx, mut state, op) catch {
+            vein.Error.AlreadyExists => -2
+            vein.Error.MissingStore => -3
+            vein.Error.WrongFormat => -4
+            kv.Error.NotFound => -5
+            vein.Error.Duplicate => -6
+            vein.Error.MissingVertex => -7
+            kv.Error.Locked => -8
+            kv.Error.Corrupt => -9
+            vein.Error.Corrupt => -9
+            kv.Error.CommitUnknown => -10
+            kv.Error.Poisoned => -11
+            vein.Error.TooLarge => -12
+            kv.Error.Exhausted => -12
+            vein.Error.Conflict => -13
+            vein.Error.InvalidRecord => -1
+            vein.Error.InvalidLimit => -1
+            vein.Error.HasEdges => -13
+            kv.Error.Io => -14
+            kv.Error.KeyOutOfOrder => -1
+            kv.Error.KeyTooLarge => -12
+            kv.Error.InvalidOption => -1
+            kv.Error.Usage => -1
+        }
+        if status != 0 { let _ = Bridge.reply(status, b"") }
+    }
+    let owner = tx.rollback()
+    owner.close()?
+    1
+}
+
+@export("vein_v2_worker")
+pub fn worker() -> i64 {
+    provide { std.sys.Host, Bridge } {
+        serve() catch {
+            vein.Error.AlreadyExists => -2
+            vein.Error.MissingStore => -3
+            vein.Error.WrongFormat => -4
+            kv.Error.NotFound => -5
+            vein.Error.Duplicate => -6
+            vein.Error.MissingVertex => -7
+            kv.Error.Locked => -8
+            kv.Error.Corrupt => -9
+            vein.Error.Corrupt => -9
+            kv.Error.CommitUnknown => -10
+            kv.Error.Poisoned => -11
+            vein.Error.TooLarge => -12
+            kv.Error.Exhausted => -12
+            vein.Error.Conflict => -13
+            vein.Error.InvalidRecord => -1
+            vein.Error.InvalidLimit => -1
+            vein.Error.HasEdges => -13
+            kv.Error.Io => -14
+            kv.Error.KeyOutOfOrder => -1
+            kv.Error.KeyTooLarge => -12
+            kv.Error.InvalidOption => -1
+            kv.Error.Usage => -1
+            std.sys.IoError { .. } => -14
+        }
+    }
+}

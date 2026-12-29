@@ -1,0 +1,63 @@
+/// Core document and index consumer. No SQL parser or traversal is required.
+namespace profiles.minimal
+
+pub fn root() -> str needs { std.sys.Env, std.sys.Fs } fails { vein.Error, std.sys.IoError } {
+    let a = std.os.args()
+    if a.len() != 1 { fail vein.Error.InvalidRecord }
+    std.sys.Fs.create_dir(a[0])?
+    a[0].clone()
+}
+
+pub fn seed(path: str) -> vein.Database needs { std.sys.Fs }
+    fails { vein.Error, kv.Error, std.sys.IoError } {
+    let tx = vein.Database.create(path)?.begin()
+    {
+        errdefer tx.close_quiet()
+        tx.put_vertex(vein.Vertex { id: 1, kind: "Book", name: "A", props: r#"{"price":10}"# })?
+        let mark = tx.savepoint()
+        tx.put_vertex(vein.Vertex { id: 2, kind: "Discard" })?
+        tx.rollback_to(mark)?
+        tx.commit()?
+    }
+    let db = tx.rollback()
+    {
+        errdefer db.close_quiet()
+        if db.vertex(2)?.is_some() { fail vein.Error.Corrupt }
+        db.migrate(vein.Catalog {
+            version: 1,
+            columns: [vein.Column { kind: "Book", field: "price", datatype: "int", required: true }],
+            indexes: [vein.Index { name: "price", kind: "Book", fields: ["price"] }],
+        })?
+        db.commit(vein.Batch { vertices: [
+            vein.Vertex { id: 1, kind: "Book", name: "A", props: r#"{"price":20}"# },
+            vein.Vertex { id: 2, kind: "Book", name: "B", props: r#"{"price":15}"# },
+        ] })?
+        let hits = db.index_range("price", [], .Some("15"), .Some("21"), 3)?
+        if hits.len() != 2 || hits[0].id != 2 || hits[1].id != 1 { fail vein.Error.Corrupt }
+        db.remove(2, .Restrict)?
+        db.flush()?
+    }
+    db.close()?
+    let opened = vein.Database.open(path)?
+    errdefer opened.close_quiet()
+    if opened.resolve("Book", "A")? != .Some(1) || opened.field_json(1, "price")? != .Some("20") {
+        fail vein.Error.Corrupt
+    }
+    let q = vein.Query {
+        kind: "Book", columns: ["name"],
+        predicates: [vein.Predicate { field: "price", op: .Eq, value: .UInt(20) }],
+    }
+    let rows = opened.query(q, vein.QueryBudget {})?
+    if rows.rows.len() != 1 || rows.rows[0][0] != .Text("A") || opened.vertex(2)?.is_some() {
+        fail vein.Error.Corrupt
+    }
+    move opened
+}
+
+pub fn main() fails { vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let db = seed(std.path.join(root()?, "store"))?
+        db.close()?
+        std.sys.Stdio.write_out("minimal ok\n")?
+    }
+}

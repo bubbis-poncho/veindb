@@ -1,0 +1,70 @@
+namespace vein
+
+// Delete contributions or redirect the slot of the document moved into
+// a hole. Each term and trigram has at most one posting for a document.
+priv fn change_text_slot(mut inverted: Inverted, doc: SearchDoc, slot: u64, dest: Option<u64>) {
+    if !doc.has_text { return }
+    let terms = term_counts(doc.text)
+    for word in terms.keys_view() {
+        let .Some(key) = inverted.terms.lookup(word) else { continue }
+        for i in 0..inverted.lists[key].len() {
+            if inverted.lists[key][i].slot != slot { continue }
+            if dest is .Some(to) { inverted.lists[key][i].slot = to }
+            else {
+                if (try inverted.lists[key].pop()) is .Ok(last) {
+                    if i < inverted.lists[key].len() { inverted.lists[key][i] = last }
+                }
+                if inverted.lists[key].is_empty() {
+                    let _ = inverted.terms.remove(word)
+                    inverted.free_terms.push(key)
+                }
+            }
+            break
+        }
+    }
+    let grams = trigrams(doc.text)
+    for gram in grams.items_view() {
+        let .Some(key) = inverted.grams.lookup(gram) else { continue }
+        for i in 0..inverted.gram_lists[key].len() {
+            if inverted.gram_lists[key][i] != slot { continue }
+            if dest is .Some(to) { inverted.gram_lists[key][i] = to }
+            else {
+                if (try inverted.gram_lists[key].pop()) is .Ok(last) {
+                    if i < inverted.gram_lists[key].len() { inverted.gram_lists[key][i] = last }
+                }
+                if inverted.gram_lists[key].is_empty() {
+                    let _ = inverted.grams.remove(gram)
+                    inverted.free_grams.push(key)
+                }
+            }
+            break
+        }
+    }
+    if dest.is_none() {
+        inverted.tokens -= doc.tokens
+        inverted.docs -= 1
+    }
+}
+
+priv fn detach_document(mut index: SearchIndex, id: u64, replace: bool) {
+    let .Some(slot) = index.by_id.lookup(id) else { return }
+    let _ = index.by_id.remove(id)
+    change_text_slot(mut index.inverted, index.docs[slot], slot, .None)
+    if index.docs[slot].vector is .Some(n) {
+        if (try index.graph.nodes.pop()) is .Ok(last) {
+            if n < index.graph.nodes.len() {
+                index.docs[last.slot].vector = .Some(n)
+                index.graph.nodes[n] = move last
+            }
+        }
+    }
+    if replace { return }
+    if (try index.docs.pop()) is .Ok(last) {
+        if slot < index.docs.len() {
+            change_text_slot(mut index.inverted, last, index.docs.len(), .Some(slot))
+            if last.vector is .Some(n) { index.graph.nodes[n].slot = slot }
+            index.by_id.insert(last.id, slot)
+            index.docs[slot] = move last
+        }
+    }
+}

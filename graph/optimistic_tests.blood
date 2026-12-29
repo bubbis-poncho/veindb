@@ -1,0 +1,144 @@
+namespace vein
+
+priv fn expect_conflict(mut tx: Transaction, token: u64)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    tx.commit_optimistic(token) catch {
+        Error.Conflict => { return }
+        e => fail e
+    }
+    assert false
+}
+
+test "disjoint optimistic writers coexist, pinned values survive publication and drain" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-optimistic")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [named(1,"a"), named(2,"b")] })?
+        }
+        let tx = db.begin()
+        {
+            errdefer tx.close_quiet()
+            let a = tx.begin_optimistic()?
+            let b = tx.begin_optimistic()?
+            let c = tx.begin_optimistic()?
+            assert tx.db.raw.stats().active_snapshots == 3
+            tx.stage_optimistic(a, Batch { vertices: [named(1,"one")] })?
+            tx.stage_optimistic(b, Batch { vertices: [named(2,"two")] })?
+            assert tx.optimistic_vertex(a, 1)? == .Some(named(1,"one"))
+            assert tx.optimistic_vertex(c, 1)? == .Some(named(1,"a"))
+            assert tx.vertex(1)? == .Some(named(1,"a"))
+            tx.commit_optimistic(a)?
+            tx.commit_optimistic(b)?
+            tx.db.flush()?
+            tx.db.raw.compact()?
+            assert tx.optimistic_vertex(c, 1)? == .Some(named(1,"a"))
+            assert tx.vertex(1)? == .Some(named(1,"one"))
+            assert tx.vertex(2)? == .Some(named(2,"two"))
+            assert tx.active_optimistic() == 1
+            expect_conflict(mut tx, c)?
+        }
+        let owner = tx.rollback()
+        defer owner.close_quiet()
+        assert owner.raw.stats().active_snapshots == 0
+        assert owner.verify()?.vertices == 2
+    }
+}
+
+test "optimistic blind writes, missing reads and edge conflicts cannot overwrite newer commits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-race")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        let tx = db.begin()
+        defer tx.close_quiet()
+        let blind = tx.begin_optimistic()?
+        let observer = tx.begin_optimistic()?
+        let first = tx.begin_optimistic()?
+        assert tx.optimistic_vertex(observer, 1)?.is_none()
+        tx.stage_optimistic(blind, Batch { vertices: [named(1,"blind")] })?
+        tx.stage_optimistic(observer, Batch { vertices: [named(3,"other")] })?
+        tx.stage_optimistic(first, Batch { vertices: [named(1,"a"), named(2,"b")] })?
+        tx.commit_optimistic(first)?
+        assert tx.optimistic_vertex(observer, 1)?.is_none()
+        expect_conflict(mut tx, blind)?
+        expect_conflict(mut tx, observer)?
+        tx.rollback_optimistic(blind)?
+        tx.rollback_optimistic(observer)?
+        assert tx.vertex(3)?.is_none()
+        let insert = tx.begin_optimistic()?
+        let remove = tx.begin_optimistic()?
+        tx.stage_optimistic(insert, Batch { edges: [imports(1,2)] })?
+        tx.stage_optimistic(remove, Batch { unlinks: [imports(1,2)] })?
+        tx.commit_optimistic(insert)?
+        expect_conflict(mut tx, remove)?
+        tx.rollback_optimistic(remove)?
+        assert tx.edge(1, "Imports", 2)?.is_some()
+        let edit = tx.begin_optimistic()?
+        tx.stage_optimistic(edit, Batch { unlinks: [imports(1,2)] })?
+        tx.stage_optimistic(edit, Batch { edges: [imports(1,2)] })?
+        tx.commit_optimistic(edit)?
+        assert tx.edge(1, "Imports", 2)?.is_some()
+        assert tx.db.verify()? == Counts { vertices: 2, edges: 1 }
+        assert tx.pending_ops == 0 && tx.pending_reads == 0 && tx.pending_bytes == 0
+    }
+}
+
+test "optimistic limits, stale tokens, owner identity and atomic validation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-limits")?
+        defer tmp.close_quiet()
+        let tx = Database.create(tmp.join("g")?)?.begin()
+        defer tx.close_quiet()
+        let other = Database.create(tmp.join("other")?)?.begin()
+        defer other.close_quiet()
+        let a = tx.begin_optimistic()?
+        let b = other.begin_optimistic()?
+        assert (try tx.rollback_optimistic(b)).is_err()
+        assert (try tx.put_vertex(named(1,"exclusive"))).is_err()
+        let malformed = Batch { vertices: [named(1,"a"), Vertex { id: 2, kind: "" }] }
+        assert (try tx.stage_optimistic(a, malformed)).is_err()
+        assert tx.optimistic_vertex(a, 1)?.is_none()
+        let revision = tx.db.revision()?
+        tx.commit_optimistic(a)?
+        assert tx.db.revision()? == revision
+        assert (try tx.rollback_optimistic(a)).is_err()
+        tx.put_vertex(named(1,"ok"))?
+        assert (try tx.begin_optimistic()).is_err()
+        tx.commit()?
+        let ids: Vec<u64> = []
+        for _ in 0..64 { ids.push(tx.begin_optimistic()?) }
+        assert (try tx.begin_optimistic()).is_err()
+        assert tx.db.raw.stats().active_snapshots == 64
+        for id in ids { tx.rollback_optimistic(id)? }
+        assert tx.db.raw.stats().active_snapshots == 0
+    }
+}
+
+test "only a clean writer can reserve WAL space" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-reserve-writer")?
+        defer tmp.close_quiet()
+        let tx = Database.create(tmp.join("g")?)?.begin()
+        defer tx.close_quiet()
+        let a = tx.begin_optimistic()?
+        let pinned: Option<()> = try tx.reserve_writes(4096)
+        assert pinned.is_none()
+        tx.rollback_optimistic(a)?
+        let _ = tx.savepoint()
+        let marked: Option<()> = try tx.reserve_writes(4096)
+        assert marked.is_none()
+        tx.reset()
+        tx.put_vertex(named(1,"a"))?
+        let dirty: Option<()> = try tx.reserve_writes(4096)
+        assert dirty.is_none()
+        tx.reset()
+        tx.reserve_writes(4096)?
+        let b = tx.begin_optimistic()?
+        tx.stage_optimistic(b, Batch { vertices: [named(1,"saved")] })?
+        tx.commit_optimistic(b)?
+        assert tx.vertex(1)? == .Some(named(1,"saved"))
+    }
+}

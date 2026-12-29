@@ -1,0 +1,16 @@
+.blood/
+examples/.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+/vein-pilot
+/libvein.so
+/docs/LAUNCH.md
+examples/agent-brain/agent-brain
+examples/web-explorer/web-explorer
+examples/sbom-radar/sbom-radar

@@ -1,0 +1,146 @@
+namespace vein
+
+test "native doubles use IEEE bits and preserve the original numeric token" {
+    let body = scalar_body(b"1.5")?
+    assert body.len() == 9 && body[0] == 6
+    assert std.bytes.load_u64_be(body, 1) == 4609434218613702656
+    let row = Vertex { kind: "R", id: 8, props: r#"{"x":1.5,"y":-0}"# }
+    let bytes = encode_vertex(row)?
+    let .Some(.Float(x)) = vertex_typed_field(bytes, 8, "x", .Float, false)? else { fail Error.Corrupt }
+    assert x == 1.5
+    let .Some(.Float(y)) = vertex_typed_field(bytes, 8, "y", .Float, false)? else { fail Error.Corrupt }
+    assert y.to_bits() == 9223372036854775808
+}
+
+test "EV03 stores compact scalar payloads with sorted selective reads and exact source order" {
+    let v = Vertex { kind: "K", id: 33,
+        props: r#"{"z":true,"x":-9223372036854775808,"b":18446744073709551615,"name":"雪","a":null,"n":1.5,"t":false}"# }
+    let bytes = encode_vertex(v)?
+    let old = encode_ev02(v)?
+    assert native_vertex(bytes) && bytes.len() < old.len()
+    let layout = vertex_layout(bytes, v.id)?
+    assert layout.width == 1 && layout.props == layout.end && layout.count == 7
+    assert decode_vertex(bytes, v.id)? == v && decode_vertex(old, v.id)? == v
+    let .Some(.Integer(x)) = vertex_typed_field(bytes, v.id, "x", .Integer, false)? else { fail Error.Corrupt }
+    assert x == std.i64.MIN
+    let .Some(.Unsigned(b)) = vertex_typed_field(bytes, v.id, "b", .Unsigned, false)? else { fail Error.Corrupt }
+    assert b == std.u64.MAX
+    let .Some(.String(s)) = vertex_typed_field(bytes, v.id, "name", .String, false)? else { fail Error.Corrupt }
+    assert s == "雪"
+    let .Some(.Float(n)) = vertex_typed_field(bytes, v.id, "n", .Float, false)? else { fail Error.Corrupt }
+    assert n == 1.5
+    let .Some(.Bool(z)) = vertex_typed_field(bytes, v.id, "z", .Bool, false)? else { fail Error.Corrupt }
+    assert z
+    assert vertex_typed_field(bytes, v.id, "a", .Null, false)? is .Some(.Null)
+    assert vertex_typed_field(bytes, v.id, "a", .Integer, true)?.is_none()
+    assert (try vertex_typed_field(bytes, v.id, "x", .Unsigned, false)).is_err()
+    assert (try vertex_typed_field(bytes, v.id, "b", .Integer, false)).is_err()
+    assert column_integer(bytes, v.id, "x")? == .Some(std.i64.MIN)
+    assert column_kind(bytes, v.id, "K")? && column_kind(old, v.id, "K")?
+    let fields: Vec<str> = ["z", "x", "b", "name", "a", "n", "t", "missing"]
+    for field in fields {
+        assert vertex_field_json(bytes, v.id, field)? == vertex_field_json(old, v.id, field)?
+    }
+}
+
+test "EV03 preserves numeric extremes, whitespace and string escapes without copying scalar bodies" {
+    let props = r#" { "\u0061" : -0, "escaped":"\u2603", "large" : 184467440737095516160, "n":-12.34500E+078, "mix":[0.50,{"x":true}], "":null }  "#
+    let row = Vertex { id: 1, kind: "Q", props }
+    let bytes = encode_vertex(row)?
+    let layout = vertex_layout(bytes, 1)?
+    assert layout.props < layout.end && decode_vertex(bytes, 1)? == row
+    assert vertex_field_json(bytes, 1, "a")? == .Some("-0")
+    assert vertex_field_json(bytes, 1, "escaped")? == .Some(r#""\u2603""#)
+    assert vertex_field_json(bytes, 1, "large")? == .Some("184467440737095516160")
+    assert vertex_field_json(bytes, 1, "")? == .Some("null")
+    let .Some(.Decimal(n)) = vertex_typed_field(bytes, 1, "n", .Decimal, false)? else { fail Error.Corrupt }
+    assert n == "-12.34500E+078"
+    let .Some(span) = native_lookup(bytes, 1, "n")? else { fail Error.Corrupt }
+    assert bytes[span.tag] == 7 && span.end - span.tag < n.len()
+    let gaps = std.text.from_utf8_slice(bytes.view_of()[layout.props..layout.end])?
+    assert !gaps.contains("184467440737095516160") && !gaps.contains(n)
+    let empty: Vec<str> = ["{}", " {  } "]
+    for raw in empty {
+        let v = Vertex { kind: "Q", id: 7, props: raw.clone() }
+        assert decode_vertex(encode_vertex(v)?, 7)? == v
+    }
+}
+
+test "EV03 widening and recomputed checksum attacks cannot escape segment bounds" {
+    let lengths: Vec<u64> = [2, 256, 65536]
+    let widths: Vec<u64> = [1, 2, 4]
+    for i in 0..lengths.len() {
+        let s = ""
+        for _ in 0..lengths[i] { s.push("x") }
+        let v = Vertex { kind: "Q", id: 8, props: "{\"a\":\"$s\"}" }
+        let src = encode_vertex(v)?
+        let l = vertex_layout(src, 8)?
+        assert l.width == widths[i] && decode_vertex(src, 8)? == v
+        let offsets: Vec<u64> = [16, 20, l.directory, l.directory + l.width, l.directory + 2 * l.width, l.directory + 3 * l.width + 1]
+        for offset in offsets {
+            let bad = src.clone()
+            bad[offset] = 255
+            let sum = std.hash.xxh64(bad.view_of()[..l.end], 0)
+            bad.put_u64_be(l.end, sum)
+            assert (try vertex_field_json(bad, 8, "a")).is_err()
+        }
+    }
+}
+
+test "EV02 fragments and primary rows survive a mixed-format reopen, scrub, rollback and old archives" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ev03")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let row = Vertex { kind: "Metric", id: 8, props: r#" { "b":42, "e":55, "n":-0 } "# }
+        let other = Vertex { kind: "Other", id: 9, props: r#"{"e":null}"# }
+        let ix = Index.interval("when", "Metric", IntervalFields { begin: "b", end: "e" })
+        let catalog = Catalog { version: 1, indexes: [ix.clone()] }
+        let image = pack_image(Image { catalog, vertices: [row.clone(), other], edges: [] })
+        let db = Database.restore(path, image)?
+        let prior: Vec<u8> = []
+        {
+            errdefer db.close_quiet()
+            prior = db.backup()?
+            let key = projected_prefix(ix)?
+            key.push_u64_be(8)
+            let .Some(fragment) = db.raw.get(key)? else { fail Error.Corrupt }
+            assert native_vertex(fragment)
+            db.raw.put(key, encode_ev02(decode_vertex(fragment, 8)?)?)?
+            db.raw.put(vertex_key(8), encode_ev02(row)?)?
+            assert db.backup()? == prior
+            db.flush()?
+        }
+        db.close()?
+        let opened = Database.open(path)?
+        {
+            errdefer opened.close_quiet()
+            assert opened.verify()?.vertices == 2
+            let check = opened.scrub()?
+            while !check.done() { let _ = opened.scrub_page(mut check, ScrubBudget { max_keys: 1 })? }
+            let times = opened.stored_intervals("when")?
+            assert opened.interval_current(times, 45, 50)?.ids() == [8]
+            let .Some(.Timestamp(b)) = opened.field(8, "b", .Timestamp)? else { fail Error.Corrupt }
+            assert b == 42
+        }
+        let tx = opened.begin()
+        {
+            errdefer tx.close_quiet()
+            tx.put_vertex(Vertex { kind: "Metric", id: 8, props: r#"{"b":41,"e":57}"# })?
+            tx.put_vertex(Vertex { kind: "Other", id: 9, props: r#"{"x":3,"\u0078":4}"# })?
+            let failed: Option<()> = try tx.commit()
+            assert failed.is_none()
+        }
+        let owner = tx.rollback()
+        defer owner.close_quiet()
+        assert owner.backup()? == prior
+        assert owner.raw.get(vertex_key(8))? == .Some(encode_ev02(row)?)
+        owner.commit(Batch { vertices: [row.clone()] })?
+        assert owner.raw.get(vertex_key(8))? == .Some(encode_vertex(row)?)
+        assert owner.verify()?.vertices == 2
+        let restored = Database.restore(tmp.join("restored")?, prior)?
+        defer restored.close_quiet()
+        assert restored.vertex(8)? == .Some(row.clone()) && restored.backup()? == prior
+        assert restored.raw.get(vertex_key(8))? == .Some(encode_vertex(row)?)
+    }
+}

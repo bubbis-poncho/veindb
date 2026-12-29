@@ -1,0 +1,234 @@
+namespace vein
+
+/// Point-in-time compressed sparse rows for one direction of one relation.
+/// Numeric IDs are stable outside the projection. Internal indices are dense.
+pub struct Projection {
+    priv ids: Vec<u64>,
+    priv offsets: Vec<u32>,
+    priv targets: Vec<u32>,
+    priv stride: u64 = 0,
+}
+
+priv fn locate(ids: Vec<u64>, id: u64) -> Option<u64> {
+    if id < ids.len() && ids[id] == id { return .Some(id) }
+    let lo: u64 = 0
+    let hi = ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ids[mid] < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < ids.len() && ids[lo] == id { return .Some(lo) }
+    .None
+}
+
+pub fn Database.project(db: Database, label: str, dir: Direction) -> Projection
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.project_bounded(label, dir, std.u64.MAX)?
+}
+
+pub fn Database.project_bounded(db: Database, label: str, dir: Direction, max_bytes: u64) -> Projection
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if max_bytes < 4 { fail Error.TooLarge }
+    let remaining = max_bytes - 4
+    let prefix = relation(label, dir)?
+    let n = prefix.len()
+    let ids: Vec<u64> = []
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, _ =>
+        if k.len() != 9 { fault = .Some(.Corrupt) }
+        else if remaining < 12 || ids.len() == std.u32.MAX.to_u64() { fault = .Some(.TooLarge) }
+        else {
+            remaining -= 12
+            ids.push(std.bytes.load_u64_be(k, 1))
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    let offsets: Vec<u32> = Vec.with_capacity(ids.len() + 1)
+    let targets: Vec<u32> = []
+    // Prefix keys are already in (source, destination) order.
+    let _ = db.raw.scan_prefix_each_while(prefix, { k, _ =>
+        if k.len() != n + 16 { fault = .Some(.Corrupt) }
+        else if remaining < 4 || targets.len() == std.u32.MAX.to_u64() { fault = .Some(.TooLarge) }
+        else {
+            remaining -= 4
+            let from = std.bytes.load_u64_be(k, n)
+            let to = std.bytes.load_u64_be(k, n + 8)
+            while offsets.len() < ids.len() && ids[offsets.len()] <= from {
+                offsets.push(targets.len().to_u32())
+            }
+            if offsets.is_empty() || ids[offsets.len() - 1] != from { fault = .Some(.Corrupt) }
+            else if locate(ids, to) is .Some(dst) { targets.push(dst.to_u32()) }
+            else { fault = .Some(.Corrupt) }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    while offsets.len() <= ids.len() { offsets.push(targets.len().to_u32()) }
+    // Regular graphs may skip indirect loads of per-row offsets. Check all
+    // boundaries once during construction, including empty and trailing rows.
+    let stride: u64 = 0
+    if !ids.is_empty() && targets.len() % ids.len() == 0 {
+        stride = targets.len() / ids.len()
+        for i in 0..ids.len() {
+            if offsets[i].to_u64() != i * stride {
+                stride = 0
+                break
+            }
+        }
+    }
+    Projection { ids, offsets, targets, stride }
+}
+
+/// Logical array payload, excluding allocation slack and traversal scratch.
+pub fn Projection.bytes(p: Projection) -> u64 {
+    8 * p.ids.len() + 4 * (p.offsets.len() + p.targets.len())
+}
+
+/// Reuse scratch between queries, including across differently sized projections.
+/// A generation stamp avoids clearing one cell per vertex after each walk.
+pub struct Scratch {
+    priv marks: Vec<u16> = [],
+    priv epoch: u16 = 0,
+    priv queue: Vec<u32> = [],
+}
+
+pub fn Scratch.new() -> Scratch { Scratch {} }
+
+priv fn Scratch.begin(mut s: Scratch, size: u64) {
+    if s.marks.len() < size || s.epoch == std.u16.MAX {
+        s.marks = Vec.filled<u16>(size, 0)
+        s.epoch = 0
+    }
+    s.epoch += 1
+    s.queue.clear()
+}
+
+pub fn Projection.walk(p: Projection, mut scratch: Scratch, roots: [u64],
+    depth: u64, limit: u64) -> Walk fails { Error } {
+    let result = Walk { rows: Vec.with_capacity(std.num.min(128, std.num.min(limit, p.ids.len()))) }
+    p.walk_into(mut scratch, roots, depth, limit, mut result)?
+    result
+}
+
+/// Reuse the output buffer as well as the scratch marks. A successful call
+/// replaces all previous rows. The caller must discard results on error.
+pub fn Projection.walk_into(p: Projection, mut scratch: Scratch, roots: [u64],
+    depth: u64, limit: u64, mut result: Walk) fails { Error } {
+    if limit == 0 { fail Error.InvalidLimit }
+    scratch.begin(p.ids.len())
+    result.truncated = false
+    if p.dense() && limit <= 256 {
+        let cap = std.num.min(limit, p.ids.len())
+        if result.rows.len() < cap {
+            result.rows.reserve(cap - result.rows.len())
+            while result.rows.len() < cap { result.rows.push(Visit { id: 0, depth: 0 }) }
+        }
+        let written = p.dense_into(mut scratch, roots, depth, mut result.rows.slice_mut(0, cap))?
+        result.rows.truncate(written.visits)
+        result.truncated = written.truncated
+        return
+    }
+    result.rows.clear()
+    for id in roots {
+        let .Some(idx) = locate(p.ids, id) else { fail Error.MissingVertex }
+        if scratch.marks[idx] == scratch.epoch { continue }
+        if result.rows.len() == limit { fail Error.InvalidLimit }
+        scratch.marks[idx] = scratch.epoch
+        scratch.queue.push(idx.to_u32())
+        result.rows.push(Visit { id, depth: 0 })
+    }
+    let at: u64 = 0
+    while at < scratch.queue.len() {
+        let level = result.rows[at].depth
+        if level == depth { break }
+        let src = scratch.queue[at].to_u64()
+        let start = p.offsets[src].to_u64()
+        let end = p.offsets[src + 1].to_u64()
+        for i in start..end {
+            let dst = p.targets[i].to_u64()
+            if scratch.marks[dst] == scratch.epoch { continue }
+            if result.rows.len() == limit {
+                result.truncated = true
+                return
+            }
+            scratch.marks[dst] = scratch.epoch
+            scratch.queue.push(dst.to_u32())
+            result.rows.push(Visit { id: p.ids[dst], depth: level + 1 })
+        }
+        at += 1
+    }
+}
+
+// A sorted, unique ID sequence whose last ID is n-1 has no gaps.
+priv fn Projection.dense(p: Projection) -> bool {
+    !p.ids.is_empty() && p.ids[p.ids.len() - 1] == p.ids.len() - 1
+}
+
+@derive(Copy)
+pub struct WalkCount {
+    pub visits: u64,
+    pub truncated: bool,
+}
+
+/// Supply storage for up to out.len() visits. On success the prefix of
+/// length visits contains the complete result, including depths.
+pub fn Projection.walk_buffer(p: Projection, mut scratch: Scratch, roots: [u64],
+    depth: u64, mut out: [Visit]) -> WalkCount fails { Error } {
+    if out.len() == 0 { fail Error.InvalidLimit }
+    if !p.dense() {
+        let r = p.walk(mut scratch, roots, depth, out.len())?
+        for i in 0..r.rows.len() { out[i] = r.rows[i] }
+        return WalkCount { visits: r.rows.len(), truncated: r.truncated }
+    }
+    scratch.begin(p.ids.len())
+    p.dense_into(mut scratch, roots, depth, mut out)?
+}
+
+// With contiguous IDs the caller's result is already a complete BFS queue.
+priv fn Projection.dense_into(p: Projection, mut scratch: Scratch, roots: [u64],
+    depth: u64, mut out: [Visit]) -> WalkCount fails { Error } {
+    let epoch = scratch.epoch
+    let n: u64 = 0
+    for id in roots {
+        if id >= p.ids.len() { fail Error.MissingVertex }
+        if scratch.marks[id] == epoch { continue }
+        if n == out.len() { fail Error.InvalidLimit }
+        scratch.marks[id] = epoch
+        out[n] = Visit { id, depth: 0 }
+        n += 1
+    }
+    match p.stride {
+        1 => p.fixed_walk(mut scratch, 1, depth, n, mut out)
+        2 => p.fixed_walk(mut scratch, 2, depth, n, mut out)
+        3 => p.fixed_walk(mut scratch, 3, depth, n, mut out)
+        4 => p.fixed_walk(mut scratch, 4, depth, n, mut out)
+        _ => p.fixed_walk(mut scratch, 0, depth, n, mut out)
+    }
+}
+
+// Dispatch once per query. Inlining makes short fixed rows constant-width
+// loops. Irregular graphs retain their ordinary CSR offset lookups.
+@inline(always)
+priv fn Projection.fixed_walk(p: Projection, mut scratch: Scratch, stride: u64,
+    depth: u64, initial: u64, mut out: [Visit]) -> WalkCount {
+    let epoch = scratch.epoch
+    let n = initial
+    let at: u64 = 0
+    while at < n {
+        let cur = out[at]
+        if cur.depth == depth { break }
+        let start = if stride != 0 { cur.id * stride } else { p.offsets[cur.id].to_u64() }
+        let end = if stride != 0 { start + stride } else { p.offsets[cur.id + 1].to_u64() }
+        for target in p.targets.view_of()[start..end] {
+            let id = target.to_u64()
+            if scratch.marks[id] == epoch { continue }
+            if n == out.len() { return WalkCount { visits: n, truncated: true } }
+            scratch.marks[id] = epoch
+            out[n] = Visit { id, depth: cur.depth + 1 }
+            n += 1
+        }
+        at += 1
+    }
+    WalkCount { visits: n, truncated: false }
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "vein_abi"
+    caps: [.Fs]
+    ffi: Ffi {
+        symbols: ["vein_v1_*", "vein_v2_*", "vein_link_*"]
+        linux: Link { c_sources: ["session.c"], c_flags: ["-std=c11", "-pthread"], ld_flags: ["-pthread"] }
+    }
+    deps: [
+        Dep { name: "vein", caps: [.Fs] }
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
+    ]
+}

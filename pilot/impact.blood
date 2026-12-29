@@ -1,0 +1,32 @@
+namespace pilot
+
+/// Show distinct importers within three hops of any of the changed files.
+priv fn impact(path: str, files: [str]) needs { std.sys.Fs, std.sys.Stdio }
+    fails { vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.open(path)?
+    {
+        errdefer db.close_quiet()
+        let roots: Vec<u64> = []
+        for name in files {
+            let .Some(id) = db.resolve("RepoFile", name)? else {
+                std.sys.Stdio.eprintln("Unknown RepoFile: $name")
+                fail vein.Error.MissingVertex
+            }
+            roots.push(id)
+        }
+        let result = db.walk(roots, "Imports", .In, 3, 1000)?
+        let rings: Vec<u64> = [0, 0, 0, 0]
+        for row in result.rows {
+            rings[row.depth] += 1
+            if row.depth == 0 { continue }
+            let .Some(file) = db.vertex(row.id)? else { fail vein.Error.Corrupt }
+            std.sys.Stdio.write_out("${row.depth}  ${file.name}\n")?
+        }
+        std.sys.Stdio.write_out("changed=${rings[0]} direct=${rings[1]} depth2=${rings[2]} depth3=${rings[3]}\n")?
+        if result.truncated {
+            std.sys.Stdio.eprintln("Partial result at the 1000 vertex limit")
+            fail vein.Error.InvalidLimit
+        }
+    }
+    db.close()?
+}

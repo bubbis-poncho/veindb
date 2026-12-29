@@ -1,0 +1,76 @@
+{
+  "medians": {
+    "updates": 16,
+    "queries": 128,
+    "visits": 8384,
+    "changed_rows": 16,
+    "overlay_bytes": 102,
+    "commits_ns": 7330015,
+    "refresh_ns": 334947,
+    "rebuild_ns": 19234147,
+    "direct_ns": 46310734,
+    "projected_ns": 306158
+  },
+  "trials": [
+    {
+      "updates": 16,
+      "queries": 128,
+      "visits": 8384,
+      "changed_rows": 16,
+      "overlay_bytes": 102,
+      "commits_ns": 7473605,
+      "refresh_ns": 324339,
+      "rebuild_ns": 18931733,
+      "direct_ns": 46310734,
+      "projected_ns": 306158
+    },
+    {
+      "updates": 16,
+      "queries": 128,
+      "visits": 8384,
+      "changed_rows": 16,
+      "overlay_bytes": 102,
+      "commits_ns": 7401189,
+      "refresh_ns": 334947,
+      "rebuild_ns": 19389853,
+      "direct_ns": 46864655,
+      "projected_ns": 308765
+    },
+    {
+      "updates": 16,
+      "queries": 128,
+      "visits": 8384,
+      "changed_rows": 16,
+      "overlay_bytes": 102,
+      "commits_ns": 7235545,
+      "refresh_ns": 327079,
+      "rebuild_ns": 18889843,
+      "direct_ns": 46207456,
+      "projected_ns": 305086
+    },
+    {
+      "updates": 16,
+      "queries": 128,
+      "visits": 8384,
+      "changed_rows": 16,
+      "overlay_bytes": 102,
+      "commits_ns": 7227320,
+      "refresh_ns": 348861,
+      "rebuild_ns": 19234147,
+      "direct_ns": 46216019,
+      "projected_ns": 302920
+    },
+    {
+      "updates": 16,
+      "queries": 128,
+      "visits": 8384,
+      "changed_rows": 16,
+      "overlay_bytes": 102,
+      "commits_ns": 7330015,
+      "refresh_ns": 362479,
+      "rebuild_ns": 19951339,
+      "direct_ns": 47419170,
+      "projected_ns": 326838
+    }
+  ]
+}

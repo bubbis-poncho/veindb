@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Sample the public pilot, preserving every observation, including misses."""
+from pathlib import Path
+import argparse, hashlib, json, os, platform, runpy, statistics, subprocess, tempfile
+ROOT=Path(__file__).resolve().parents[1]
+parser=argparse.ArgumentParser()
+parser.add_argument('binary', type=Path)
+parser.add_argument('--rounds',type=int,default=6)
+parser.add_argument('--proof',action='store_true')
+args=parser.parse_args()
+binary=args.binary.resolve(strict=True)
+if not __debug__ or args.rounds<1:
+    raise SystemExit('Run with assertions enabled and at least one round')
+proof=runpy.run_path(str(ROOT/'scripts/durable'))
+proof['command'].__globals__['binary']=binary
+report=dict(platform=platform.platform(),cpu=next(line.split(':',1)[1].strip() for line in Path('/proc/cpuinfo').read_text().splitlines() if line.startswith('model name')),filesystem=subprocess.check_output(['stat','-f','-c','%T',ROOT],text=True).strip(),binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),trials=[])
+def numbers(raw):
+    return {k:int(v) for token in raw.split() if '=' in token for k,v in [token.split('=',1)]}
+def invoke(*cmd):
+    return subprocess.check_output([binary,*cmd],text=True,timeout=60)
+def sample(path):
+    with subprocess.Popen([binary,'idle',path],stdout=subprocess.PIPE,stdin=subprocess.PIPE) as p:
+        assert p.stdout.readline()==b'ready\n'
+        rss=int(Path(f'/proc/{p.pid}/status').read_text().split('VmRSS:')[1].split()[0])
+        p.communicate(b'x',timeout=15)
+        assert p.returncode==0
+        return rss
+with tempfile.TemporaryDirectory(dir=ROOT,prefix='.v2-trials-') as tmp:
+    root=Path(tmp)
+    if args.proof:
+        proof['parser_controls']()
+        report['trace']=proof['traced']('blood',root/'trace')
+        report['recovery']=proof['interrupt']('blood',root/'interrupted')
+    for i in range(args.rounds):
+        pt=root/f'point{i}'
+        point=numbers(invoke('metrics',pt))
+        point['idle_rss_kib']=sample(pt)
+        assert (point['sum'],point['count'])==(1571328,1024)
+        assert json.loads(invoke('read',pt,'SELECT SUM(value) AS total FROM Item AS OF measured'))['rows']==[[1571328]]
+        graph=numbers(invoke('measure',root/f'graph{i}'))
+        assert [graph[k] for k in ('vertices','edges','queries','visits')]==[4096,12288,128,8233]
+        durable=proof['result'](invoke('durable',root/f'write{i}'),True)
+        assert durable['revision']==3003
+        report['trials'].append(dict(point=point,graph=graph,durable=durable))
+    raw=invoke('snapshots',root/'snapshots')
+    samples=json.loads(raw.splitlines()[-1])
+    assert len(samples)==numbers(raw)['verified']==128 and min(samples)>0
+    report['snapshots']=dict(latency_ns=samples,reserve_ns=numbers(raw)['reserve_ns'])
+report['medians']={c:{k:statistics.median(t[c][k] for t in report['trials']) for k,v in report['trials'][0][c].items() if isinstance(v,(float,int))} for c in ('graph','durable','point')}
+print(json.dumps(report,indent=2))

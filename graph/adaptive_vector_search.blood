@@ -1,0 +1,201 @@
+namespace vein
+
+pub struct VectorResult {
+    pub hits: Vec<SearchHit>,
+    /// Representation at the start of this query. stats.plan applies to the next call.
+    pub used: VectorPlan,
+    pub stats: VectorStats,
+    pub sampled: bool,
+    pub compared: u64,
+    pub point_reads: u64,
+}
+
+priv struct VectorTrial {
+    unit: Vec<f64>,
+    width: u64,
+    sample: bool,
+    allowed: Set<u64> = Set.new(),
+    approximate: Vec<SearchHit> = [],
+    exact: Vec<SearchHit> = [],
+    comparisons: u64 = 0,
+    point_reads: u64 = 0,
+    error: f64 = 0.0,
+}
+
+priv fn eligible_vector(query: SearchQuery, trial: VectorTrial, id: u64) -> bool {
+    query.ids.is_none() || trial.allowed.contains(id)
+}
+
+priv fn exact_cosine(unit: [f64], query: Vec<f64>) -> f64 {
+    let score: f64 = 0.0
+    for i in 0..query.len() { score += unit[i] * query[i] }
+    std.num.clamp<f64>(score, -1.0, 1.0)
+}
+
+priv fn quantized_cosine(buffer: VectorBuffer, row: u64, query: Vec<f64>) -> f64 {
+    let score: f64 = 0.0
+    let start = row * query.len()
+    let gain = buffer.gains[row]
+    for i in 0..query.len() {
+        let x = (buffer.packed[start + i].to_f64() - 128.0) * gain
+        score += x * query[i]
+    }
+    std.num.clamp<f64>(score, -1.0, 1.0)
+}
+
+priv fn exact_result(mut hits: Vec<SearchHit>, query: SearchQuery, id: u64, score: f64) {
+    if score < query.min_cosine || (query.strict_cosine && score == query.min_cosine) { return }
+    top_hit(mut hits, SearchHit { id, score, cosine: score, lexical: 0.0 }, query.limit)
+}
+
+// Store exact scores from sampled comparisons alongside the approximate
+// ordering to avoid a second lookup when reranking the sampled shortlist.
+priv fn consider_packed(mut trial: VectorTrial, id: u64, approximate: f64, exact: f64) {
+    if trial.sample {
+        let error = (approximate - exact).abs()
+        if error > trial.error { trial.error = error }
+    }
+    top_hit(mut trial.approximate, SearchHit { id, score: approximate, cosine: exact, lexical: 0.0 }, trial.width)
+}
+
+priv fn consider_exact(mut trial: VectorTrial, query: SearchQuery, id: u64, unit: [f64]) {
+    if !eligible_vector(query, trial, id) { return }
+    trial.comparisons += 1
+    let score = exact_cosine(unit, trial.unit)
+    exact_result(mut trial.exact, query, id, score)
+    if trial.sample {
+        let node = VectorNode { slot: 0 }
+        pack_vector(mut node, unit.to_vec())
+        let packed = cosine(node, trial.unit)
+        consider_packed(mut trial, id, packed, score)
+    }
+}
+
+priv fn point_cosine(mut db: Database, cache: AdaptiveVectors, id: u64, unit: Vec<f64>) -> f64
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(bytes) = db.raw.get(vertex_key(id))? else { fail Error.Corrupt }
+    if bytes.len() > cache.policy.max_record_bytes { fail Error.TooLarge }
+    let .Some(vector) = adaptive_unit(cache.options, id, bytes)? else { fail Error.Corrupt }
+    exact_cosine(vector, unit)
+}
+
+priv fn vector_trial(mut db: Database, cache: AdaptiveVectors, query: SearchQuery, mut trial: VectorTrial)
+    -> Vec<SearchHit> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let plan = cache.measurements.plan
+    let dims = cache.options.dimensions
+    if plan == .Streaming {
+        scan_units(db, cache.options, cache.policy, { id, unit =>
+            consider_exact(mut trial, query, id, unit)
+            true
+        })?
+    } else {
+        for row in 0..cache.buffer.ids.len() {
+            let id = cache.buffer.ids[row]
+            if plan == .Flat {
+                consider_exact(mut trial, query, id, cache.buffer.flat.view_of()[row * dims..(row + 1) * dims])
+            } else if eligible_vector(query, trial, id) {
+                trial.comparisons += 1
+                let score = quantized_cosine(cache.buffer, row, trial.unit)
+                let exact: f64 = 0.0
+                if trial.sample {
+                    exact = point_cosine(mut db, cache, id, trial.unit)?
+                    trial.point_reads += 1
+                    exact_result(mut trial.exact, query, id, exact)
+                }
+                consider_packed(mut trial, id, score, exact)
+            }
+        }
+    }
+    let reranked: Vec<SearchHit> = []
+    for hit in trial.approximate {
+        let score = hit.cosine
+        if !trial.sample {
+            score = point_cosine(mut db, cache, hit.id, trial.unit)?
+            trial.point_reads += 1
+        }
+        exact_result(mut reranked, query, hit.id, score)
+    }
+    reranked
+}
+
+priv fn sample_quality(mut stats: VectorStats, trial: VectorTrial, ranked: Vec<SearchHit>) {
+    if trial.error > stats.peak_error { stats.peak_error = trial.error }
+    if trial.exact.is_empty() { return }
+    let found: Set<u64> = Set.new()
+    for hit in ranked { let _ = found.insert(hit.id) }
+    let matches: u64 = 0
+    for hit in trial.exact { if found.contains(hit.id) { matches += 1 } }
+    let recall = matches.to_f64() / trial.exact.len().to_f64()
+    if recall < stats.worst_recall { stats.worst_recall = recall }
+    stats.samples += 1
+    if stats.comparisons > std.u64.MAX - trial.comparisons { stats.comparisons = std.u64.MAX }
+    else { stats.comparisons += trial.comparisons }
+}
+
+priv fn compress_vectors(db: Database, cache: AdaptiveVectors) -> VectorBuffer
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let buffer = VectorBuffer {}
+    if cache.measurements.plan == .Flat {
+        let width = cache.options.dimensions
+        for i in 0..cache.buffer.ids.len() {
+            let unit = cache.buffer.flat.view_of()[i * width..(i + 1) * width].to_vec()
+            store_packed(mut buffer, cache.buffer.ids[i], unit)
+        }
+    } else {
+        scan_units(db, cache.options, cache.policy, { id, unit =>
+            if buffer.ids.len() == cache.measurements.rows { return false }
+            store_packed(mut buffer, id, unit)
+            true
+        })?
+    }
+    if buffer.ids.len() != cache.measurements.rows { fail Error.Corrupt }
+    buffer
+}
+
+/// Warming queries and audits return the exhaustive answer. Other packed
+/// queries recompute cosine and apply thresholds only after candidate selection.
+pub fn Database.adaptive_search(mut db: Database, mut cache: AdaptiveVectors, query: SearchQuery)
+    -> VectorResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    require_vectors(mut db, cache)?
+    check_search_limits(query)?
+    let policy = cache.policy
+    if !query.text.is_empty() || query.ef != 0 || query.vector.len() != cache.options.dimensions {
+        fail Error.InvalidRecord
+    }
+    if query.limit > policy.max_candidates { fail Error.InvalidLimit }
+    let stats = cache.measurements.clone()
+    let used = stats.plan
+    if stats.queries == std.u64.MAX { fail Error.TooLarge }
+    stats.queries += 1
+    let sample = stats.decision == .Sampling ||
+        (stats.decision == .Accepted && stats.queries % policy.audit_every == 0)
+    let extra = std.num.min(policy.max_candidates - query.limit, policy.extra_candidates)
+    let trial = VectorTrial { unit: unit_vector(query.vector)?, width: query.limit + extra, sample }
+    if query.ids is .Some(ids) {
+        if ids.len() > policy.max_examined { fail Error.TooLarge }
+        for id in ids { let _ = trial.allowed.insert(id) }
+    }
+    let ranked = vector_trial(mut db, cache, query, mut trial)?
+    if sample {
+        sample_quality(mut stats, trial, ranked)
+        if stats.worst_recall < policy.min_recall || stats.peak_error > policy.max_error {
+            if used == .Packed {
+                let fresh = db.adaptive_vectors(cache.options, policy)?
+                stats.plan = fresh.measurements.plan
+                stats.bytes = fresh.measurements.bytes
+                cache.buffer = move fresh.buffer
+            }
+            stats.decision = .Rejected
+        } else if used != .Packed && stats.samples >= policy.min_samples &&
+            stats.comparisons >= policy.min_comparisons {
+            let packed = compress_vectors(db, cache)?
+            cache.buffer = move packed
+            stats.plan = .Packed
+            stats.bytes = stats.packed_bytes
+            stats.decision = .Accepted
+        }
+    }
+    cache.measurements = stats.clone()
+    let hits = if used == .Packed && !sample { move ranked } else { move trial.exact }
+    VectorResult { hits, used, stats, sampled: sample, compared: trial.comparisons, point_reads: trial.point_reads }
+}

@@ -1,0 +1,47 @@
+namespace vein
+
+/// Reserve a bounded extent at the end of the current WAL. The KV writer
+/// tracks its append offset independently. Its recovery scanner treats an
+/// all-zero suffix as unused tail and refuses any interior gap.
+pub fn Database.reserve_writes(mut db: Database, bytes: u64)
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    if bytes == 0 || bytes > 8388608 { fail Error.InvalidLimit }
+    if db.raw.is_poisoned() { fail kv.Error.Poisoned }
+    let id = db.raw.stats().wal_id
+    if db.reserved_log == id { fail Error.AlreadyExists }
+    let path = db.raw.active_wal_path()
+    let before = std.sys.Fs.stat(path)?
+    if !(before.kind is .File) || before.nlink != 1 { fail Error.Corrupt }
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    {
+        errdefer { let _ = try std.sys.Fs.close(move fd) }
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) || st.nlink != 1 || st.len != before.len ||
+            st.file_id() != before.file_id() || st.len < kv.internal.WAL_SEG_HEADER_LEN { fail Error.Corrupt }
+        if st.len > std.u64.MAX - bytes { fail Error.TooLarge }
+        let zeros = Vec.filled<u8>(std.num.min(bytes, 65536), 0)
+        let at: u64 = 0
+        while at < bytes {
+            let n = std.num.min(zeros.len(), bytes - at)
+            if std.sys.Fs.write_at(fd, st.len + at, zeros.view_of()[0..n])? != n {
+                fail kv.Error.Io
+            }
+            at += n
+        }
+        // Persist allocation, length and the entire previous prefix first.
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+    db.reserved_log = id
+}
+
+// On Linux Ordered maps to fdatasync, which includes any metadata needed
+// to recover the data. Keep full fsync for other targets and ordinary handles.
+priv fn publish_batch(mut db: Database, batch: kv.WriteBatch)
+    needs { std.sys.Fs } fails { kv.Error } {
+    if std.os.target() is .Linux && db.reserved_log != 0 && db.reserved_log == db.raw.stats().wal_id {
+        db.raw.write_batch_with(batch, .Ordered)?
+    } else {
+        db.raw.write_batch(batch)?
+    }
+}

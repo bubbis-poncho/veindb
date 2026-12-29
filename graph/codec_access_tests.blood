@@ -1,0 +1,43 @@
+namespace vein
+
+test "field access works before and after a flush for both record formats" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-fields")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("db")?
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            let v = Vertex { id: 8, kind: "Metric", props: r#"{"x":18446744073709551615,"y":null}"# }
+            db.raw.put(vertex_key(8), std.json.encode(v))?
+            assert db.field_json(8, "x")? == .Some("18446744073709551615")
+            db.raw.put(vertex_key(8), encode_vertex(v)?)?
+            assert db.field_json(8, "y")? == .Some("null")
+            assert db.field_json(8, "z")?.is_none()
+            assert db.field_json(9, "x")?.is_none()
+            db.flush()?
+        }
+        db.close()?
+        let after = Database.open(path)?
+        {
+            errdefer after.close_quiet()
+            let .Some(value) = after.field(8, "x", .Unsigned)? else { fail Error.InvalidRecord }
+            let .Unsigned(n) = value else { fail Error.InvalidRecord }
+            assert n == std.u64.MAX
+        }
+        after.close()?
+    }
+}
+
+test "out of range directory entries fail before slicing even with a recomputed checksum" {
+    let v = Vertex { id: 1, kind: "Q", props: r#"{"a":1}"# }
+    let offsets: Vec<u64> = [16, 20, 25, 29, 33]
+    for at in offsets {
+        let bytes = encode_ev02(v)?
+        let end = bytes.len() - 8
+        bytes.put_u32_be(at, std.u32.MAX)
+        let sum = std.hash.xxh64(bytes.view_of()[0..end], 0)
+        bytes.put_u64_be(end, sum)
+        assert (try vertex_field_json(bytes, 1, "a")).is_err()
+    }
+}

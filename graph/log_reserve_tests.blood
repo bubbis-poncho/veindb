@@ -1,0 +1,96 @@
+namespace vein
+
+test "reserved log replays commits and a durable named snapshot across a crash" {
+    for seed in 0..32 {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } {
+                let db = Database.create("/hot")?
+                {
+                    errdefer db.close_quiet()
+                    db.reserve_writes(8192)?
+                    db.commit(Batch { vertices: [product(1,"a",11,true)] })?
+                    db.name_snapshot("before")?
+                    db.commit(Batch { vertices: [product(1,"a",22,true)] })?
+                    std.sim.Disk.crash(seed)
+                }
+                db.close_quiet()
+            }
+            provide { std.sys.SimFs } {
+                let db = Database.open("/hot")?
+                defer db.close_quiet()
+                assert db.vertex(1)? == .Some(product(1,"a",22,true))
+                assert db.view("before")?.vertex(1) == .Some(product(1,"a",11,true))
+                assert db.verify()?.vertices == 1
+            }
+        }
+    }
+}
+
+test "reservation limits, exact replay beyond the extent and log rotation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("reserve")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            let failed0: Option<()> = try db.reserve_writes(0)
+            assert failed0.is_none()
+            let failed1: Option<()> = try db.reserve_writes(8388609)
+            assert failed1.is_none()
+            db.reserve_writes(128)?
+            let failed2: Option<()> = try db.reserve_writes(128)
+            assert failed2.is_none()
+            for id in 0..15 { db.commit(Batch { vertices: [product(id,"$id",id.to_i64(),true)] })? }
+            db.flush()?
+            db.reserve_writes(65536)?
+            db.name_snapshot("final")?
+        }
+        db.close()?
+        let reopened = Database.open(path)?
+        defer reopened.close_quiet()
+        assert reopened.verify()?.vertices == 15
+        assert reopened.raw.stats().wal_torn_bytes == 0
+        assert reopened.view("final")?.vertex(7) == .Some(product(7,"7",7,true))
+    }
+}
+
+test "failed extent setup leaves the last acknowledged state readable" {
+    let writes: u64 = 0
+    let syncs: u64 = 0
+    // WitnessDisk arms operation-relative ordinals after setup. Step zero
+    // is a clean control. The extent spans two writes before its sync.
+    for step in 0..13 {
+        provide { WitnessDisk } {
+            provide { std.sys.SimFs } {
+                let db = Database.create("/hot")?
+                {
+                    errdefer db.close_quiet()
+                    db.commit(Batch { vertices: [named(1,"saved")] })?
+                    std.sim.Disk.faults(std.sim.SimFsFaults {
+                        eio_at: step, space: 0, drop_dirty_on_sync_eio: true,
+                    })
+                    let attempt: Option<()> = try db.reserve_writes(131072)
+                    let report = FaultLog.report()
+                    if step == 0 { assert attempt.is_some() && report.eio == 0 }
+                    if report.eio > 0 {
+                        assert attempt.is_none()
+                        writes += report.write_errors
+                        syncs += report.sync_errors
+                    }
+                    std.sim.Disk.crash(step)
+                }
+                db.close_quiet()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            }
+            provide { std.sys.SimFs } {
+                let db = Database.open("/hot")?
+                defer db.close_quiet()
+                assert db.vertex(1)? == .Some(named(1,"saved"))
+                assert db.revision()? == 2
+                assert db.verify()?.vertices == 1
+            }
+        }
+    }
+    assert writes >= 2 && syncs > 0
+}

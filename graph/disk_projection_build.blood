@@ -1,0 +1,131 @@
+namespace vein
+
+priv struct DiskCursor {
+    start: std.bytes.Bytes,
+    end: std.bytes.Bytes,
+    offset: u64,
+    edge: bool,
+}
+
+priv fn vertex_cursor() -> DiskCursor {
+    let start = std.bytes.Bytes.new()
+    start.push_str("V")
+    let end = std.bytes.Bytes.new()
+    end.push_str("W")
+    DiskCursor { start, end, offset: 1, edge: false }
+}
+
+@derive(Copy)
+priv struct DiskKey { id: u64, target: u64 }
+
+// Do not hold a source cursor while reading target membership or writing a
+// batch. Keep only the IDs, plus the key just past the last scanned record.
+priv fn disk_key_page(raw: kv.KvDb, mut cursor: DiskCursor)
+    -> Vec<DiskKey> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let page: Vec<DiskKey> = []
+    let next = std.bytes.Bytes.new()
+    let bad = false
+    let edge = cursor.edge
+    let offset = cursor.offset
+    let size = offset + (if edge { 16 } else { 8 })
+    let _ = raw.scan_each_while(.Some(cursor.start.view_of()), .Some(cursor.end.view_of()), { k, _ =>
+        if k.len() != size { bad = true }
+        else {
+            let id = std.bytes.load_u64_be(k, offset)
+            let target = if edge { std.bytes.load_u64_be(k, offset + 8) } else { 0 }
+            page.push(DiskKey { id, target })
+            if page.len() == DISK_SCAN_ROWS {
+                next.push_bytes(k)
+                next.push_byte(0)
+            }
+        }
+        !bad && page.len() < DISK_SCAN_ROWS
+    })?
+    if bad { fail Error.Corrupt }
+    cursor.start = move next
+    page
+}
+
+priv struct DiskRow {
+    id: u64,
+    degree: u64 = 0,
+    chunk: u64 = 0,
+    packed: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn disk_pack(mut row: DiskRow, mut batch: kv.WriteBatch, mut header: DiskHeader) {
+    if row.packed.is_empty() { return }
+    let key = disk_chunk_key(row.id, row.chunk)
+    let sum = disk_checksum(key, row.packed)
+    row.packed.push_u64_be(sum)
+    batch.put(key, row.packed)
+    row.packed.clear()
+    row.chunk += 1
+    header.chunks += 1
+}
+
+priv fn disk_finish_row(mut row: DiskRow, mut batch: kv.WriteBatch, mut header: DiskHeader) {
+    if row.degree == 0 { return }
+    disk_pack(mut row, mut batch, mut header)
+    disk_degree_entry(mut batch, row.id, row.degree)
+}
+
+priv fn disk_build_vertices(source: kv.KvDb, mut raw: kv.KvDb, mut header: DiskHeader)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let cursor = vertex_cursor()
+    loop {
+        let page = disk_key_page(source, mut cursor)?
+        let batch = kv.WriteBatch.new()
+        for item in page { disk_degree_entry(mut batch, item.id, 0) }
+        if batch.len() > 0 { raw.write_batch(batch)? }
+        header.vertices += page.len()
+        if page.len() < DISK_SCAN_ROWS { break }
+    }
+}
+
+priv fn disk_build_edges(source: kv.KvDb, mut raw: kv.KvDb, mut header: DiskHeader, prefix: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let cursor = DiskCursor { start: prefix.clone(), end: prefix_end(prefix)?, offset: prefix.len(), edge: true }
+    let row = DiskRow { id: 0 }
+    loop {
+        let page = disk_key_page(source, mut cursor)?
+        let batch = kv.WriteBatch.new()
+        for item in page {
+            if row.degree == 0 || item.id != row.id {
+                disk_finish_row(mut row, mut batch, mut header)
+                if !raw.contains(vertex_key(item.id))? { fail Error.Corrupt }
+                row = DiskRow { id: item.id }
+            }
+            if !raw.contains(vertex_key(item.target))? { fail Error.Corrupt }
+            row.packed.push_u64_be(item.target)
+            row.degree += 1
+            header.edges += 1
+            if row.packed.len() == 8 * DISK_TARGETS { disk_pack(mut row, mut batch, mut header) }
+        }
+        let done = page.len() < DISK_SCAN_ROWS
+        if done { disk_finish_row(mut row, mut batch, mut header) }
+        if batch.len() > 0 { raw.write_batch(batch)? }
+        if done { break }
+    }
+}
+
+/// Create a new standalone directory. The completion record is the last
+/// stable write. No retry ever appends to an existing or partial build.
+pub fn Database.project_disk(mut db: Database, path: str, label: str, dir: Direction)
+    -> DiskProjection needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    let prefix = relation(label, dir)?
+    let header = DiskHeader { label: label.clone(), incoming: dir == .In, revision: db.revision()? }
+    std.sys.Fs.create_dir(path) catch { e => {
+        if e.kind is .Exists { fail Error.AlreadyExists }
+        fail e
+    } }
+    let parent = std.path.parent(path) ?? "."
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
+    let raw = kv.KvDb.open_with(path, config())?
+    errdefer raw.close_quiet()
+    disk_build_vertices(db.raw, mut raw, mut header)?
+    disk_build_edges(db.raw, mut raw, mut header, prefix)?
+    raw.flush()?
+    raw.put(b"!", disk_marker(header))?
+    DiskProjection { raw: move raw, header }
+}

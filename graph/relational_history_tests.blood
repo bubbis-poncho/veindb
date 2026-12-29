@@ -1,0 +1,142 @@
+namespace vein
+
+test "historical SUM matches the paired reader workload after close and mapped reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-historical-sum")?
+        defer tmp.close_quiet()
+        let path = tmp.join("items")?
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            let batch = Batch {}
+            for id in 0..1024 {
+                batch.vertices.push(Vertex { id, kind: "Item", props: "{\"value\":${id * 3}}" })
+            }
+            db.commit(batch)?
+            db.flush()?
+            db.name_snapshot("measured")?
+            db.commit(Batch { vertices: [Vertex { id: 3, kind: "Item", props: r#"{"value":10000}"# }] })?
+        }
+        db.close()?
+        let fresh = Database.open_mapped(path)?
+        defer fresh.close_quiet()
+        let budget = QueryBudget {}
+        let sql = "SELECT SUM(value) AS total FROM Item AS OF measured"
+        let old = fresh.read(sql, [], budget)?
+        assert old.json()? == r#"{"columns":["total"],"rows":[[1571328]]}"#
+        assert old.stats.examined == 1024 && old.stats.matched == 1024 && old.stats.returned == 1
+        let live = fresh.read("SELECT SUM(value) AS total FROM Item", [], budget)?
+        assert live.rows == [[.Int(1581319)]]
+        assert (try Select.prepare(sql)).is_err()
+    }
+}
+
+test "historical groups respect named snapshots, branch deltas, valid time and retention" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-historical-groups")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Item", props: r#"{"grp":"A","p":2,"lo":-1,"hi":5}"# },
+            Vertex { id: 2, kind: "Item", props: r#"{"grp":"A","p":null,"lo":-1,"hi":1}"# },
+            Vertex { id: 3, kind: "Item", props: r#"{"grp":"B","p":8,"lo":1,"hi":3}"# },
+        ] })?
+        let base = db.revision()?
+        db.name_snapshot("prior")?
+        db.branch("proposal", "prior")?
+        db.edit_branch("proposal", Batch { vertices: [
+            Vertex { id: 1, kind: "Item", props: r#"{"grp":"A","p":11,"lo":-1,"hi":5}"# },
+        ] })?
+        db.remove(1, .Restrict)?
+        let budget = QueryBudget {}
+        let grouped = "SELECT grp,COUNT(*),COUNT(p),SUM(p) AS n,MIN(p),MAX(p) FROM Item WHERE id>=? GROUP BY grp ORDER BY n DESC LIMIT 1 VALID AT ? USING (lo,hi) AS OF ?;"
+        let first = db.read(grouped, [.UInt(1),.Int(0),.Text("prior")], budget)?
+        assert first.rows == [[.Text("A"),.UInt(2),.UInt(1),.Int(2),.UInt(2),.UInt(2)]]
+        let later = db.read(grouped, [.UInt(1),.Int(1),.Text("prior")], budget)?
+        assert later.rows[0][0] == .Text("B") && later.rows[0][3] == .Int(8)
+        let branch = db.read(grouped, [.UInt(1),.Int(1),.Text("proposal")], budget)?
+        assert branch.rows[0][0] == .Text("A") && branch.rows[0][3] == .Int(11)
+        let sql = "SELECT SUM(p) FROM Item AS OF REVISION ?"
+        assert db.read(sql, [.UInt(base)], budget)?.rows == [[.Int(10)]]
+        let view = db.view("prior")?
+        let head = db.revision()?
+        db.drop_reference("prior")?
+        db.drop_reference("proposal")?
+        db.retain_from(head)?
+        let expired: Option<QueryResult> = try db.read(sql, [.UInt(base)], budget)
+        assert expired.is_none()
+        assert db.read(sql, [.UInt(head)], budget)?.rows == [[.Int(8)]]
+        assert view.select(Select.prepare("SELECT SUM(p) FROM Item")?, budget)?.rows == [[.Int(10)]]
+    }
+}
+
+test "historical joins, subqueries and windows use one view and cumulative scan limits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-historical-join")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Product", name: "before" },
+            Vertex { id: 2, kind: "Order", props: r#"{"sku":1,"qty":2}"# },
+            Vertex { id: 3, kind: "Order", props: r#"{"sku":1,"qty":4}"# },
+            Vertex { id: 4, kind: "Sale", props: r#"{"sku":1,"active":true}"# },
+        ] })?
+        db.name_snapshot("prior")?
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Product", name: "after" },
+            Vertex { id: 2, kind: "Order", props: r#"{"sku":1,"qty":9}"# },
+            Vertex { id: 4, kind: "Sale", props: r#"{"sku":1,"active":false}"# },
+        ] })?
+        let sql = "SELECT Product.name, SUM(Order.qty) AS n FROM Order JOIN Product ON Order.sku=Product.id WHERE Order.qty>? AND Product.id IN (SELECT sku FROM Sale WHERE active=?) GROUP BY Product.name AS OF ?"
+        let args: Vec<SqlValue> = [.UInt(1),.Bool(true),.Text("prior")]
+        let before = db.backup()?
+        let result = db.read(sql, args, QueryBudget { max_examined: 12 })?
+        assert result.stats.examined == 12 && result.stats.matched == 2 && result.stats.plan == .Scan
+        assert result.rows == [[.Text("before"), .Int(6)]]
+        let ranked = db.read("SELECT id, ROW_NUMBER() OVER (ORDER BY qty DESC) AS pos FROM Order ORDER BY pos AS OF prior", [], QueryBudget {})?
+        assert ranked.rows == [[.UInt(3),.UInt(1)],[.UInt(2),.UInt(2)]]
+        for cap in [QueryBudget { max_examined: 11 }, QueryBudget { max_buffered_rows: 1 }, QueryBudget { max_bytes: 32 }] {
+            let refused: Option<QueryResult> = try db.read(sql, args, cap)
+            assert refused.is_none()
+        }
+        assert db.backup()? == before
+    }
+}
+
+test "historical aggregates preserve empty results, overflow errors and strict binding" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-historical-invalid")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Item", props: r#"{"p":9223372036854775807}"# },
+            Vertex { id: 2, kind: "Item", props: r#"{"p":1}"# },
+        ] })?
+        db.name_snapshot("prior")?
+        db.remove(1, .Restrict)?
+        let budget = QueryBudget {}
+        let empty = db.read("SELECT COUNT(*),SUM(p),MIN(p),MAX(p) FROM Item WHERE id>2 AS OF prior", [], budget)?
+        assert empty.rows == [[.UInt(0),.Null,.Null,.Null]]
+        let bad: Vec<str> = [
+            "SELECT SUM(p) FROM Item AS OF prior",
+            "SELECT COUNT(*) FROM Item AS OF unknown",
+            "SELECT COUNT(*) FROM Item AS OF prior; SELECT id FROM Item",
+            "SELECT COUNT(*) FROM Item AS OF prior AS OF prior",
+            "SELECT COUNT(*) FROM Item AS OF REVISION 0",
+            "SELECT COUNT(*) FROM Item AS OF ?",
+            "SELECT COUNT(*) FROM Item WHERE id IN (SELECT id FROM Item AS OF prior)",
+        ]
+        for sql in bad {
+            let refused: Option<QueryResult> = try db.read(sql, [], budget)
+            assert refused.is_none()
+        }
+        let query = "SELECT COUNT(*) FROM Item WHERE id=? AS OF ?"
+        let missing: Option<QueryResult> = try db.read(query, [.Text("prior")], budget)
+        let extra: Option<QueryResult> = try db.read(query, [.UInt(1),.UInt(1),.Text("prior")], budget)
+        let wrong: Option<QueryResult> = try db.read(query, [.UInt(1),.UInt(2)], budget)
+        assert missing.is_none() && extra.is_none() && wrong.is_none()
+    }
+}

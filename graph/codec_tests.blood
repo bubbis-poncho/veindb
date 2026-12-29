@@ -1,0 +1,32 @@
+namespace vein
+
+test "codec field lookup preserves exact values and object spelling" {
+    let v = Vertex {
+        id: std.u64.MAX, kind: "Mätning", name: "雪",
+        props: r#" { "b": [ 4, {"a":1} ], "\u0061": 42.31e-2, "":null, "雪": "✓" } "#,
+    }
+    let bytes = encode_vertex(v)?
+    assert unpack_vertex(bytes, v.id)? == v
+    assert vertex_field_json(bytes, v.id, "雪")? == .Some(r#""✓""#)
+    assert vertex_field_json(bytes, v.id, "a")? == .Some("42.31e-2")
+    assert vertex_field_json(bytes, v.id, "b")? == .Some(r#"[ 4, {"a":1} ]"#)
+    assert vertex_field_json(bytes, v.id, "")? == .Some("null")
+    assert vertex_field_json(bytes, v.id, "missing")?.is_none()
+    assert vertex_field_json(std.json.encode(v), v.id, "a")? == .Some("42.31e-2")
+}
+
+test "codec rejects bad lengths, truncations, altered bytes, wrong IDs and duplicate fields" {
+    let v = Vertex { id: 33, kind: "Thing", props: r#"{"x":0}"# }
+    let bytes = encode_vertex(v)?
+    for i in 0..bytes.len() {
+        assert (try unpack_vertex(bytes.view_of()[0..i], 33)).is_err()
+        let damaged = bytes.clone()
+        damaged[i] = damaged[i] ^ 1
+        assert (try vertex_field_json(damaged, 33, "x")).is_err()
+    }
+    assert (try unpack_vertex(bytes, 34)).is_err()
+    v.props = r#"{"a":1,"\u0061":2}"#
+    assert (try encode_vertex(v)).is_err()
+    v.props = "{}[]"
+    assert (try encode_vertex(v)).is_err()
+}

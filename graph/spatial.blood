@@ -1,0 +1,155 @@
+namespace vein
+
+/// Axis-aligned planar coordinates. Both boundaries are inclusive.
+@derive(Copy, std.Json)
+pub struct Box2D {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+}
+
+@derive(Copy)
+priv struct SpatialEntry { id: u64, bounds: Box2D }
+
+pub struct SpatialIndex {
+    priv instance: u64,
+    priv generation: u64,
+    priv source: Index = Index { name: "", kind: "", fields: [] },
+    priv overlay: Map<u64, Option<SpatialEntry>> = Map.new(),
+    priv rows: Vec<SpatialEntry> = [],
+    priv levels: Vec<Vec<Box2D>> = [],
+}
+
+pub fn SpatialIndex.revision(index: SpatialIndex) -> u64 { index.generation }
+
+priv fn valid_box(box: Box2D) -> bool {
+    box.min_x.is_finite() && box.max_x.is_finite() &&
+    box.min_y.is_finite() && box.max_y.is_finite() &&
+    box.min_x <= box.max_x && box.min_y <= box.max_y
+}
+
+priv fn boxes_overlap(a: Box2D, b: Box2D) -> bool {
+    a.max_x >= b.min_x && a.min_x <= b.max_x && a.max_y >= b.min_y && a.min_y <= b.max_y
+}
+
+priv fn enlarge(mut a: Box2D, b: Box2D) {
+    if b.min_x < a.min_x { a.min_x = b.min_x }
+    if b.min_y < a.min_y { a.min_y = b.min_y }
+    if b.max_x > a.max_x { a.max_x = b.max_x }
+    if b.max_y > a.max_y { a.max_y = b.max_y }
+}
+
+priv fn spatial_row(mut index: SpatialIndex, kind: str, field: str, id: u64, data: [u8]) fails { Error } {
+    let v = decode_vertex(data, id)?
+    if v.kind != kind { return }
+    let .Some(raw) = property_json(v.props, field)? else { return }
+    if raw == "null" { return }
+    let .Vector(xy) = typed_value(raw, .Vector)? else { fail Error.InvalidRecord }
+    if xy.len() != 2 && xy.len() != 4 { fail Error.InvalidRecord }
+    let bounds = Box2D {
+        min_x: xy[0], min_y: xy[1],
+        max_x: xy[xy.len() - 2], max_y: xy[xy.len() - 1],
+    }
+    if !valid_box(bounds) { fail Error.InvalidRecord }
+    index.rows.push(SpatialEntry { id, bounds })
+}
+
+priv fn axis_order(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn pack_spatial(mut index: SpatialIndex) {
+    let n = index.rows.len()
+    if n == 0 { return }
+    // Sort-tile-recursive leaf layout with square-ish strips of whole pages.
+    index.rows.sort_by { a, b =>
+        axis_order(a.bounds.min_x * 0.5 + a.bounds.max_x * 0.5,
+                   b.bounds.min_x * 0.5 + b.bounds.max_x * 0.5)
+    }
+    let pages = (n + 15) / 16
+    let width: u64 = 1
+    while width * width < pages { width += 1 }
+    let base: u64 = 0
+    while base < n {
+        let end = std.num.min<u64>(base + width * 16, n)
+        let strip = index.rows.slice(base, end)
+        strip.sort_by { a, b =>
+            axis_order(a.bounds.min_y * 0.5 + a.bounds.max_y * 0.5,
+                       b.bounds.min_y * 0.5 + b.bounds.max_y * 0.5)
+        }
+        for i in base..end { index.rows[i] = strip[i - base] }
+        base = end
+    }
+    // At level h, parent i covers [16*i,16*i+16) of the previous level.
+    let count = n
+    loop {
+        let layer: Vec<Box2D> = []
+        let height = index.levels.len()
+        let i: u64 = 0
+        while i < count {
+            let b = if height == 0 { index.rows[i].bounds } else { index.levels[height - 1][i] }
+            let end = std.num.min<u64>(i + 16, count)
+            i += 1
+            while i < end {
+                if height == 0 { enlarge(mut b, index.rows[i].bounds) }
+                else { enlarge(mut b, index.levels[height - 1][i]) }
+                i += 1
+            }
+            layer.push(b)
+        }
+        count = layer.len()
+        index.levels.push(layer)
+        if count == 1 { break }
+    }
+}
+
+pub fn Database.spatial_index(mut db: Database, kind: str, field: str)
+    -> SpatialIndex needs { std.sys.Fs } fails { Error, kv.Error } {
+    if kind.is_empty() || field.is_empty() { fail Error.InvalidRecord }
+    let index = SpatialIndex { instance: db.instance, generation: db.revision()?, source: Index.spatial("", kind, field) }
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, data =>
+        if k.len() != 9 { fault = .Some(.Corrupt) }
+        else {
+            let id = std.bytes.load_u64_be(k, 1)
+            if (try spatial_row(mut index, kind, field, id, data)) is .Err(e) { fault = .Some(e) }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    pack_spatial(mut index)
+    index
+}
+
+priv fn intersect_page(index: SpatialIndex, layer: u64, page: u64, query: Box2D, mut out: Vec<u64>) {
+    if !boxes_overlap(index.levels[layer][page], query) { return }
+    let base = page * 16
+    if layer == 0 {
+        let end = std.num.min<u64>(base + 16, index.rows.len())
+        for i in base..end {
+            if !index.overlay.contains(index.rows[i].id) && boxes_overlap(index.rows[i].bounds, query) { out.push(index.rows[i].id) }
+        }
+    } else {
+        let end = std.num.min<u64>(base + 16, index.levels[layer - 1].len())
+        for i in base..end { intersect_page(index, layer - 1, i, query, mut out) }
+    }
+}
+
+pub fn SpatialIndex.intersect(index: SpatialIndex, query: Box2D) -> Roaring fails { Error } {
+    if !valid_box(query) { fail Error.InvalidRecord }
+    let hits: Vec<u64> = []
+    if !index.levels.is_empty() { intersect_page(index, index.levels.len() - 1, 0, query, mut hits) }
+    index.overlay.for_each { _, value =>
+        if value is .Some(row) {
+            if boxes_overlap(row.bounds, query) { hits.push(row.id) }
+        }
+    }
+    group_ids(move hits)
+}
+
+pub fn Database.spatial_current(mut db: Database, index: SpatialIndex, query: Box2D)
+    -> Roaring needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != index.instance || db.revision()? != index.generation { fail Error.InvalidRecord }
+    index.intersect(query)?
+}

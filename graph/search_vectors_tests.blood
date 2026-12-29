@@ -1,0 +1,17 @@
+namespace vein
+
+test "vector graph deterministic construction and quantized cosine" {
+    let g = VectorGraph {}
+    for i in 0..128 {
+        append_vector(mut g, .HnswPacked, i, i, [1.0, i.to_f64() / 128.0])?
+    }
+    assert g.nodes[g.entry].links.len() >= 2
+    assert g.nodes[0].full.is_empty()
+    assert g.nodes[0].packed.len() == 2
+    let result = find_neighbors(g, unit_vector([1.0, 0.4])?, 32)
+    assert result.len() == 32
+    assert result[0].score > 0.999
+    for node in g.nodes {
+        for layer in node.links { assert layer.len() <= 8 }
+    }
+}

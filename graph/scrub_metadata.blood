@@ -1,0 +1,102 @@
+namespace vein
+
+priv fn scrub_metadata(mut cursor: ScrubCursor, item: kv.Entry) fails { Error } {
+    if item.key.len() != 1 { fail .Corrupt }
+    match item.key[0] {
+        '!' => {
+            let tag = if cursor.head == 0 { "vein/1" } else { "vein/2" }
+            if !std.bytes.eq(item.value, tag) { fail .Corrupt }
+            cursor.header = true
+        }
+        'F' => {
+            if cursor.floor < 2 || item.value.len() != 8 ||
+                std.bytes.load_u64_be(item.value, 0) != cursor.floor { fail .Corrupt }
+        }
+        'S' => {
+            if cursor.head == 0 || item.value.len() != 8 ||
+                std.bytes.load_u64_be(item.value, 0) != cursor.head { fail .Corrupt }
+        }
+        'C' => {
+            let text = std.text.from_utf8_slice(item.value) catch { _ => fail Error.Corrupt }
+            let c = std.json.decode<Catalog>(text) catch { _ => fail Error.Corrupt }
+            if c.version == 0 { fail .Corrupt }
+            check_catalog(c)?
+            for ix in c.indexes {
+                if ix.full_text { cursor.pending.insert(ix.name.clone(), Corpus {}) }
+            }
+            cursor.catalog = move c
+        }
+        _ => fail .Corrupt
+    }
+}
+
+// X follows V in byte order. The corpus summary for each declared text
+// index is consumed exactly once, including indexes with no documents.
+priv fn scrub_secondary(mut cursor: ScrubCursor, item: kv.Entry) fails { Error } {
+    if item.key.len() < 4 { fail .Corrupt }
+    let cut = 3 + std.bytes.load_u16_be(item.key, 1).to_u64()
+    if cut > item.key.len() { fail .Corrupt }
+    if cut < item.key.len() {
+        cursor.indexes += 1
+        return
+    }
+    let name = std.text.from_utf8_slice(item.key.view_of()[3..]) catch { _ => fail Error.Corrupt }
+    let .Some(total) = cursor.pending.lookup(name) else { fail .Corrupt }
+    if count_pair(total.docs, total.tokens) != item.value { fail .Corrupt }
+    let _ = cursor.pending.remove(name)
+}
+
+// Check one batch's syntax and identities. Cross-revision endpoint existence,
+// uniqueness and equality of the reconstructed image belong to full verify.
+priv fn scrub_batch(batch: Batch, catalog: Catalog) fails { Error } {
+    let ids: Set<u64> = Set.new()
+    let edges: Set<Vec<u8>> = Set.new()
+    for v in batch.vertices {
+        if !ids.insert(v.id) || !valid_vertex(v) { fail .Corrupt }
+        let _ = encode_vertex(v)?
+        validate_columns(catalog, v)?
+    }
+    for e in batch.edges {
+        if !valid_props(e.props) || !edges.insert(overlay_edge_key(e)?) { fail .Corrupt }
+    }
+    for e in batch.unlinks {
+        if !edges.insert(overlay_edge_key(e)?) { fail .Corrupt }
+    }
+}
+
+priv fn scrub_reference(cursor: ScrubCursor, item: kv.Entry) fails { Error } {
+    let text = std.text.from_utf8_slice(item.value) catch { _ => fail Error.Corrupt }
+    let mark = decode_reference(text)?
+    if mark.base < cursor.floor || mark.base > cursor.head ||
+        !std.bytes.eq(item.key, ref_key(mark.name)?) { fail .Corrupt }
+    if !mark.writable && (mark.delta != (Batch {}) || extended(mark)) { fail .Corrupt }
+    let _ = branch_ids(mark.deleted, mark.delta)?
+    if mark.schema is .Some(c) { check_catalog(c)? }
+    scrub_batch(mark.delta, mark.schema ?? Catalog {})?
+}
+
+priv fn scrub_journal(mut cursor: ScrubCursor, item: kv.Entry, max_bytes: u64) fails { Error } {
+    if item.key.len() != 9 || cursor.journal >= cursor.head { fail .Corrupt }
+    let revision = std.bytes.load_u64_be(item.key, 1)
+    if revision != cursor.journal + 1 { fail .Corrupt }
+    if item.value.len() >= 16 && std.bytes.eq(item.value.view_of()[..4], b"EJZ1") &&
+       std.bytes.load_u32_be(item.value, 4).to_u64() > max_bytes { fail .TooLarge }
+    let event = decode_change(item.value)?
+    if event.revision != revision { fail .Corrupt }
+    if revision == cursor.floor && (event.schema.is_none() || event.removed.is_some()) { fail .Corrupt }
+    if event.merge_deletes is .Some(ids) {
+        if revision == cursor.floor || event.removed.is_some() ||
+            (ids.is_empty() && event.schema.is_none()) { fail .Corrupt }
+        let _ = branch_ids(ids, event.batch)?
+    }
+    if event.schema is .Some(c) {
+        check_catalog(c)?
+        if revision != cursor.floor && (cursor.history.version == std.u64.MAX ||
+            c.version != cursor.history.version + 1 || (event.merge_deletes.is_none() && event.batch != (Batch {})) ||
+            event.removed.is_some()) { fail .Corrupt }
+        cursor.history = c.clone()
+    }
+    if event.removed.is_some() && event.batch != (Batch {}) { fail .Corrupt }
+    scrub_batch(event.batch, cursor.history)?
+    cursor.journal = revision
+}

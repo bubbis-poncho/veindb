@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""One disposable writer. The parent owns workload shape and termination."""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+from time import perf_counter_ns
+
+engine, mode, path = sys.argv[1:]
+if engine == 'duckdb':
+    import duckdb
+if engine == 'kuzu':
+    import kuzu
+N, WARM, UPDATES = (32,1000,2000) if mode == 'durable' else (8,8,50)
+PAD = 'p' * 64
+
+
+def connect():
+    global db, con
+    if engine == 'sqlite':
+        db = con = sqlite3.connect(path, isolation_level=None)
+        if con.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+            raise ValueError('WAL refused')
+        con.execute('PRAGMA synchronous=FULL')
+        if con.execute('PRAGMA synchronous').fetchone()[0] != 2:
+            raise ValueError('sync setting')
+    elif engine == 'duckdb':
+        db = con = duckdb.connect(path, config={'threads':1, 'memory_limit':'128MB'})
+    elif engine == 'kuzu':
+        db = kuzu.Database(path, buffer_pool_size=256 << 20, max_num_threads=1)
+        con = kuzu.Connection(db)
+    else:
+        raise ValueError(engine)
+
+
+def close():
+    if con is not db:
+        con.close()
+    db.close()
+
+
+def query(sql, params=None, read=False):
+    result = con.execute(sql, params) if params is not None else con.execute(sql)
+    if engine != 'kuzu':
+        return result.fetchall() if read else None
+    try:
+        if read:
+            rows = []
+            while result.has_next():
+                rows.append(tuple(result.get_next()))
+            return rows
+    finally:
+        result.close()
+
+
+def seed():
+    if engine == 'kuzu':
+        query('CREATE NODE TABLE BenchDoc(owner INT64,slot INT64,version INT64,payload STRING,PRIMARY KEY(slot))')
+    else:
+        query('CREATE TABLE BenchDoc(owner BIGINT,slot BIGINT PRIMARY KEY,version BIGINT,payload VARCHAR)')
+    query('BEGIN TRANSACTION')
+    for slot in range(N):
+        if engine == 'kuzu':
+            query('CREATE (:BenchDoc {owner:0,slot:$id,version:0,payload:$p})', {'id':slot,'p':PAD})
+        else:
+            query('INSERT INTO BenchDoc VALUES (0,?,0,?)', [slot, PAD])
+    query('COMMIT')
+
+
+def update(step):
+    slot = step % N
+    query('BEGIN TRANSACTION')
+    if engine == 'kuzu':
+        rows = query('MATCH (n:BenchDoc {slot:$id}) RETURN n.owner,n.slot,n.version,n.payload',
+                     {'id':slot}, True)
+        [(owner, key, _, pad)] = rows
+        query('MATCH (n:BenchDoc {slot:$id}) SET n.owner=$o,n.version=$v,n.payload=$p',
+              {'id':key,'o':owner,'v':step+1,'p':pad})
+    else:
+        [(owner, key, _, pad)] = query('SELECT * FROM BenchDoc WHERE slot=?',[slot],True)
+        query('UPDATE BenchDoc SET owner=?, version=?, payload=? WHERE slot=?', [owner,step+1,pad,key])
+    query('COMMIT')
+
+
+def verify():
+    sql = ('MATCH (n:BenchDoc) RETURN n.owner,n.slot,n.version,n.payload' if engine == 'kuzu'
+           else 'SELECT * FROM BenchDoc')
+    expected = [(0,i,WARM+UPDATES-(WARM+UPDATES-1-i)%N,PAD) for i in range(N)]
+    actual = sorted(query(sql,read=True))
+    if actual != expected:
+        raise ValueError(f'{engine} row mismatch')
+    return [row[:3] for row in actual]
+
+
+if mode != 'durable-recover':
+    if Path(path).exists():
+        raise FileExistsError(path)
+    connect()
+    seed()
+    for i in range(WARM):
+        update(i)
+    start = perf_counter_ns()
+    for i in range(WARM, WARM+UPDATES):
+        if mode != 'durable':
+            os.write(1,b'BEGIN_TX\n')
+        update(i)
+        if mode != 'durable':
+            os.write(1,b'ACK\n')
+    elapsed = perf_counter_ns()-start
+    if mode == 'durable-ack':
+        sys.stdin.buffer.read(1)
+        raise RuntimeError('parent did not interrupt')
+    if mode == 'durable':
+        print(f'wall_ns={elapsed}')
+    verify()
+    close()
+elif not Path(path).exists():
+    raise FileNotFoundError(path)
+connect()
+print("TRIPLES", json.dumps(verify(),separators=(",",":")))
+close()
+print(f'verified={N} steps={WARM+UPDATES}')

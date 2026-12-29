@@ -1,0 +1,360 @@
+namespace vein
+
+/// Another bounded directed segment from the previous named endpoint.
+pub struct PatternSegment {
+    pub end_alias: str,
+    pub end_kind: str,
+    pub label: str,
+    pub direction: Direction,
+    pub min_hops: u64 = 1,
+    pub max_hops: u64 = 1,
+    pub edge_alias: str = "",
+}
+
+/// The first directed segment and zero or more continuations.
+pub struct Pattern {
+    pub start_alias: str,
+    pub end_alias: str,
+    pub start_kind: str,
+    pub end_kind: str,
+    pub label: str,
+    pub direction: Direction,
+    pub min_hops: u64 = 1,
+    pub max_hops: u64 = 1,
+    pub path_alias: str = "",
+    pub edge_alias: str = "",
+    pub continuation: Vec<PatternSegment> = [],
+    pub filters: Vec<Predicate> = [],
+    pub fields: Vec<str> = [],
+    pub columns: Vec<str> = [],
+    pub order_by: str = "",
+    pub descending: bool = false,
+    pub limit: u64 = std.u64.MAX,
+    pub parameters: Vec<str> = [],
+    priv bindings: Vec<u64> = [],
+}
+
+/// Bind distinct named parameters in first-use order. Repeats share one slot.
+pub fn Pattern.bind(p: Pattern, values: [SqlValue]) -> Pattern fails { Error } {
+    if p.parameters.len() != values.len() { fail Error.InvalidRecord }
+    let out = p.clone()
+    let pos: u64 = 0
+    for filter in mut out.filters {
+        if filter.value is .Param {
+            if pos >= p.bindings.len() { fail Error.InvalidRecord }
+            let slot = p.bindings[pos]
+            if slot >= values.len() || values[slot] is .Param { fail Error.InvalidRecord }
+            filter.value = values[slot].clone()
+            pos += 1
+        }
+    }
+    out.bindings.clear()
+    out.parameters.clear()
+    out
+}
+
+pub fn Pattern.bind_named(p: Pattern, values: Map<str, SqlValue>) -> Pattern fails { Error } {
+    if values.len() != p.parameters.len() { fail Error.InvalidRecord }
+    let args: Vec<SqlValue> = []
+    for key in p.parameters {
+        let .Some(value) = values.lookup(key) else { fail Error.InvalidRecord }
+        args.push(value)
+    }
+    p.bind(args)?
+}
+
+@derive(Copy, std.Eq)
+priv enum Binding { Start, End, Link, Length }
+priv struct PatternField { priv owner: Binding, priv key: str, priv segment: u64 = 0 }
+priv struct MatchFilter { priv field: PatternField, priv predicate: Predicate }
+priv struct MatchPlan {
+    priv root: Query,
+    priv segments: Vec<PatternSegment> = [],
+    priv prefixes: Vec<std.bytes.Bytes> = [],
+    priv fields: Vec<PatternField> = [],
+    priv filters: Vec<MatchFilter> = [],
+    priv order: u64 = NO_COLUMN,
+}
+
+priv fn match_field(p: Pattern, plan: MatchPlan, field: str) -> PatternField fails { Error } {
+    let path = p.path_alias
+    if !path.is_empty() && field == "length($path)" {
+        return PatternField { owner: .Length, key: "", segment: plan.segments.len()-1 }
+    }
+    let start = p.start_alias
+    if field.starts_with("$start.") && field.len() > start.len()+1 {
+        return PatternField { owner: .Start, key: field[start.len()+1..field.len()].clone() }
+    }
+    for i in 0..plan.segments.len() {
+        let step = plan.segments[i]
+        let end = step.end_alias
+        let edge = step.edge_alias
+        if field.starts_with("$end.") && field.len() > end.len()+1 {
+            return PatternField { owner: .End, key: field[end.len()+1..field.len()].clone(), segment: i }
+        }
+        if !edge.is_empty() && field.starts_with("$edge.") && field.len() > edge.len()+1 {
+            return PatternField { owner: .Link, key: field[edge.len()+1..field.len()].clone(), segment: i }
+        }
+    }
+    fail Error.InvalidRecord
+}
+
+priv fn match_plan(p: Pattern) -> MatchPlan fails { Error } {
+    if p.continuation.len() >= 64 { fail Error.InvalidLimit }
+    if p.start_alias.is_empty() || p.start_kind.is_empty() ||
+        p.columns.is_empty() || p.columns.len() != p.fields.len() { fail Error.InvalidRecord }
+    let names: Set<str> = Set.new()
+    let _ = names.insert(p.start_alias.clone())
+    if !p.path_alias.is_empty() && !names.insert(p.path_alias.clone()) { fail Error.Duplicate }
+    let plan = MatchPlan { root: Query { kind: p.start_kind.clone(), columns: ["id"] } }
+    plan.segments.push(PatternSegment {
+        end_alias: p.end_alias.clone(), end_kind: p.end_kind.clone(), edge_alias: p.edge_alias.clone(),
+        label: p.label.clone(), direction: p.direction, min_hops: p.min_hops, max_hops: p.max_hops,
+    })
+    for step in p.continuation { plan.segments.push(step.clone()) }
+    let hops: u64 = 0
+    for step in plan.segments {
+        if step.max_hops > 64 - hops || step.min_hops > step.max_hops { fail Error.InvalidLimit }
+        hops += step.max_hops
+        if step.end_alias.is_empty() || step.end_kind.is_empty() { fail Error.InvalidRecord }
+        if !names.insert(step.end_alias.clone()) { fail Error.Duplicate }
+        if !step.edge_alias.is_empty() {
+            if step.min_hops != 1 || step.max_hops != 1 { fail Error.InvalidRecord }
+            if !names.insert(step.edge_alias.clone()) { fail Error.Duplicate }
+        }
+        plan.prefixes.push(relation(step.label, step.direction)?)
+    }
+    for filter in p.filters {
+        if filter.value is .Param { fail Error.InvalidRecord }
+        let field = match_field(p, plan, filter.field)?
+        if field.owner == .Start {
+            plan.root.predicates.push(Predicate {
+                field: field.key.clone(), op: filter.op, value: filter.value.clone(),
+            })
+        } else {
+            plan.filters.push(MatchFilter { field, predicate: filter.clone() })
+        }
+    }
+    for i in 0..p.fields.len() {
+        let field = match_field(p, plan, p.fields[i])?
+        plan.fields.push(field)
+        if p.columns[i] == p.order_by {
+            if plan.order != NO_COLUMN { fail Error.InvalidRecord }
+            plan.order = i
+        }
+    }
+    if !p.order_by.is_empty() && plan.order == NO_COLUMN { fail Error.InvalidRecord }
+    plan
+}
+
+priv fn match_value(field: PatternField, root: Vertex, target: Vertex, link: Edge,
+    hops: u64) -> SqlValue fails { Error } {
+    if field.owner == .Length { return .UInt(hops) }
+    if field.owner == .Start { return sql_field(root, field.key)? }
+    if field.owner == .End { return sql_field(target, field.key)? }
+    if field.key == "src" { return .UInt(link.src) }
+    if field.key == "dst" { return .UInt(link.dst) }
+    if field.key == "label" { return .Text(link.label.clone()) }
+    let v = Vertex { id: link.src, kind: link.label.clone(), props: link.props.clone() }
+    let key = field.key
+    if key == "props" || key.starts_with("props.") { return sql_field(v, key)? }
+    sql_field(v, "props.$key")?
+}
+
+priv struct MatchState {
+    priv rows: Vec<Vec<SqlValue>> = [],
+    priv stats: QueryStats,
+    priv remaining: u64,
+}
+
+// One vertex per hop plus the root. The end offsets of completed segments
+// preserve each binding, including consecutive zero-length segments.
+priv struct MatchTrail {
+    priv ids: Vec<u64>,
+    priv ends: Vec<u64> = [],
+}
+
+priv fn match_edge(mut db: Database, path: MatchTrail, step: PatternSegment, depth: u64) -> Edge
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if step.edge_alias.is_empty() { return Edge { src: 0, dst: 0, label: "" } }
+    // Only fixed one-hop segments admit edge aliases.
+    let src = if step.direction == .Out { path.ids[depth-1] } else { path.ids[depth] }
+    let dst = if step.direction == .Out { path.ids[depth] } else { path.ids[depth-1] }
+    let .Some(link) = db.edge(src, step.label, dst)? else { fail Error.Corrupt }
+    link
+}
+
+// Prior vertices are rehydrated only for completed matches. Keeping just IDs
+// on the stack avoids replicating properties at every branch.
+priv fn accept_match(mut db: Database, mut s: MatchState, plan: MatchPlan, budget: QueryBudget,
+    path: MatchTrail, root: Vertex, target: Vertex, link: Edge)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if s.rows.len() >= budget.max_buffered_rows { fail Error.TooLarge }
+    let depth = path.ids.len()-1
+    let cells: Vec<SqlValue> = []
+    for field in plan.fields {
+        let cell = if field.segment == path.ends.len() || field.owner == .Start {
+            match_value(field, root, target, link, depth)?
+        } else {
+            let at = path.ends[field.segment]
+            if field.owner == .Link {
+                let edge = match_edge(mut db, path, plan.segments[field.segment], at)?
+                match_value(field, root, target, edge, depth)?
+            } else {
+                let .Some(vertex) = db.vertex(path.ids[at])? else { fail Error.Corrupt }
+                sql_field(vertex, field.key)?
+            }
+        }
+        let extra: u64 = if cell is .Text(text) { text.len() } else { 0 }
+        if s.remaining < 32 || s.remaining - 32 < extra { fail Error.TooLarge }
+        s.remaining -= 32 + extra
+        cells.push(cell)
+    }
+    s.rows.push(cells)
+    s.stats.matched += 1
+}
+
+// Compare the stored (source, label, destination) even if an earlier segment
+// reached the same relationship through the opposite adjacency index.
+priv fn used_link(plan: MatchPlan, path: MatchTrail, next: u64) -> bool {
+    let last = path.ids[path.ids.len() - 1]
+    let step = plan.segments[path.ends.len()]
+    let prior: u64 = 0
+    for i in 1..path.ids.len() {
+        while prior < path.ends.len() && path.ends[prior] < i { prior += 1 }
+        let prev = plan.segments[prior]
+        if prev.label != step.label { continue }
+        if prev.direction == step.direction {
+            if path.ids[i-1] == last && path.ids[i] == next { return true }
+        } else if path.ids[i-1] == next && path.ids[i] == last { return true }
+    }
+    false
+}
+
+priv fn extend_trail(db: Database, mut s: MatchState, mut stack: Vec<MatchTrail>,
+    plan: MatchPlan, path: MatchTrail, budget: QueryBudget, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let key = plan.prefixes[path.ends.len()].clone()
+    key.push_u64_be(path.ids[path.ids.len()-1])
+    let size = key.len()
+    let ids: Vec<u64> = []
+    let bytes = (path.ids.len() + path.ends.len() + 1) * 8
+    let fault: Option<Error> = .None
+    let stopped = false
+    let _ = db.raw.scan_prefix_each_while(key, { k, _ =>
+        if k.len() != size + 8 { fault = .Some(.Corrupt) }
+        else if s.stats.examined == budget.max_examined { fault = .Some(.TooLarge) }
+        else {
+            s.stats.examined += 1
+            if cancel(s.stats) { stopped = true }
+            else {
+                let dst = std.bytes.load_u64_be(k, size)
+                if !used_link(plan, path, dst) {
+                    if stack.len() + ids.len() >= budget.max_buffered_rows || bytes > s.remaining {
+                        fault = .Some(.TooLarge)
+                    } else {
+                        ids.push(dst)
+                        s.remaining -= bytes
+                    }
+                }
+            }
+        }
+        !stopped && fault.is_none()
+    })?
+    if stopped { fail QueryCancelled { stats: s.stats } }
+    if fault is .Some(e) { fail e }
+    let i = ids.len()
+    while i != 0 {
+        i -= 1
+        if i % 64 == 0 { relation_poll(s.stats, cancel)? }
+        let child = path.clone()
+        child.ids.push(ids[i])
+        stack.push(child)
+    }
+}
+
+priv fn segment_matches(plan: MatchPlan, pos: u64, root: Vertex, target: Vertex, link: Edge,
+    depth: u64) -> bool fails { Error } {
+    for filter in plan.filters {
+        if filter.field.segment != pos { continue }
+        let value = match_value(filter.field, root, target, link, depth)?
+        if !satisfies(value, filter.predicate) { return false }
+    }
+    true
+}
+
+priv fn match_root(mut db: Database, mut state: MatchState, p: Pattern, plan: MatchPlan,
+    root: Vertex, budget: QueryBudget, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let stack: Vec<MatchTrail> = [MatchTrail { ids: [root.id] }]
+    while !stack.is_empty() {
+        relation_poll(state.stats, cancel)?
+        let path = stack.pop() catch { _ => fail Error.Corrupt }
+        let pos = path.ends.len()
+        let step = plan.segments[pos]
+        let depth = path.ids.len() - 1
+        let preceding: u64 = if pos == 0 { 0 } else { path.ends[pos-1] }
+        let hops = depth - preceding
+        let advance = false
+        if hops >= step.min_hops {
+            let .Some(target) = db.vertex(path.ids[depth])? else { fail Error.Corrupt }
+            if target.kind == step.end_kind {
+                let edge = match_edge(mut db, path, step, depth)?
+                if segment_matches(plan, pos, root, target, edge, depth)? {
+                    if pos+1 == plan.segments.len() {
+                        accept_match(mut db, mut state, plan, budget, path, root, target, edge)?
+                        if plan.order == NO_COLUMN && state.rows.len() == p.limit { return }
+                    } else { advance = true }
+                }
+            }
+        }
+        // A failed endpoint may still lead to a deeper qualifying endpoint.
+        if hops < step.max_hops { extend_trail(db, mut state, mut stack, plan, path, budget, cancel)? }
+        if advance {
+            let bytes = (path.ids.len() + path.ends.len() + 1) * 8
+            if stack.len() >= budget.max_buffered_rows || bytes > state.remaining { fail Error.TooLarge }
+            state.remaining -= bytes
+            path.ends.push(depth)
+            stack.push(path)
+        }
+    }
+}
+
+pub fn Database.pattern(mut db: Database, p: Pattern, budget: QueryBudget) -> QueryResult
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.pattern_until(p, budget, { _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+}
+
+pub fn Database.pattern_until(mut db: Database, p: Pattern, budget: QueryBudget, cancel: (QueryStats) -> bool)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let plan = match_plan(p)?
+    let stats = QueryStats { plan: .Scan }
+    let roots = relation_source(mut db, plan.root, budget, mut stats, true, cancel)?
+    let state = MatchState { stats, remaining: budget.max_bytes }
+    for row in roots {
+        if plan.order == NO_COLUMN && state.rows.len() == p.limit { break }
+        let .UInt(id) = row[0] else { fail Error.Corrupt }
+        let .Some(root) = db.vertex(id)? else { fail Error.Corrupt }
+        match_root(mut db, mut state, p, plan, root, budget, cancel)?
+    }
+    relation_poll(state.stats, cancel)?
+    if plan.order != NO_COLUMN {
+        let i = plan.order
+        let sort_stats = state.stats
+        let interval: u64 = 64
+        state.rows.sort_by { a, b =>
+            interval -= 1
+            if interval == 0 {
+                relation_poll(sort_stats, cancel)?
+                interval = 64
+            }
+            if p.descending { sql_order(b[i], a[i]) } else { sql_order(a[i], b[i]) }
+        }?
+    }
+    let rows = if state.rows.len() > p.limit { state.rows.slice(0, p.limit) } else { move state.rows }
+    state.stats.returned = rows.len()
+    QueryResult { columns: p.columns.clone(), rows, stats: state.stats }
+}

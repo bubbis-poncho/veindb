@@ -1,0 +1,78 @@
+namespace vein
+
+priv fn corrupt_media_refused(path: str) -> bool needs { std.sys.Fs } {
+    let candidate: Option<Database> = try Database.open(path)
+    match move candidate {
+        .Some(db) => {
+            defer db.close_quiet()
+            let count: Option<Counts> = try db.verify()
+            count.is_none()
+        }
+        .None => true
+    }
+}
+
+test "missing internal WAL frame, reordered frames and damaged values fail closed" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let db = Database.create("/log")?
+        let path = db.raw.active_wal_path()
+        let cut1: u64 = 0
+        let cut2: u64 = 0
+        let original: Vec<u8> = []
+        let backup: Vec<u8> = []
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [product(1, "X", 12, true)] })?
+            cut1 = std.sys.Fs.read(path)?.len()
+            db.commit(Batch { vertices: [product(2, "Y", 15, true)] })?
+            cut2 = std.sys.Fs.read(path)?.len()
+            db.commit(Batch { vertices: [product(3, "Z", 18, true)] })?
+            original = std.sys.Fs.read(path)?
+            backup = db.backup()?
+        }
+        db.close()?
+        assert cut1 < cut2 && cut2 < original.len()
+        let missing = original.slice(0, cut1)
+        missing.push_bytes(original.view_of()[cut2..original.len()])
+        let reordered = missing.clone()
+        reordered.push_bytes(original.view_of()[cut1..cut2])
+        let changed = original.clone()
+        changed[cut2 - 9] = changed[cut2 - 9] ^ 1
+        let variants: Vec<Vec<u8>> = [missing, reordered, changed]
+        for data in variants {
+            std.sys.Fs.write(path, data)?
+            assert corrupt_media_refused("/log")
+            assert std.sys.Fs.read(path)? == data
+        }
+        let restored = Database.restore("/safe", backup)?
+        defer restored.close_quiet()
+        assert restored.verify()?.vertices == 3
+        assert restored.backup()? == backup
+    }
+}
+
+test "corrupt immutable table blocks open or integrity checking" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let db = Database.create("/pages")?
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [product(1, "X", 12, true)] })?
+            db.flush()?
+        }
+        db.close()?
+        let damaged = false
+        for file in std.sys.Fs.list("/pages")? {
+            if !file.name.ends_with(".sst") { continue }
+            let path = std.path.join("/pages", file.name)
+            let raw = std.sys.Fs.read(path)?
+            let at = raw.len() / 2
+            raw[at] = raw[at] ^ 4
+            std.sys.Fs.write(path, raw)?
+            assert corrupt_media_refused("/pages")
+            assert std.sys.Fs.read(path)? == raw
+            damaged = true
+            break
+        }
+        assert damaged
+    }
+}

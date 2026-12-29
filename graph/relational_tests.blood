@@ -1,0 +1,140 @@
+namespace vein
+
+test "relational statement preparation and binding preserve lexical argument order" {
+    let stmt = Select.prepare("SELECT Product.name, Order.qty * Product.price AS amount FROM Order JOIN Product ON Order.sku = Product.id WHERE Order.qty > ? AND Product.id IN (SELECT sku FROM Sale WHERE active = ?) ORDER BY amount DESC LIMIT 10")?
+    let bound = stmt.bind([.UInt(4), .Bool(true)])?
+    assert bound.predicates[0].value == .UInt(4)
+    assert bound.terms[1].op == .Multiply
+    assert bound.join.is_some() && bound.membership.is_some()
+    assert bound.descending && bound.limit == 10
+    assert (try stmt.bind([.UInt(4)])).is_err()
+    let window = Select.prepare("SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY price DESC) AS position FROM Product")?
+    assert window.terms[1].op == .RowNumber
+    assert window.terms[1].other == "dept"
+    assert window.terms[1].descending
+    let agg = Select.prepare("SELECT dept, COUNT(*), SUM(price) FROM Product GROUP BY dept")?
+    assert agg.group_by == "dept"
+    assert agg.terms[2].op == .Sum
+}
+
+test "join membership arithmetic grouping and window functions execute native lookups" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Product", name: "a", props: r#"{"price":10,"dept":"A"}"# },
+            Vertex { id: 2, kind: "Product", name: "b", props: r#"{"price":5,"dept":"A"}"# },
+            Vertex { id: 3, kind: "Product", name: "c", props: r#"{"price":6,"dept":"B"}"# },
+            Vertex { id: 4, kind: "Order", props: r#"{"sku":1,"qty":2}"# },
+            Vertex { id: 5, kind: "Order", props: r#"{"sku":1,"qty":3}"# },
+            Vertex { id: 6, kind: "Order", props: r#"{"sku":2,"qty":9}"# },
+            Vertex { id: 7, kind: "Order", props: r#"{"sku":null,"qty":3}"# },
+            Vertex { id: 8, kind: "Sale", props: r#"{"sku":1,"active":true}"# },
+            Vertex { id: 9, kind: "Sale", props: r#"{"sku":2,"active":false}"# },
+        ] })?
+        let budget = QueryBudget {}
+        let join = Select.prepare("SELECT Product.name, Order.qty * Product.price AS amount FROM Order JOIN Product ON Order.sku = Product.id WHERE Order.qty > ? AND Product.id IN (SELECT sku FROM Sale WHERE active = ?) ORDER BY amount DESC LIMIT 10")?
+        let rows = db.select(join.bind([.UInt(1), .Bool(true)])?, budget)?
+        assert rows.rows.len() == 2
+        assert rows.rows[0][0] == .Text("a")
+        assert rows.rows[0][1] == .Int(30)
+        assert rows.rows[1][1] == .Int(20)
+        let grouped = Select.prepare("SELECT Product.name, COUNT(*) AS n, SUM(Order.qty) AS total, MIN(Order.qty), MAX(Order.qty) FROM Product JOIN Order ON Order.sku = Product.id GROUP BY Product.name ORDER BY total")?
+        let sums = db.select(grouped, budget)?
+        assert sums.rows.len() == 2
+        assert sums.rows[0][0] == .Text("a")
+        assert sums.rows[0][1] == .UInt(2)
+        assert sums.rows[0][2] == .Int(5)
+        assert sums.rows[0][3] == .UInt(2)
+        assert sums.rows[0][4] == .UInt(3)
+        let ranked = Select.prepare("SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY price ASC) AS position FROM Product ORDER BY id")?
+        let ranks = db.select(ranked, budget)?
+        assert ranks.rows[0][1] == .UInt(2)
+        assert ranks.rows[1][1] == .UInt(1)
+        assert ranks.rows[2][1] == .UInt(1)
+    }
+}
+
+test "group nulls empty aggregates overflow and invalid plans" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "X", props: r#"{"p":2,"q":null}"# },
+            Vertex { id: 2, kind: "X", props: r#"{"p":3,"q":1}"# },
+            Vertex { id: 3, kind: "X", props: r#"{"p":9223372036854775807}"# },
+        ] })?
+        let budget = QueryBudget {}
+        let totals = db.select(Select.prepare("SELECT COUNT(q), COUNT(*), SUM(q), MIN(q), MAX(q) FROM X")?, budget)?
+        assert totals.rows[0][0] == .UInt(1) && totals.rows[0][1] == .UInt(3)
+        assert totals.rows[0][2] == .Int(1)
+        let empty = db.select(Select.prepare("SELECT COUNT(*), SUM(q) FROM X WHERE id = 404")?, budget)?
+        assert empty.rows.len() == 1
+        assert empty.rows[0][0] == .UInt(0) && empty.rows[0][1] == .Null
+        let nulls = db.select(Select.prepare("SELECT q, COUNT(*) AS n FROM X GROUP BY q ORDER BY q")?, budget)?
+        assert nulls.rows.len() == 2
+        assert nulls.rows[0][0] == .Null && nulls.rows[0][1] == .UInt(2)
+        let diff = db.select(Select.prepare("SELECT p + q, p - q FROM X WHERE id = 2")?, budget)?
+        assert diff.rows[0][0] == .Int(4) && diff.rows[0][1] == .Int(2)
+        assert diff.stats.examined == 1 && diff.stats.plan == .Primary
+        let invalid: Vec<str> = [
+            "SELECT id, SUM(p) FROM X",
+            "SELECT unknown.field FROM X",
+            "SELECT p, COUNT(*) FROM X GROUP BY q",
+            "SELECT id FROM X JOIN Y ON X.id = X.q",
+            "SELECT p + p FROM X WHERE id = 3",
+            "SELECT SUM(p) FROM X",
+        ]
+        for sql in invalid {
+            let stmt = Select.prepare(sql)?
+            let failed: Option<QueryResult> = try db.select(stmt, budget)
+            assert failed.is_none()
+        }
+        let sq = Select.prepare("SELECT id FROM X WHERE id IN (SELECT id FROM X WHERE id = 2)")?
+        let capped: Option<QueryResult> = try db.select(sq, QueryBudget { max_examined: 3 })
+        assert capped.is_none()
+        let single = db.select(sq, QueryBudget { max_examined: 4 })?
+        assert single.stats.examined == 4 && single.rows.len() == 1
+    }
+}
+
+test "group memory tracks replacements and reserves cells before accumulating" {
+    let plan = plan_relations(Select.prepare("SELECT MAX(label), MAX(label) FROM X")?)?
+    let data = Relation {
+        rows: [[.UInt(1), .Text("abc")], [.UInt(2), .Text("def")], [.UInt(3), .Text("z")]],
+        remaining: 0,
+    }
+    // Two 32 byte cells and two 3 byte strings fit exactly. Equal length
+    // replacements should release the previous payload before charging again.
+    let result = aggregate_rows(plan, data, QueryBudget { max_bytes: 70 })?
+    assert result.rows[0][0] == .Text("z") && result.remaining == 4
+    // The final row would fit, but the first intermediate group does not.
+    assert (try aggregate_rows(plan, data, QueryBudget { max_bytes: 69 })).is_err()
+    let empty = Relation { remaining: 0 }
+    assert (try aggregate_rows(plan, empty, QueryBudget { max_bytes: 63 })).is_err()
+    assert (try aggregate_rows(plan, empty, QueryBudget { max_buffered_rows: 0 })).is_err()
+    let grouped = plan_relations(Select.prepare("SELECT id, MIN(label), MAX(label) FROM X GROUP BY id")?)?
+    assert (try aggregate_rows(grouped, data, QueryBudget { max_bytes: 302 })).is_ok()
+    assert (try aggregate_rows(grouped, data, QueryBudget { max_bytes: 301 })).is_err()
+    let projected = plan_relations(Select.prepare("SELECT label, label FROM X")?)?
+    assert (try project_rows(projected, data, QueryBudget { max_bytes: 205 })).is_err()
+}
+
+test "join membership filters right rows before linking duplicate keys" {
+    let members: Set<str> = Set.new()
+    let _ = members.insert(sql_hash_key(.Text("ok")))
+    let rows: Vec<Vec<SqlValue>> = [
+        [.UInt(3), .Text("ok")], [.UInt(3), .Text("skip")], [.UInt(3), .Null],
+        [.UInt(3), .Text("ok")], [.UInt(4), .Text("skip")], [.Null, .Text("ok")],
+    ]
+    let index = build_join_index(rows, 0, 1, members)
+    assert index.first.len() == 1
+    assert index.first.lookup(sql_hash_key(.UInt(3))) == .Some(0)
+    assert index.next[0] == 3 && index.next[3] == NO_COLUMN
+    let empty: Set<str> = Set.new()
+    assert build_join_index(rows, 0, 1, empty).first.len() == 0
+}

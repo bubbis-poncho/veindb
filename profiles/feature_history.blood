@@ -1,0 +1,24 @@
+namespace profiles.history
+
+pub fn main() fails { vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let path = std.path.join(profiles.minimal.root()?, "store")
+        let db = profiles.minimal.seed(path)?
+        {
+            errdefer db.close_quiet()
+            db.name_snapshot("before")?
+            db.branch("proposal", "before")?
+            let sale = vein.Vertex { id: 1, kind: "Book", name: "A", props: r#"{"price":16}"# }
+            db.edit_branch("proposal", vein.Batch { vertices: [sale.clone()] })?
+            if db.view("proposal")?.vertex(1) != .Some(sale) ||
+                db.field_json(1, "price")? != .Some("20") { fail vein.Error.Corrupt }
+            db.merge("proposal")?
+            let .Some(original) = db.view("before")?.vertex(1) else { fail vein.Error.Corrupt }
+            if original.props != r#"{"price":20}"# || db.field_json(1, "price")? != .Some("16") {
+                fail vein.Error.Corrupt
+            }
+        }
+        db.close()?
+        std.sys.Stdio.write_out("history ok\n")?
+    }
+}

@@ -1,0 +1,96 @@
+namespace vein
+
+priv fn history_answer(mut db: Database, scratch: str, revision: u64,
+    sql: str, values: [SqlValue]) -> Vec<Vec<SqlValue>>
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled, std.sys.IoError } {
+    let rows: Vec<Vec<SqlValue>> = []
+    let report = db.spill_history_each(scratch, revision, sql, values,
+        SpillBudget { max_page_rows: 1, max_page_bytes: 4096 },
+        { _ => false }, { row =>
+            rows.push(row.clone())
+            true
+        })?
+    if report.revision != revision || report.events != revision - db.history_start()? + 1 ||
+        report.result.stats.returned != rows.len() || std.sys.Fs.exists(scratch)? { fail Error.Corrupt }
+    rows
+}
+
+test "disk replay honors a retained checkpoint, name swaps, deletes and atomic branch changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("history-spill")?
+        defer tmp.close_quiet()
+        let path = tmp.join("scratch")?
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a"),named(2,"b"),named(3,"c"),named(4,"d")] })?
+        let base = db.revision()?
+        db.retain_from(base)?
+        db.commit(Batch { vertices: [named(1,"b"),named(2,"a")] })?
+        db.remove(4, .Restrict)?
+        let swapped = db.revision()?
+        db.name_snapshot("pin")?
+        db.branch("proposal", "pin")?
+        db.revise_branch("proposal", BranchDelta {
+            deleted: [2,3], schema: .Some(products()),
+            batch: Batch { vertices: [named(5,"a"), product(7,"book",20,true)] },
+        }, .Cascade)?
+        db.merge("proposal")?
+        let merged = db.revision()?
+        db.commit(Batch { vertices: [named(5,"changed")] })?
+        let original = db.backup()?
+        let sql = "SELECT id FROM File WHERE name=?"
+        assert history_answer(mut db,path,base,sql,[.Text("a")])? == [[.UInt(1)]]
+        assert history_answer(mut db,path,swapped,sql,[.Text("a")])? == [[.UInt(2)]]
+        assert history_answer(mut db,path,merged,sql,[.Text("a")])? == [[.UInt(5)]]
+        assert history_answer(mut db,path,merged,sql,[.Text("d")])?.is_empty()
+        let ordered = "SELECT id,name FROM File ORDER BY name"
+        let expected = db.as_of(merged)?.query(Query.prepare(ordered)?, QueryBudget {})?
+        assert history_answer(mut db,path,merged,ordered,[])? == expected.rows
+        let grouped = "SELECT sku, SUM(price) FROM Product GROUP BY sku"
+        assert history_answer(mut db,path,merged,grouped,[])? == [[.Text("book"),.Int(20)]]
+        assert db.backup()? == original
+    }
+}
+
+test "historical spill refuses expired or future revisions and removes only owned scratch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("history-spill")?
+        defer tmp.close_quiet()
+        let store = tmp.join("source")?
+        let db = Database.create(store)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for id in 0..50 { batch.vertices.push(named(id, "file-$id")) }
+        db.commit(batch)?
+        db.retain_from(2)?
+        let path = tmp.join("scratch")?
+        let sql = "SELECT name FROM File ORDER BY id"
+        let budget = SpillBudget { max_page_rows: 2, max_page_bytes: 1024 }
+        for rev in [1u64,3] {
+            let refused: Option<HistorySpillReport> = try db.spill_history_each(path, rev, sql, [],
+                budget, { _ => false }, { _ => true })
+            assert refused.is_none() && !std.sys.Fs.exists(path)?
+        }
+        let existing: Option<HistorySpillReport> = try db.spill_history_each(store,2,sql,[],
+            budget,{ _ => false },{ _ => true })
+        assert existing.is_none() && db.verify()?.vertices == 50
+        let stopped = db.spill_history_each(path,2,sql,[],budget,{ _ => false },{ _ => false })?
+        assert stopped.replay_rows == 50 && stopped.result.stats.returned == 1
+        assert stopped.result.stats.stopped && !std.sys.Fs.exists(path)?
+        for at in [4u64,55] {
+            let cancelled: Option<HistorySpillReport> = try db.spill_history_each(path,2,sql,[],
+                budget,{ stats => stats.examined == at },{ _ => true })
+            assert cancelled.is_none() && !std.sys.Fs.exists(path)?
+        }
+        let limits: Vec<SpillBudget> = [
+            SpillBudget { max_spill_bytes: 15 }, SpillBudget { max_examined: 5 },
+            SpillBudget { max_examined: 60 }, SpillBudget { max_spill_bytes: stopped.replay_bytes + 1 },
+        ]
+        for limits_case in limits {
+            let refused: Option<HistorySpillReport> = try db.spill_history_each(path,2,sql,[],
+                limits_case,{ _ => false },{ _ => true })
+            assert refused.is_none() && !std.sys.Fs.exists(path)?
+        }
+    }
+}
+

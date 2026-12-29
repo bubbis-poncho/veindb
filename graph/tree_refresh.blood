@@ -1,0 +1,94 @@
+namespace vein
+
+@derive(Copy)
+pub struct TreeRefresh {
+    pub revision: u64,
+    pub touched: u64,
+    pub buffered: u64,
+    pub repacked: bool,
+}
+
+priv fn tree_delta(mut db: Database, source: Index, owner: u64, generation: u64, head: u64)
+    -> Vec<u64> needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != owner || head < generation { fail Error.Conflict }
+    if source.fields.len() < 3 { fail Error.InvalidRecord }
+    if !source.name.is_empty() {
+        let now = projection_spec(mut db, source.name, source.fields[1])?
+        if now != source { fail Error.Conflict }
+    }
+    search_changes(mut db, generation, head)?
+}
+
+priv fn tree_key(source: Index, id: u64) -> std.bytes.Bytes fails { Error } {
+    if source.name.is_empty() { return vertex_key(id) }
+    let key = projected_prefix(source)?
+    key.push_u64_be(id)
+    key
+}
+
+/// Stage point reads first. A failed conversion or expired journal leaves the old tree intact.
+pub fn Database.refresh_spatial(mut db: Database, mut tree: SpatialIndex, max_overlay: u64)
+    -> TreeRefresh needs { std.sys.Fs } fails { Error, kv.Error } {
+    let head = db.revision()?
+    let ix = tree.source.clone()
+    let ids = tree_delta(mut db, ix, tree.instance, tree.generation, head)?
+    let staged = SpatialIndex { instance: db.instance, generation: head }
+    for id in ids {
+        if db.raw.get(tree_key(ix, id)?)? is .Some(data) {
+            let before = staged.rows.len()
+            spatial_row(mut staged, ix.kind, ix.fields[2], id, data)?
+            if !ix.name.is_empty() && staged.rows.len() == before { fail Error.Corrupt }
+        }
+    }
+    for id in ids { tree.overlay.insert(id, .None) }
+    for row in staged.rows { tree.overlay.insert(row.id, .Some(row)) }
+    let repacked = tree.overlay.len() > max_overlay
+    if repacked {
+        let fresh: Vec<SpatialEntry> = []
+        for row in tree.rows {
+            if !tree.overlay.contains(row.id) { fresh.push(row) }
+        }
+        tree.overlay.for_each { _, value =>
+            if value is .Some(row) { fresh.push(row) }
+        }
+        tree.rows = move fresh
+        tree.overlay = Map.new()
+        tree.levels.clear()
+        pack_spatial(mut tree)
+    }
+    tree.generation = head
+    TreeRefresh { revision: head, touched: ids.len(), buffered: tree.overlay.len(), repacked }
+}
+
+/// Stage point reads first. A failed conversion or expired journal leaves the old tree intact.
+pub fn Database.refresh_intervals(mut db: Database, mut tree: IntervalIndex, max_overlay: u64)
+    -> TreeRefresh needs { std.sys.Fs } fails { Error, kv.Error } {
+    let head = db.revision()?
+    let ix = tree.source.clone()
+    let ids = tree_delta(mut db, ix, tree.instance, tree.generation, head)?
+    let staged = IntervalIndex { instance: db.instance, generation: head }
+    for id in ids {
+        if db.raw.get(tree_key(ix, id)?)? is .Some(data) {
+            let before = staged.entries.len()
+            index_interval(mut staged, ix.kind, ix.fields[2], ix.fields[3], id, data)?
+            if !ix.name.is_empty() && staged.entries.len() == before { fail Error.Corrupt }
+        }
+    }
+    for id in ids { tree.overlay.insert(id, .None) }
+    for row in staged.entries { tree.overlay.insert(row.id, .Some(row)) }
+    let repacked = tree.overlay.len() > max_overlay
+    if repacked {
+        let fresh: Vec<IntervalEntry> = []
+        for row in tree.entries {
+            if !tree.overlay.contains(row.id) { fresh.push(row) }
+        }
+        tree.overlay.for_each { _, value =>
+            if value is .Some(row) { fresh.push(row) }
+        }
+        tree.entries = move fresh
+        tree.overlay = Map.new()
+        pack_intervals(mut tree)
+    }
+    tree.generation = head
+    TreeRefresh { revision: head, touched: ids.len(), buffered: tree.overlay.len(), repacked }
+}

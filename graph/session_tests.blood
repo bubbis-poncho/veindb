@@ -1,0 +1,44 @@
+namespace vein
+
+test "readers keep committed generations through commit and owner close" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("read-images")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        let first = {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [named(0,"z"), named(1,"a"), named(std.u64.MAX,"max")] })?
+            let short: Option<ReadImage> = try db.read_image(QueryBudget { max_bytes: 8 })
+            assert short.is_none()
+            db.read_image(QueryBudget {})?
+        }
+        let tx = db.begin()
+        let second = {
+            errdefer tx.close_quiet()
+            let q = Query.prepare("select id from File order by id")?
+            let unbound = Query.prepare("select id from File where id=?")?
+            let invalid: Option<ReadCursor> = try tx.cursor(unbound)
+            assert invalid.is_none()
+            let c = tx.cursor(q)?
+            let refused: Option<QueryResult> = try tx.fetch(mut c, QueryBudget { max_bytes: 0 })
+            assert refused.is_none()
+            let cap = QueryBudget { max_buffered_rows: 2 }
+            assert tx.fetch(mut c, cap)?.rows.len() == 2
+            assert tx.fetch(mut c, cap)?.rows[0][0] == .UInt(std.u64.MAX)
+            assert tx.fetch(mut c, cap)?.rows.is_empty()
+            tx.put_vertex(named(1,"b"))?
+            assert tx.committed_image(QueryBudget {})?.vertex(1) == first.vertex(1)
+            tx.commit()?
+            let stale: Option<QueryResult> = try tx.fetch(mut c, cap)
+            assert stale.is_none()
+            tx.committed_image(QueryBudget {})?
+        }
+        let owner = tx.rollback()
+        owner.close()?
+        assert first.vertex(1) == .Some(named(1,"a"))
+        assert second.vertex(1) == .Some(named(1,"b"))
+        let read = Query.prepare("select name from File order by name limit 1")?
+        assert first.query(read, QueryBudget {})?.rows[0][0] == .Text("a")
+        assert second.query(read, QueryBudget {})?.rows[0][0] == .Text("b")
+    }
+}

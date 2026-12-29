@@ -1,0 +1,172 @@
+namespace vein
+
+test "typed analytical pages preserve precision and promote after measured scans" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("numeric-pages")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..132 {
+            let time = i.to_i64() - 66
+            let props = "{\"m\":$time.5,\"time\":$time}"
+            batch.vertices.push(Vertex { id: i, kind: "Metric", props })
+        }
+        db.commit(batch)?
+        db.flush()?
+        let cache = NumericCache.new()
+        let query = NumericQuery { kind: "Metric", measure: "m", filter: "time",
+            filter_type: .Timestamp, low: .Some(.Timestamp(0)), high: .Some(.Timestamp(3)) }
+        let budget = ColumnBudget { batch_rows: 65, promote_rows: 250 }
+        let first = db.analyze_numeric(mut cache, query, budget)?
+        assert first.plan == .Rows && first.prior_rows == 0
+        let second = db.analyze_numeric(mut cache, query, budget)?
+        assert second.plan == .Rows && second.prior_rows == 132
+        let built = db.analyze_numeric(mut cache, query, budget)?
+        assert built.plan == .Build && built.prior_rows == 264 && built.row_reads == 132
+        assert built.batches == 3 && built.pruned == 2 && built.cache_bytes == 3 * page_cost(65)
+        assert built.matched == 3 && built.count == 3 && built.average == .Some(1.5)
+        let .Float(total) = built.sum else { fail Error.Corrupt }
+        assert total == 4.5
+        query.low = .Some(.Timestamp(-2))
+        query.high = .Some(.Timestamp(2))
+        let ready = db.analyze_numeric(mut cache, query, budget)?
+        assert ready.plan == .Cached && ready.row_reads == 0 && ready.count == 4
+        let .Some(.Float(smallest)) = ready.min else { fail Error.Corrupt }
+        let .Some(.Float(largest)) = ready.max else { fail Error.Corrupt }
+        assert smallest == -2.5 && largest == 1.5
+        db.remove(65, .Restrict)?
+        let updated = db.analyze_numeric(mut cache, query, budget)?
+        assert updated.plan == .Rows && updated.prior_rows == 0 && updated.count == 3 && cache.bytes() == 0
+        budget.cache_bytes = 1
+        budget.promote_rows = 1
+        assert db.analyze_numeric(mut cache, query, budget)?.plan == .Rows
+        query.mode = .Streaming
+        let streamed = db.analyze_numeric(mut cache, query, budget)?
+        assert streamed.plan == .Streaming && streamed.count == 3 && streamed.cache_bytes == 0
+    }
+}
+
+test "unsigned filtering across the sign boundary, boolean predicates and integer overflow" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("numeric-unsigned")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "D", props: r#"{"m":18446744073709551615,"ok":true,"x":-4}"# },
+            Vertex { id: 2, kind: "D", props: r#"{"m":1,"ok":false,"x":1}"# },
+            Vertex { id: 3, kind: "D", props: r#"{"m":null,"ok":true,"x":2}"# },
+            Vertex { id: 4, kind: "D", props: r#"{"ok":null,"x":4}"# },
+        ] })?
+        let cache = NumericCache.new()
+        let budget = ColumnBudget { batch_rows: 2, promote_rows: 1 }
+        let query = NumericQuery { kind: "D", measure: "m", datatype: .Unsigned,
+            filter: "ok", filter_type: .Bool, low: .Some(.Bool(true)) }
+        let _ = db.analyze_numeric(mut cache, query, budget)?
+        let yes = db.analyze_numeric(mut cache, query, budget)?
+        assert yes.plan == .Build && yes.matched == 2 && yes.count == 1 && yes.pruned == 0
+        let .Unsigned(n) = yes.sum else { fail Error.Corrupt }
+        assert n == std.u64.MAX
+        query.low = .None
+        let overflow: Option<NumericStats> = try db.analyze_numeric(mut cache, query, budget)
+        assert overflow.is_none() && cache.bytes() == yes.cache_bytes
+        query.high = .Some(.Bool(true))
+        let no = db.analyze_numeric(mut cache, query, budget)?
+        assert no.plan == .Cached && no.count == 1 && no.matched == 1 && no.pruned == 1
+        query.measure = "x"
+        query.datatype = .Integer
+        query.filter = "m"
+        query.filter_type = .Unsigned
+        query.high = .None
+        query.low = .Some(.Unsigned(9223372036854775808))
+        query.mode = .Streaming
+        let high = db.analyze_numeric(mut cache, query, budget)?
+        let .Integer(x) = high.sum else { fail Error.Corrupt }
+        assert x == -4 && high.count == 1
+        query.low = .Some(.Integer(0))
+        let invalid: Option<NumericStats> = try db.analyze_numeric(mut cache, query, budget)
+        assert invalid.is_none()
+    }
+}
+
+test "finite float reductions compensate cancellation and signed zero across adjacent pages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("numeric-sum")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "D", props: r#"{"m":1e16,"f":-1.0}"# },
+            Vertex { id: 2, kind: "D", props: r#"{"m":1.0,"f":-0}"# },
+            Vertex { id: 3, kind: "D", props: r#"{"m":-1.0E16,"f":1.0}"# },
+            Vertex { id: 4, kind: "D", props: r#"{"m":2.5,"f":0.0}"# },
+        ] })?
+        let cache = NumericCache.new()
+        let budget = ColumnBudget { batch_rows: 2, promote_rows: 1 }
+        let query = NumericQuery { kind: "D", measure: "m", filter: "f", filter_type: .Float }
+        let modes: Vec<ColumnMode> = [.Rows, .Streaming, .Adaptive, .Adaptive, .Adaptive]
+        for mode in modes {
+            query.mode = mode
+            let result = db.analyze_numeric(mut cache, query, budget)?
+            let .Float(x) = result.sum else { fail Error.Corrupt }
+            assert x == 3.5 && result.average == .Some(0.875)
+        }
+        query.low = .Some(.Float(0.0))
+        query.high = .Some(.Float(1.0))
+        let zero = db.analyze_numeric(mut cache, query, budget)?
+        assert zero.plan == .Cached && zero.count == 2 && zero.average == .Some(1.75)
+        query.low = .Some(.Float(-0.75))
+        query.high = .Some(.Float(-0.5))
+        let empty = db.analyze_numeric(mut cache, query, budget)?
+        assert empty.matched == 0 && empty.count == 0 && empty.average.is_none()
+        assert empty.min.is_none() && empty.max.is_none()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "D", props: r#"{"m":1e308}"# },
+            Vertex { id: 2, kind: "D", props: r#"{"m":1e308}"# },
+        ] })?
+        query.low = .None
+        query.high = .None
+        let overflow: Option<NumericStats> = try db.analyze_numeric(mut cache, query, budget)
+        assert overflow.is_none()
+    }
+}
+
+test "typed analytical cache accounts for source work and rejects foreign and wrong-type reuse" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("numeric-owner")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "D", props: r#"{"m":1.25}"# },
+            Vertex { id: 2, kind: "Other", props: r#"{"m":"wrong kind"}"# },
+        ] })?
+        other.commit(Batch { vertices: [Vertex { id: 1, kind: "D", props: r#"{"m":-4.25}"# }] })?
+        let cache = NumericCache.new()
+        let budget = ColumnBudget { batch_rows: 1, promote_rows: 1 }
+        let q = NumericQuery { kind: "D", measure: "m" }
+        let _ = db.analyze_numeric(mut cache, q, budget)?
+        let built = db.analyze_numeric(mut cache, q, budget)?
+        assert built.plan == .Build && built.examined == 1 && built.row_reads == 2
+        let small: Option<NumericStats> = try db.analyze_numeric(mut cache, q, ColumnBudget {
+            batch_rows: 1, promote_rows: 1, max_examined: 1,
+        })
+        assert small.is_none()
+        let short: Option<NumericStats> = try db.analyze_numeric(mut cache, q, ColumnBudget {
+            batch_rows: 1, promote_rows: 1, max_record_bytes: 8,
+        })
+        assert short.is_none()
+        q.datatype = .Unsigned
+        let wrong: Option<NumericStats> = try db.analyze_numeric(mut cache, q, budget)
+        assert wrong.is_none()
+        q.datatype = .Float
+        assert db.analyze_numeric(mut cache, q, budget)?.plan == .Cached
+        let result = other.analyze_numeric(mut cache, q, budget)?
+        assert result.plan == .Rows && result.average == .Some(-4.25)
+        cache.clear()
+        assert cache.bytes() == 0
+    }
+}

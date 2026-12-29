@@ -1,0 +1,555 @@
+namespace vein
+
+priv struct SqlReader { priv sql: str, priv at: u64 = 0 }
+
+priv fn sql_space(ch: u8) -> bool { ch == 32 || ch == 9 || ch == 10 || ch == 13 }
+
+priv fn sql_digit(ch: u8) -> bool { ch >= 48 && ch <= 57 }
+
+priv fn sql_alpha(ch: u8) -> bool {
+    (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+priv fn SqlReader.space(mut r: SqlReader) {
+    while r.at < r.sql.len() && sql_space(r.sql.byte(r.at)) { r.at += 1 }
+}
+
+priv fn SqlReader.take(mut r: SqlReader, token: str) -> bool {
+    r.space()
+    if r.sql.len() - r.at < token.len() { return false }
+    for i in 0..token.len() {
+        let c = r.sql.byte(r.at + i)
+        let upper = if c >= 97 && c <= 122 { c - 32 } else { c }
+        if upper != token.byte(i) { return false }
+    }
+    let end = r.at + token.len()
+    if sql_alpha(token.byte(0)) && end < r.sql.len() {
+        let c = r.sql.byte(end)
+        if sql_alpha(c) || sql_digit(c) { return false }
+    }
+    r.at = end
+    true
+}
+
+priv fn SqlReader.ident(mut r: SqlReader) -> str fails { Error } {
+    r.space()
+    if r.at >= r.sql.len() || !sql_alpha(r.sql.byte(r.at)) { fail Error.InvalidRecord }
+    let start = r.at
+    while r.at < r.sql.len() {
+        let c = r.sql.byte(r.at)
+        if !sql_alpha(c) && !sql_digit(c) { break }
+        r.at += 1
+    }
+    r.sql[start..r.at].clone()
+}
+
+priv fn SqlReader.field(mut r: SqlReader) -> str fails { Error } {
+    let field = r.ident()?
+    if field == "props" && r.take(".") {
+        let key = r.ident()?
+        return "props.$key"
+    }
+    field
+}
+
+priv fn SqlReader.string(mut r: SqlReader) -> str fails { Error } {
+    let result: str = ""
+    let start = r.at
+    while r.at < r.sql.len() {
+        if r.sql.byte(r.at) != 39 {
+            r.at += 1
+            continue
+        }
+        result.push(r.sql[start..r.at])
+        r.at += 1
+        if r.at == r.sql.len() || r.sql.byte(r.at) != 39 { return result }
+        result.push("'")
+        r.at += 1
+        start = r.at
+    }
+    fail Error.InvalidRecord
+}
+
+priv fn SqlReader.integer(mut r: SqlReader) -> str fails { Error } {
+    r.space()
+    let start = r.at
+    if r.at < r.sql.len() && r.sql.byte(r.at) == 45 { r.at += 1 }
+    let digits = r.at
+    while r.at < r.sql.len() && sql_digit(r.sql.byte(r.at)) { r.at += 1 }
+    if r.at == digits { fail Error.InvalidRecord }
+    if r.at < r.sql.len() && sql_alpha(r.sql.byte(r.at)) { fail Error.InvalidRecord }
+    r.sql[start..r.at].clone()
+}
+
+priv fn SqlReader.value(mut r: SqlReader) -> SqlValue fails { Error } {
+    if r.take("?") { return .Param }
+    if r.take("'") { return .Text(r.string()?) }
+    if r.take("TRUE") { return .Bool(true) }
+    if r.take("FALSE") { return .Bool(false) }
+    if r.take("NULL") { return .Null }
+    let literal = r.integer()?
+    if literal.starts_with("-") {
+        let num = std.num.parse_i64(literal) catch { _ => fail Error.InvalidRecord }
+        return .Int(num)
+    }
+    let num = std.num.parse_u64(literal) catch { _ => fail Error.InvalidRecord }
+    .UInt(num)
+}
+
+priv fn SqlReader.operator(mut r: SqlReader) -> Compare fails { Error } {
+    if r.take("=") { return .Eq }
+    if r.take("<>") || r.take("!=") { return .Ne }
+    if r.take("<=") { return .Le }
+    if r.take(">=") { return .Ge }
+    if r.take("<") { return .Lt }
+    if r.take(">") { return .Gt }
+    if r.take("IS") {
+        let negated = r.take("NOT")
+        if !r.take("NULL") { fail Error.InvalidRecord }
+        return if negated { .IsNotNull } else { .IsNull }
+    }
+    fail Error.InvalidRecord
+}
+
+/// Prepare exactly one SELECT. Reject trailing statements, invalid tokens
+/// and unsupported syntax before any database access.
+pub fn Query.prepare(sql: str) -> Query fails { Error } {
+    let stmt = parse_read(sql)?
+    if stmt.time.is_some() || stmt.explain { fail Error.InvalidRecord }
+    stmt.query
+}
+
+priv struct Read {
+    query: Query,
+    time: Option<TemporalSelection>,
+    explain: bool,
+    analyze: bool,
+}
+
+priv fn parse_read(sql: str) -> Read fails { Error } {
+    if sql.len() > 65536 { fail Error.TooLarge }
+    let r = SqlReader { sql: sql.clone() }
+    let explain = r.take("EXPLAIN")
+    let analyze = explain && r.take("ANALYZE")
+    if !r.take("SELECT") { fail Error.InvalidRecord }
+    let q = Query { kind: "" }
+    if !r.take("*") {
+        q.columns.clear()
+        q.columns.push(r.field()?)
+        while r.take(",") { q.columns.push(r.field()?) }
+    }
+    if !r.take("FROM") { fail Error.InvalidRecord }
+    q.kind = r.ident()?
+    if r.take("WHERE") {
+        loop {
+            let field = r.field()?
+            let op = r.operator()?
+            let value: SqlValue = if op == .IsNull || op == .IsNotNull { .Null } else { r.value()? }
+            q.predicates.push(Predicate { field, op, value })
+            if !r.take("AND") { break }
+        }
+    }
+    if r.take("ORDER") {
+        if !r.take("BY") { fail Error.InvalidRecord }
+        q.order_by = r.field()?
+        q.descending = r.take("DESC")
+        if !q.descending { let _ = r.take("ASC") }
+    }
+    if r.take("LIMIT") {
+        let n = r.integer()?
+        q.limit = std.num.parse_u64(n) catch { _ => fail Error.InvalidLimit }
+    }
+    let time = temporal_suffix(mut r)?
+    let _ = r.take(";")
+    r.space()
+    if r.at != sql.len() { fail Error.InvalidRecord }
+    Read { query: q, time, explain, analyze }
+}
+
+priv fn sql_require_token(mut r: SqlReader, token: str) fails { Error } {
+    if !r.take(token) { fail Error.InvalidRecord }
+}
+
+priv fn sql_reference(mut r: SqlReader) -> str fails { Error } {
+    let source = r.ident()?
+    if !r.take(".") { return source }
+    let field = r.field()?
+    "$source.$field"
+}
+
+priv fn sql_direction(mut r: SqlReader) -> bool {
+    if r.take("DESC") { return true }
+    let _ = r.take("ASC")
+    false
+}
+
+priv fn sql_term(mut r: SqlReader) -> ProjectionTerm fails { Error } {
+    let term = ProjectionTerm { field: "" }
+    let saved = r.at
+    if r.take("ROW_NUMBER") { term.op = .RowNumber }
+    else if r.take("RANK") { term.op = .Rank }
+    else if r.take("DENSE_RANK") { term.op = .DenseRank }
+    if window_op(term.op) && r.take("(") {
+        sql_require_token(mut r, ")")?
+        sql_require_token(mut r, "OVER")?
+        sql_require_token(mut r, "(")?
+        if r.take("PARTITION") {
+            sql_require_token(mut r, "BY")?
+            term.other = sql_reference(mut r)?
+        }
+        sql_require_token(mut r, "ORDER")?
+        sql_require_token(mut r, "BY")?
+        term.field = sql_reference(mut r)?
+        term.descending = sql_direction(mut r)
+        sql_require_token(mut r, ")")?
+    } else {
+        r.at = saved
+        term.op = .Field
+        let start = r.at
+        if r.take("COUNT") { term.op = .Count }
+        else if r.take("SUM") { term.op = .Sum }
+        else if r.take("MIN") { term.op = .Min }
+        else if r.take("MAX") { term.op = .Max }
+        if term.op != .Field && r.take("(") {
+            if term.op == .Count && r.take("*") { term.field = "*" }
+            else { term.field = sql_reference(mut r)? }
+            sql_require_token(mut r, ")")?
+        } else {
+            r.at = start
+            term.op = .Field
+            term.field = sql_reference(mut r)?
+            if r.take("+") { term.op = .Add }
+            else if r.take("-") { term.op = .Subtract }
+            else if r.take("*") { term.op = .Multiply }
+            if term.op != .Field { term.other = sql_reference(mut r)? }
+        }
+    }
+    if r.take("AS") { term.alias = r.ident()? }
+    term
+}
+
+priv fn sql_condition(mut r: SqlReader, field: str) -> Predicate fails { Error } {
+    let op = r.operator()?
+    let value: SqlValue = if op == .IsNull || op == .IsNotNull { .Null } else { r.value()? }
+    Predicate { field: field.clone(), op, value }
+}
+
+priv fn sql_subquery(mut r: SqlReader) -> Query fails { Error } {
+    sql_require_token(mut r, "(")?
+    sql_require_token(mut r, "SELECT")?
+    let key = r.field()?
+    sql_require_token(mut r, "FROM")?
+    let kind = r.ident()?
+    let q = Query { kind, columns: [key] }
+    if r.take("WHERE") {
+        loop {
+            let field = r.field()?
+            q.predicates.push(sql_condition(mut r, field)?)
+            if !r.take("AND") { break }
+        }
+    }
+    sql_require_token(mut r, ")")?
+    q
+}
+
+/// Typed Select targets an explicit Database or Historical receiver. Only
+/// Database.read resolves a temporal suffix in the statement itself.
+pub fn Select.prepare(sql: str) -> Select fails { Error } {
+    let (stmt, time) = parse_relational(sql)?
+    if time.is_some() { fail Error.InvalidRecord }
+    stmt
+}
+
+priv fn parse_relational(sql: str) -> (Select, Option<TemporalSelection>) fails { Error } {
+    if sql.len() > 65536 { fail Error.TooLarge }
+    let r: SqlReader = SqlReader { sql: sql.clone() }
+    sql_require_token(mut r, "SELECT")?
+    let stmt = Select { kind: "", terms: [sql_term(mut r)?] }
+    while r.take(",") { stmt.terms.push(sql_term(mut r)?) }
+    sql_require_token(mut r, "FROM")?
+    stmt.kind = r.ident()?
+    if r.take("JOIN") {
+        let kind = r.ident()?
+        sql_require_token(mut r, "ON")?
+        let left = sql_reference(mut r)?
+        sql_require_token(mut r, "=")?
+        let right = sql_reference(mut r)?
+        stmt.join = .Some(EquiJoin { kind, left, right })
+    }
+    if r.take("WHERE") {
+        loop {
+            let field = sql_reference(mut r)?
+            if r.take("IN") {
+                stmt.membership = .Some(Membership { field, source: sql_subquery(mut r)? })
+                break
+            }
+            stmt.predicates.push(sql_condition(mut r, field)?)
+            if !r.take("AND") { break }
+        }
+    }
+    if r.take("GROUP") {
+        sql_require_token(mut r, "BY")?
+        stmt.group_by = sql_reference(mut r)?
+    }
+    if r.take("ORDER") {
+        sql_require_token(mut r, "BY")?
+        stmt.order_by = sql_reference(mut r)?
+        stmt.descending = sql_direction(mut r)
+    }
+    if r.take("LIMIT") {
+        let n = r.integer()?
+        stmt.limit = std.num.parse_u64(n) catch { _ => fail Error.InvalidLimit }
+    }
+    let time = temporal_suffix(mut r)?
+    let _ = r.take(";")
+    r.space()
+    if r.at != sql.len() { fail Error.InvalidRecord }
+    (stmt, time)
+}
+
+pub fn Select.bind(stmt: Select, args: [SqlValue]) -> Select fails { Error } {
+    let bound = stmt.clone()
+    let pos: u64 = 0
+    for p in mut bound.predicates {
+        if p.value is .Param {
+            if pos >= args.len() || args[pos] is .Param { fail Error.InvalidRecord }
+            p.value = args[pos].clone()
+            pos += 1
+        }
+    }
+    if stmt.membership is .Some(filter) {
+        bound.membership = .Some(Membership {
+            field: filter.field.clone(),
+            source: filter.source.bind(args[pos..args.len()])?,
+        })
+    } else if pos != args.len() { fail Error.InvalidRecord }
+    bound
+}
+
+priv fn pattern_slot(mut p: Pattern, name: str) {
+    for i in 0..p.parameters.len() {
+        if p.parameters[i] == name {
+            p.bindings.push(i)
+            return
+        }
+    }
+    p.bindings.push(p.parameters.len())
+    p.parameters.push(name.clone())
+}
+
+priv fn pattern_field(mut r: SqlReader, path: str) -> str fails { Error } {
+    let pos = r.at
+    if r.take("LENGTH") && r.take("(") {
+        let alias = r.ident()?
+        if alias != path { fail Error.InvalidRecord }
+        sql_require_token(mut r, ")")?
+        return "length($alias)"
+    }
+    r.at = pos
+    sql_reference(mut r)?
+}
+
+priv fn pattern_step(mut r: SqlReader) -> PatternSegment fails { Error } {
+    let incoming = r.take("<-")
+    if !incoming { sql_require_token(mut r, "-")? }
+    sql_require_token(mut r, "[")?
+    let edge: str = ""
+    if !r.take(":") {
+        edge = r.ident()?
+        sql_require_token(mut r, ":")?
+    }
+    let label = r.ident()?
+    let lo: u64 = 1
+    let hi: u64 = 1
+    if r.take("*") {
+        if !r.take("..") {
+            let from = r.integer()?
+            lo = std.num.parse_u64(from) catch { _ => fail Error.InvalidLimit }
+            hi = lo
+            if r.take("..") {
+                let to = r.integer()?
+                hi = std.num.parse_u64(to) catch { _ => fail Error.InvalidLimit }
+            }
+        } else {
+            let to = r.integer()?
+            hi = std.num.parse_u64(to) catch { _ => fail Error.InvalidLimit }
+        }
+        if lo > hi || hi > 64 || !edge.is_empty() { fail Error.InvalidLimit }
+    }
+    sql_require_token(mut r, "]")?
+    if incoming { sql_require_token(mut r, "-")? }
+    else { sql_require_token(mut r, "->")? }
+    sql_require_token(mut r, "(")?
+    let end = r.ident()?
+    sql_require_token(mut r, ":")?
+    let target = r.ident()?
+    sql_require_token(mut r, ")")?
+    PatternSegment {
+        end_alias: end, end_kind: target, label, direction: if incoming { .In } else { .Out },
+        min_hops: lo, max_hops: hi, edge_alias: edge,
+    }
+}
+
+/// Parse one bounded directed Cypher MATCH and require complete input.
+pub fn Pattern.prepare(text: str) -> Pattern fails { Error } {
+    if text.len() > 65536 { fail Error.TooLarge }
+    let r = SqlReader { sql: text.clone() }
+    sql_require_token(mut r, "MATCH")?
+    let path: str = ""
+    if !r.take("(") {
+        path = r.ident()?
+        sql_require_token(mut r, "=")?
+        sql_require_token(mut r, "(")?
+    }
+    let start = r.ident()?
+    sql_require_token(mut r, ":")?
+    let source = r.ident()?
+    sql_require_token(mut r, ")")?
+    let first = pattern_step(mut r)?
+    let p = Pattern {
+        start_alias: start, start_kind: source, path_alias: path,
+        end_alias: first.end_alias.clone(), end_kind: first.end_kind.clone(), label: first.label.clone(),
+        direction: first.direction, min_hops: first.min_hops, max_hops: first.max_hops,
+        edge_alias: first.edge_alias.clone(),
+    }
+    let hops = first.max_hops
+    loop {
+        let pos = r.at
+        if !r.take("-") && !r.take("<-") { break }
+        r.at = pos
+        let step = pattern_step(mut r)?
+        hops += step.max_hops
+        if hops > 64 || p.continuation.len() >= 63 { fail Error.InvalidLimit }
+        p.continuation.push(step)
+    }
+    if r.take("WHERE") {
+        loop {
+            let field = pattern_field(mut r, p.path_alias)?
+            let op = r.operator()?
+            let value: SqlValue = .Null
+            if op != .IsNull && op != .IsNotNull {
+                if r.take("$") {
+                    let key = r.ident()?
+                    pattern_slot(mut p, key)
+                    value = .Param
+                } else {
+                    value = r.value()?
+                    if value is .Param { fail Error.InvalidRecord }
+                }
+            }
+            p.filters.push(Predicate { field, op, value })
+            if !r.take("AND") { break }
+        }
+    }
+    sql_require_token(mut r, "RETURN")?
+    loop {
+        let field = pattern_field(mut r, p.path_alias)?
+        if r.take("AS") { p.columns.push(r.ident()?) }
+        else { p.columns.push(field.clone()) }
+        p.fields.push(field)
+        if !r.take(",") { break }
+    }
+    if r.take("ORDER") {
+        sql_require_token(mut r, "BY")?
+        p.order_by = pattern_field(mut r, p.path_alias)?
+        p.descending = sql_direction(mut r)
+    }
+    if r.take("LIMIT") {
+        let n = r.integer()?
+        p.limit = std.num.parse_u64(n) catch { _ => fail Error.InvalidLimit }
+    }
+    let _ = r.take(";")
+    r.space()
+    if r.at != text.len() { fail Error.InvalidRecord }
+    p
+}
+
+/// Read-only dispatcher shared by the ABI and pilot. All SELECT inputs
+/// share the same optional valid instant and revision, snapshot or branch.
+pub fn Database.read(mut db: Database, sql: str, args: [SqlValue], budget: QueryBudget)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    let reader = SqlReader { sql: sql.clone() }
+    if reader.take("MATCH") { return db.pattern(Pattern.prepare(sql)?.bind(args)?, budget)? }
+    let simple = try parse_read(sql)
+    if simple is .Ok(stmt) {
+        if stmt.time is .Some(time) {
+            if stmt.explain { fail Error.InvalidRecord }
+            return temporal_read(mut db, stmt.query, time, args, budget)?
+        }
+        let q = stmt.query.bind(args)?
+        if !stmt.explain { return db.query(q, budget)? }
+        let path = db.explain(q)?
+        let stats = if stmt.analyze { db.query(q, budget)?.stats } else { QueryStats { plan: path.plan } }
+        let plan = std.text.show(path.plan)
+        let ordering = match path.ordering {
+            .Unordered => "Unordered"
+            .Source => "Source"
+            .TopK => "TopK"
+            .Sort => "Sort"
+        }
+        let estimate: SqlValue = if path.estimated_rows is .Some(n) { .UInt(n) } else { .Null }
+        return QueryResult {
+            columns: ["plan", "index", "executed", "examined", "matched", "returned",
+                "estimated_rows", "estimate_capped", "sampled_paths", "ordering"],
+            rows: [[.Text(plan), .Text(path.index_name.clone()), .Bool(stmt.analyze),
+                .UInt(stats.examined), .UInt(stats.matched), .UInt(stats.returned),
+                estimate, .Bool(path.estimate_capped), .UInt(path.sampled_paths), .Text(ordering)]],
+            stats,
+        }
+    }
+    let (stmt, suffix) = parse_relational(sql)?
+    if suffix is .Some(time) {
+        let start = temporal_start(time, args.len())?
+        let bound = stmt.bind(args[0..start])?
+        let (state, valid) = temporal_view(mut db, time, args, start)?
+        return historical_select(state, bound, budget, valid)?
+    }
+    db.select(stmt.bind(args)?, budget)?
+}
+
+/// Metadata commands are intentionally separate from the read-only dispatcher.
+pub fn Database.control(mut db: Database, sql: str) -> str needs { std.sys.Fs } fails { Error, kv.Error } {
+    if sql.len() > 65536 { fail Error.TooLarge }
+    let r = SqlReader { sql: sql.clone() }
+    let verb = if r.take("CREATE") {
+        if r.take("SNAPSHOT") { "snapshot" }
+        else if r.take("BRANCH") { "branch" }
+        else { fail Error.InvalidRecord }
+    } else if r.take("DIFF") { "diff" }
+    else if r.take("MERGE") { "merge" }
+    else { fail Error.InvalidRecord }
+    let name = r.ident()?
+    let base = ""
+    if verb == "branch" {
+        sql_require_token(mut r, "FROM")?
+        base = r.ident()?
+    }
+    if verb == "diff" || verb == "merge" {
+        sql_require_token(mut r, if verb == "diff" { "AGAINST" } else { "INTO" })?
+        sql_require_token(mut r, "MAIN")?
+    }
+    let _ = r.take(";")
+    r.space()
+    if r.at != sql.len() { fail Error.InvalidRecord }
+    if verb == "diff" { return std.json.encode(db.compare_main(name)?) }
+    if verb == "merge" { db.merge(name)? }
+    else if verb == "branch" { db.branch(name, base)? }
+    else { db.name_snapshot(name)? }
+    "OK"
+}
+
+// Share the scanner with prepared hybrid SQL. Blood resolves private methods
+// in their declaring file. These helpers keep the reader package-private.
+priv fn sql_take(mut r: SqlReader, token: str) -> bool { r.take(token) }
+priv fn sql_ident(mut r: SqlReader) -> str fails { Error } { r.ident()? }
+priv fn sql_key(mut r: SqlReader) -> str fails { Error } { r.field()? }
+priv fn sql_value(mut r: SqlReader) -> SqlValue fails { Error } { r.value()? }
+priv fn sql_operator(mut r: SqlReader) -> Compare fails { Error } { r.operator()? }
+priv fn sql_space_skip(mut r: SqlReader) { r.space() }
+priv fn sql_decimal(mut r: SqlReader) -> f64 fails { Error } {
+    r.space()
+    let start = r.at
+    let _ = r.integer()?
+    if r.take(".") { let _ = r.integer()? }
+    std.num.parse_f64(r.sql[start..r.at]) catch { _ => fail Error.InvalidRecord }
+}

@@ -1,0 +1,71 @@
+namespace vein
+
+/// A reader owns the visible vertex set at one committed revision. It has
+/// no reference to mutable KV pages, so it can move to another thread.
+@derive(std.Json)
+pub struct ReadImage {
+    pub revision: u64,
+    pub vertices: Vec<Vertex> = [],
+}
+
+pub fn Database.read_image(mut db: Database, budget: QueryBudget) -> ReadImage
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let image = ReadImage { revision: db.revision()? }
+    let remaining = budget.max_bytes
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, data =>
+        if k.len() != 9 { fault = .Some(.Corrupt) }
+        else if data.len() > remaining || image.vertices.len() >= budget.max_buffered_rows ||
+            image.vertices.len() >= budget.max_examined { fault = .Some(.TooLarge) }
+        else {
+            remaining -= data.len()
+            match try decode_vertex(data, std.bytes.load_u64_be(k, 1)) {
+                .Ok(v) => image.vertices.push(v.clone())
+                .Err(e) => { fault = .Some(e) }
+            }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    image
+}
+
+pub fn ReadImage.vertex(image: ReadImage, id: u64) -> Option<Vertex> {
+    let left: u64 = 0
+    let right = image.vertices.len()
+    while left < right {
+        let i = left + (right - left) / 2
+        if image.vertices[i].id < id { left = i + 1 }
+        else { right = i }
+    }
+    if left == image.vertices.len() || image.vertices[left].id != id { return .None }
+    .Some(image.vertices[left].clone())
+}
+
+pub fn Transaction.committed_image(mut tx: Transaction, budget: QueryBudget) -> ReadImage
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    tx.db.read_image(budget)?
+}
+
+pub fn Transaction.committed_read(mut tx: Transaction, sql: str, args: [SqlValue], budget: QueryBudget)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    tx.db.read(sql, args, budget)?
+}
+
+/// Seekable ascending-ID cursor for an open writer. The cursor refuses to
+/// mix committed revisions, even if an intervening update is unrelated.
+pub struct ReadCursor {
+    priv owner: u64,
+    priv revision: u64,
+    priv q: Query,
+    priv start: u64 = 0,
+    priv complete: bool = false,
+}
+
+pub fn Transaction.cursor(mut tx: Transaction, q: Query) -> ReadCursor
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if !q.order_by.is_empty() && (q.order_by != "id" || q.descending) { fail Error.InvalidRecord }
+    if q.kind.is_empty() || q.kind.len() > 1024 || q.columns.is_empty() { fail Error.InvalidRecord }
+    for p in q.predicates { if p.value is .Param { fail Error.InvalidRecord } }
+    ReadCursor { owner: tx.db.instance, revision: tx.db.revision()?, q: q.clone(), complete: q.limit == 0 }
+}

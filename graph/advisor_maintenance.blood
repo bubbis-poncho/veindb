@@ -1,0 +1,217 @@
+namespace vein
+
+/// Explicit caps for one opt-in change. Bytes count logical input, output
+/// and key work. This is independent of allocator and storage-engine overhead.
+@derive(Copy)
+pub struct MaintenanceBudget {
+    pub max_vertices: u64 = 10000,
+    pub max_index_entries: u64 = 100000,
+    pub max_bytes: u64 = 16777216,
+}
+
+pub struct Optimization {
+    priv instance: u64,
+    priv before: Catalog,
+    priv after: Catalog,
+    priv index: Index,
+    priv baseline: QuerySample,
+    priv observer: u64,
+    priv initial_ops: u64,
+    priv initial_mutations: u64,
+}
+
+pub fn Optimization.added(change: Optimization) -> Index { change.index.clone() }
+
+priv fn allowed_candidate(ix: Index, catalog: Catalog) -> bool {
+    if ix.unique || ix.fields.len() > 8 { return false }
+    for field in ix.fields {
+        let eligible = false
+        for col in catalog.columns {
+            if col.kind != ix.kind || col.field != field { continue }
+            if col.datatype == "int" || col.datatype == "uint" || col.datatype == "bool" {
+                eligible = true
+            }
+        }
+        if !eligible { return false }
+    }
+    true
+}
+
+priv fn maintenance_charge(mut remaining: MaintenanceBudget, bytes: u64) fails { Error } {
+    if remaining.max_bytes < bytes { fail Error.TooLarge }
+    remaining.max_bytes -= bytes
+}
+
+priv fn maintenance_entry(mut remaining: MaintenanceBudget, bytes: u64) fails { Error } {
+    if remaining.max_index_entries == 0 { fail Error.TooLarge }
+    remaining.max_index_entries -= 1
+    maintenance_charge(mut remaining, bytes)?
+}
+
+priv fn maintenance_row(mut remaining: MaintenanceBudget, catalog: Catalog,
+    key: [u8], data: [u8]) fails { Error } {
+    if remaining.max_vertices == 0 { fail Error.TooLarge }
+    remaining.max_vertices -= 1
+    maintenance_charge(mut remaining, key.len() + data.len())?
+    if key.len() != 9 { fail Error.Corrupt }
+    let v = decode_vertex(data, std.bytes.load_u64_be(key, 1))?
+    let totals: Map<str, Corpus> = Map.new()
+    for ix in catalog.indexes {
+        for entry in index_entries(ix, v, mut totals)? {
+            maintenance_entry(mut remaining, entry.key.len() + entry.value.len() + 9)?
+        }
+    }
+}
+
+// Catalog migration rebuilds all secondary indexes. Budget that entire cost
+// before writing anything, including work on indexes other than the candidate.
+priv fn maintenance_preflight(db: Database, catalog: Catalog, budget: MaintenanceBudget)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let remaining = budget
+    for ix in catalog.indexes {
+        if ix.full_text { maintenance_entry(mut remaining, secondary_prefix(ix.name)?.len() + 16 + 9)? }
+    }
+    let overhead = 2 * std.json.encode(catalog).len() + 256
+    maintenance_charge(mut remaining, overhead)?
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"X", { k, v =>
+        let outcome = try maintenance_entry(mut remaining, k.len() + v.len() + 9)
+        if outcome is .Err(e) { fault = .Some(e) }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, v =>
+        let outcome = try maintenance_row(mut remaining, catalog, k, v)
+        if outcome is .Err(e) { fault = .Some(e) }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+}
+
+/// Add at most one nonunique scalar index for a repeatedly low-yield scan.
+/// Explicitly opt in. This method never removes existing user indexes.
+pub fn Advisor.optimize(a: Advisor, mut db: Database, policy: AdvicePolicy, budget: MaintenanceBudget)
+    -> Option<Optimization> needs { std.sys.Fs } fails { Error, kv.Error } {
+    if a.instance != db.instance { fail Error.Conflict }
+    let before = db.catalog()?
+    if before.version >= std.u64.MAX - 1 { fail Error.TooLarge }
+    for i in 0..a.samples.len() {
+        let sample = a.samples[i]
+        if sample.shape.version != before.version || sample.shape.plan != .Scan { continue }
+        if sample.calls < policy.min_calls || sample.examined < policy.min_examined ||
+            sample.examined == 0 || sample.matched > sample.examined / 4 { continue }
+        let .Some(ix) = suggestion(sample.shape, before, i) else { continue }
+        if !allowed_candidate(ix, before) { continue }
+        let after = before.clone()
+        after.indexes.push(ix.clone())
+        after.version += 1
+        maintenance_preflight(db, after, budget)?
+        db.migrate(after)?
+        return .Some(Optimization { instance: db.instance, before, after, index: ix, baseline: sample.clone(),
+            observer: a.identity, initial_ops: a.operations, initial_mutations: a.mutations, })
+    }
+    .None
+}
+
+/// Roll back this catalog change only. Preserve intervening data updates and
+/// refuse to overwrite a newer schema or act on a different database handle.
+pub fn Optimization.undo(change: Optimization, mut db: Database, budget: MaintenanceBudget)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if change.instance != db.instance || db.catalog()? != change.after { fail Error.Conflict }
+    let next = change.before.clone()
+    next.version = change.after.version + 1
+    maintenance_preflight(db, next, budget)?
+    db.migrate(next)?
+}
+
+@derive(Copy, std.Eq)
+pub enum TrialDecision { Collect, Keep, Revert, Reverted }
+
+@derive(Copy)
+pub struct TrialPolicy {
+    pub min_calls: u64 = 10,
+    pub min_reduction: f64 = 0.5,
+    pub auto_undo: bool = false,
+    pub max_mean_ns: Option<u64> = .None,
+    pub max_operations_per_mutation: Option<u64> = .None,
+    pub min_mutations: u64 = 1,
+}
+
+pub struct TrialReport {
+    pub decision: TrialDecision = .Collect,
+    pub baseline_per_call: f64,
+    pub measured_per_call: f64 = 0.0,
+    pub baseline_ns: f64,
+    pub mean_ns: f64 = 0.0,
+    pub mutations: u64 = 0,
+    pub operations_per_mutation: f64 = 0.0,
+    pub calls: u64 = 0,
+    pub index_calls: u64 = 0,
+    pub dropped: u64 = 0,
+}
+
+priv fn same_request(a: QueryShape, b: QueryShape) -> bool {
+    a.kind == b.kind && a.columns == b.columns && a.fields == b.fields &&
+    a.comparisons == b.comparisons && a.order_by == b.order_by &&
+    a.descending == b.descending && a.limit == b.limit
+}
+
+/// Evaluate all post-migration plans for the triggering shape, including
+/// executions that ignored the new index. A dropped sample blocks automation.
+pub fn Advisor.review(a: Advisor, mut db: Database, trial: Optimization, policy: TrialPolicy,
+    budget: MaintenanceBudget) -> TrialReport needs { std.sys.Fs } fails { Error, kv.Error } {
+    if a.identity != trial.observer || db.instance != a.instance || db.instance != trial.instance || db.catalog()? != trial.after {
+        fail Error.Conflict
+    }
+    if policy.min_mutations == 0 || policy.min_calls == 0 || !policy.min_reduction.is_finite() ||
+        policy.min_reduction < 0.0 || policy.min_reduction > 1.0 { fail Error.InvalidLimit }
+    let report = TrialReport {
+        baseline_per_call: trial.baseline.examined.to_f64() / trial.baseline.calls.to_f64(),
+        baseline_ns: trial.baseline.total_ns.to_f64() / trial.baseline.calls.to_f64(),
+        dropped: a.dropped,
+    }
+    if a.mutations < trial.initial_mutations || a.operations < trial.initial_ops { fail Error.Conflict }
+    report.mutations = a.mutations - trial.initial_mutations
+    if report.mutations > 0 {
+        report.operations_per_mutation = (a.operations - trial.initial_ops).to_f64() / report.mutations.to_f64()
+    }
+    let elapsed: u64 = 0
+    let examined: u64 = 0
+    for sample in a.samples {
+        if sample.shape.version != trial.after.version || !same_request(sample.shape, trial.baseline.shape) {
+            continue
+        }
+        report.calls = plus_count(report.calls, sample.calls)
+        elapsed = plus_count(elapsed, sample.total_ns)
+        examined = plus_count(examined, sample.examined)
+        if sample.shape.plan == .Secondary && sample.shape.index_name == trial.index.name {
+            report.index_calls = plus_count(report.index_calls, sample.calls)
+        }
+    }
+    if report.calls > 0 {
+        report.measured_per_call = examined.to_f64() / report.calls.to_f64()
+        report.mean_ns = elapsed.to_f64() / report.calls.to_f64()
+    }
+    if elapsed == std.u64.MAX || trial.baseline.total_ns == std.u64.MAX ||
+        a.operations == std.u64.MAX || a.mutations == std.u64.MAX { return report }
+    let within_cost = true
+    if policy.max_mean_ns is .Some(limit) {
+        if elapsed == 0 { return report }
+        if report.mean_ns > limit.to_f64() { within_cost = false }
+    }
+    if policy.max_operations_per_mutation is .Some(limit) {
+        if report.mutations < policy.min_mutations { return report }
+        if report.operations_per_mutation > limit.to_f64() { within_cost = false }
+    }
+    if report.dropped > 0 || report.calls < policy.min_calls || report.calls == std.u64.MAX ||
+        examined == std.u64.MAX || trial.baseline.examined == std.u64.MAX ||
+        trial.baseline.calls == std.u64.MAX { return report }
+    if within_cost && report.index_calls > 0 &&
+       report.measured_per_call <= report.baseline_per_call * (1.0 - policy.min_reduction) {
+        report.decision = .Keep
+    } else if policy.auto_undo {
+        trial.undo(mut db, budget)?
+        report.decision = .Reverted
+    } else { report.decision = .Revert }
+    report
+}

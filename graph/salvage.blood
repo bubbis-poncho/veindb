@@ -1,0 +1,181 @@
+namespace vein
+
+/// Per-file checksums bind the active WAL prefix to the same immutable
+/// tables, blobs and manifest. They detect accidental damage only.
+@derive(std.Json, std.Eq)
+pub struct ReceiptFile {
+    pub name: str,
+    pub length: u64,
+    pub checksum: u64,
+}
+
+@derive(std.Json, std.Eq)
+pub struct WalReceipt {
+    pub revision: u64,
+    pub archive_length: u64,
+    pub archive_checksum: u64,
+    pub wal: str,
+    pub files: Vec<ReceiptFile> = [],
+}
+
+@derive(std.Json)
+pub struct PrefixRecovery {
+    pub output: str,
+    pub revision: u64,
+    pub retained_wal_bytes: u64,
+    pub discarded_wal_bytes: u64,
+    pub damaged_wal_checksum: u64,
+    pub archive_checksum: u64,
+}
+
+priv fn receipt_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        let digit = c >= 48 && c <= 57
+        if !letter && !digit && c != 95 && c != 45 && c != 46 { return false }
+    }
+    true
+}
+
+priv fn read_receipt_file(dir: str, name: str, mut left: u64)
+    -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !receipt_name(name) { fail Error.InvalidRecord }
+    let path = std.path.join(dir, name)
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, left)?
+    if bytes.len() > left { fail Error.TooLarge }
+    left -= bytes.len()
+    bytes.into_vec()
+}
+
+// Reservation zeros are writable space, never part of a recoverable prefix.
+// Validate frames up to the exact sequence held by the writer, then refuse
+// any nonzero suffix. Do not trim zero bytes from the last frame's checksum.
+priv fn receipt_wal_end(bytes: [u8], flushed: u64, next: u64) -> u64 fails { Error } {
+    let at: u64 = kv.internal.WAL_SEG_HEADER_LEN
+    let seq = flushed + 1
+    if bytes.len() < at || seq > next { fail Error.Corrupt }
+    // B2W2 writes a sector marker at each file offset 512, 1024, ...
+    // The pinned KV frame decoder consumes the unmarked byte stream.
+    let flat = std.bytes.Bytes.new()
+    let sector = std.num.min(bytes.len(), 512)
+    flat.push_bytes(bytes[..sector])
+    while sector < bytes.len() && bytes[sector] == 0xa5 {
+        let end = std.num.min(bytes.len(), sector + 512)
+        flat.push_bytes(bytes[sector + 1..end])
+        sector = end
+    }
+    while seq < next {
+        let .Some(frame) = kv.internal.wal_frame_at(flat.view_of(), at) else { fail Error.Corrupt }
+        if frame.base_seq != seq || frame.op_count == 0 || frame.op_count.to_u64() > next - seq {
+            fail Error.Corrupt
+        }
+        seq += frame.op_count.to_u64()
+        at = frame.end
+    }
+    if at > 512 { at += 1 + (at - 513) / 511 }
+    for i in at..bytes.len() { if bytes[i] != 0 { fail Error.Corrupt } }
+    at
+}
+
+/// Save this receipt independently before a fault. A new WAL or changed
+/// manifest requires a new receipt. No database payload enters the receipt.
+pub fn Database.wal_receipt(mut db: Database, max_bytes: u64) -> WalReceipt
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    if max_bytes == 0 { fail Error.InvalidLimit }
+    let wal = db.raw.active_wal_path()
+    let dir = std.path.parent(wal) ?? "."
+    let archive = db.backup()?
+    let receipt = WalReceipt {
+        revision: db.revision()?, archive_length: archive.len(),
+        archive_checksum: std.hash.xxh64(archive, 0), wal: "",
+    }
+    let left = max_bytes
+    for item in std.sys.Fs.list(dir)? {
+        let bytes = read_receipt_file(dir, item.name, mut left)?
+        let length = bytes.len()
+        if std.path.join(dir, item.name) == wal {
+            receipt.wal = item.name.clone()
+            let stats = db.raw.stats()
+            length = receipt_wal_end(bytes, stats.flushed_seq, stats.next_seq)?
+        }
+        receipt.files.push(ReceiptFile {
+            name: item.name.clone(), length, checksum: std.hash.xxh64(bytes.view_of()[..length], 0),
+        })
+    }
+    if receipt.wal.is_empty() || receipt.revision == 0 { fail Error.WrongFormat }
+    receipt.files.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+    receipt
+}
+
+/// Validate a trusted pre-fault prefix in a new sibling directory. Never
+/// open the damaged store for writing or continue replay after a gap.
+/// The only published result is target/store. target/quarantine holds
+/// scratch data and is never the recovery result.
+pub fn Database.recover_prefix(source: str, target: str, receipt: WalReceipt, max_bytes: u64)
+    -> PrefixRecovery needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    if max_bytes == 0 { fail Error.InvalidLimit }
+    if source.is_empty() || target.is_empty() || source == target || source.ends_with("/") ||
+        source == "." || source == ".." || source.ends_with("/.") || source.ends_with("/..") ||
+        target.ends_with("/") || (std.path.parent(source) ?? ".") != (std.path.parent(target) ?? ".") ||
+        receipt.revision == 0 || !receipt_name(receipt.wal) { fail Error.InvalidRecord }
+    let names: Set<str> = Set.new()
+    for entry in receipt.files {
+        if !receipt_name(entry.name) || !names.insert(entry.name.clone()) { fail Error.InvalidRecord }
+    }
+    if !names.contains(receipt.wal) || !names.contains("CURRENT") { fail Error.InvalidRecord }
+    std.sys.Fs.create_dir(target)?
+    let parent = std.path.parent(target) ?? "."
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
+    let inspection = std.path.join(target, "inspection")
+    let scratch = std.path.join(target, "quarantine")
+    std.sys.Fs.create_dir(inspection)?
+    std.sys.Fs.create_dir(scratch)?
+    let report = PrefixRecovery {
+        output: std.path.join(target, "store"), revision: receipt.revision,
+        retained_wal_bytes: 0, discarded_wal_bytes: 0,
+        damaged_wal_checksum: 0, archive_checksum: receipt.archive_checksum,
+    }
+    let left = max_bytes
+    for entry in receipt.files {
+        let bytes = read_receipt_file(source, entry.name, mut left)?
+        if entry.name == receipt.wal {
+            if entry.length < kv.internal.WAL_SEG_HEADER_LEN || bytes.len() <= entry.length { fail Error.InvalidRecord }
+            report.retained_wal_bytes = entry.length
+            report.discarded_wal_bytes = bytes.len() - entry.length
+            report.damaged_wal_checksum = std.hash.xxh64(bytes, 0)
+        } else if bytes.len() != entry.length { fail Error.Conflict }
+        let prefix = bytes.view_of()[..entry.length]
+        if std.hash.xxh64(prefix, 0) != entry.checksum { fail Error.Corrupt }
+        std.sys.Fs.write(std.path.join(inspection, entry.name), bytes)?
+        std.sys.Fs.write(std.path.join(scratch, entry.name), prefix.to_vec())?
+    }
+    // Never roll a healthy or ordinarily recoverable WAL back to a
+    // stale receipt. Even this probe may write, so use a separate clone.
+    let candidate = try kv.KvDb.open(inspection)
+    match move candidate {
+        .Ok(opened) => {
+            opened.close_quiet()
+            fail Error.InvalidRecord
+        }
+        .Err(e) => { if e != kv.Error.Corrupt { fail e } }
+    }
+    let staged = Database.open(scratch)?
+    let verified = {
+        errdefer staged.close_quiet()
+        if staged.revision()? != receipt.revision { fail Error.Conflict }
+        let image = staged.backup()?
+        if image.len() != receipt.archive_length ||
+            std.hash.xxh64(image, 0) != receipt.archive_checksum { fail Error.Corrupt }
+        image
+    }
+    staged.close()?
+    let restored = Database.restore(report.output, verified)?
+    {
+        errdefer restored.close_quiet()
+        if restored.backup()? != verified { fail Error.Corrupt }
+    }
+    restored.close()?
+    report
+}

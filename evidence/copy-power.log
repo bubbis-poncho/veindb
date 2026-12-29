@@ -1,0 +1,6 @@
+query-v2 test scope=reaching
+vein.power loss at every paged copy mutation preserves source and publishes only complete copies (depth 0, Direct) native
+  pass cases=1
+copy_edges=87 cuts=696 visible=6 acknowledged=0
+
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0

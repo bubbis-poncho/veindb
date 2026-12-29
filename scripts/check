@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+blood --frozen test --show-output
+blood --frozen check
+blood --frozen lint
+blood --frozen build pilot.main --release -o ./vein-pilot
+scripts/smoke ./vein-pilot

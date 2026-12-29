@@ -1,0 +1,40 @@
+namespace vein
+
+/// Read disk-backed adjacency at a pinned sequence. The kv scan API at a
+/// snapshot materializes one source row (its matching edges) at a time.
+/// Use walk for live streaming with early stop on very high-degree hubs.
+pub fn Database.walk_at(mut db: Database, snap: kv.Snapshot, roots: [u64], label: str,
+    dir: Direction, depth: u64, limit: u64)
+    -> Walk needs { std.sys.Fs } fails { Error, kv.Error } {
+    let prefix = relation(label, dir)?
+    let seen: Set<u64> = Set.new()
+    let result = Walk {}
+    if limit == 0 { fail Error.InvalidLimit }
+    // Always check the pin, even if the caller supplied no roots.
+    if db.raw.get_at(b"!", snap)?.is_none() { fail Error.Corrupt }
+    for id in roots {
+        if !seen.insert(id) { continue }
+        if db.raw.get_at(vertex_key(id), snap)?.is_none() { fail Error.MissingVertex }
+        if result.rows.len() == limit { fail Error.InvalidLimit }
+        result.rows.push(Visit { id, depth: 0 })
+    }
+    let at: u64 = 0
+    while at < result.rows.len() {
+        let cur = result.rows[at]
+        if cur.depth == depth { break }
+        let start = prefix.clone()
+        start.push_u64_be(cur.id)
+        let end = start.clone()
+        end.push_u64_be(std.u64.MAX)
+        end.push_byte(0)
+        let row = db.raw.scan_at(.Some(start.view_of()), .Some(end.view_of()), snap)?
+        for item in row {
+            if item.key.len() != start.len() + 8 { fail Error.Corrupt }
+            let id = std.bytes.load_u64_be(item.key, start.len())
+            enqueue_neighbor(mut result, mut seen, id, cur.depth + 1, limit)
+            if result.truncated { return result }
+        }
+        at += 1
+    }
+    result
+}

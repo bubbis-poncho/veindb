@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Compare durable read/replace/commit, tracing and interrupting separate workers."""
+import argparse
+from hashlib import sha256
+import importlib.metadata
+import json
+from pathlib import Path
+import platform
+import re
+import select
+import signal
+import sqlite3
+import statistics
+import subprocess as sp
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGINES = ('blood', 'sqlite', 'duckdb', 'kuzu')
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def command(engine, mode, path):
+    return [*([binary] if engine == 'blood' else
+              [sys.executable, '-B', ROOT / 'scripts/durable-worker', engine]), mode, path]
+
+
+def result(output, timed):
+    data = {k:int(v) for k,v in (item.split('=') for item in output.split() if '=' in item)}
+    require((data['verified'],data['steps']) == ((32,3000) if timed else (8,58)), 'wrong state')
+    [triples] = [json.loads(line[8:]) for line in output.splitlines() if line.startswith("TRIPLES ")]
+    rows, steps = data['verified'], data['steps']
+    if 'revision' in data:
+        require(data['revision'] == 3 + steps, 'lost or duplicated commit')
+    expected = [[0, slot, slot + 1 + ((steps-1-slot)//rows)*rows] for slot in range(rows)]
+    require(triples == expected, 'reopened version mismatch')
+    data['final_rows_sha256'] = sha256(json.dumps(triples,separators=(',',':')).encode()).hexdigest()
+    if timed:
+        require(data['wall_ns'] > 0, 'timer')
+        data['updates_per_second'] = 2000 * 1e9 / data['wall_ns']
+    return data
+
+
+def events(trace, engine, path):
+    wal = { 'blood':re.escape(str(path))+r'/wal-[0-9]+\.log',
+            'sqlite':re.escape(str(path))+'-wal',
+            'kuzu':re.escape(str(path))+r'\.wal',
+            'duckdb':re.escape(str(path))+r'\.wal' }[engine]
+    pattern = re.compile(r'^\d+ (\w+)\((\d+)<('+wal+r')>')
+    log = []
+    acks = 0
+    for line in trace.splitlines():
+        if re.match(r'^\d+ write\(1<[^>]+>, "BEGIN_TX\\n", 9\) = 9$',line):
+            log.append(['begin'])
+        elif re.match(r'^\d+ write\(1<[^>]+>, "ACK\\n", 4\) = 4$',line):
+            log.append(['ack'])
+            acks += 1
+        elif log and acks < 50:
+            require('unfinished ...' not in line and 'resumed>' not in line,
+                    'ambiguous concurrent trace')
+            m = pattern.match(line)
+            if m:
+                name,fd,file = m.groups()
+                suffix = line[m.end():]
+                if name in ('fsync','fdatasync'):
+                    require(suffix == ') = 0', 'failed or malformed WAL sync')
+                    log.append([name,int(fd),Path(file).name,0])
+                    continue
+                offset = r', \d+' if name in ('pwrite64','pwritev') else ''
+                outcome = re.search(r', (\d+)'+offset+r'\) = (\d+)$', suffix)
+                require(outcome, 'failed or malformed WAL write')
+                size,rc = map(int,outcome.groups())
+                if name in ('writev','pwritev'):
+                    lengths = re.findall(r', iov_len=(\d+)\}',suffix[:outcome.start()])
+                    require(len(lengths) == size, 'incomplete write vector')
+                    size = sum(map(int,lengths))
+                require(name in ('write','pwrite64','writev','pwritev'), 'unknown WAL event')
+                log.append([name,int(fd),Path(file).name,size,rc])
+    return log
+
+
+def check_trace(log):
+    current = None
+    count = 0
+    for event in log:
+        op = event[0]
+        if op == 'begin':
+            require(current is None, 'nested transaction')
+            current = {}
+        elif op == 'ack':
+            require(current and all(current.values()), 'ack without synced WAL write')
+            count += 1
+            current = None
+        else:
+            require(current is not None, 'out of transaction')
+            key = tuple(event[1:3])
+            if op in ('write','pwrite64','writev','pwritev'):
+                require(len(event) == 5 and event[3] == event[4] > 0, 'short or failed WAL write')
+                current[key] = False
+            else:
+                require(op in ('fdatasync','fsync') and event[-1] == 0, 'sync failed')
+                if key in current:
+                    current[key] = True
+    require(count == 50 and current is None, 'missing trace markers')
+    return count
+
+
+def parser_controls():
+    begin = '1 write(1<pipe:[1]>, "BEGIN_TX\\n", 9) = 9\n'
+    ack = '1 write(1<pipe:[1]>, "ACK\\n", 4) = 4\n'
+    write = '1 write(4</test-wal>, "abcdefgh", 8) = 8\n'
+    sync = '1 fsync(4</test-wal>) = 0\n'
+    vector = '1 pwritev(4</test-wal>, [{iov_base="abc", iov_len=3}], 1, 0) = 3\n'
+    def replay(body):
+        return check_trace(events((begin+body+ack)*50, 'sqlite', Path('/test')))
+    replay(write+vector+sync)
+    error = '-1 EIO (Input/output error)'
+    for bad in (write.replace('= 8','= 1')+sync, vector.replace('= 3','= 1')+sync,
+                write+sync+write.replace('= 8','= '+error),
+                write+sync+sync.replace('= 0','= '+error), write+sync+write,
+                vector.replace('iov_len=3','...')+sync):
+        try:
+            replay(bad)
+        except ValueError:
+            continue
+        raise RuntimeError('invalid syscall trace accepted')
+
+
+def traced(engine, path):
+    trace = path.with_suffix('.trace')
+    args = ['strace','-qq','-yy','-f','-v','-e','trace=write,pwrite64,writev,pwritev,fsync,fdatasync',
+            '-o',trace,*command(engine,'durable-trace',path)]
+    out = sp.check_output(args, text=True, timeout=60)
+    data = result(out, False)
+    log = events(trace.read_text(), engine, path)
+    data['synced_before_ack'] = check_trace(log)
+    # Negative controls ensure misplaced and missing syncs cannot look like success.
+    sync = next(i for i,e in enumerate(log) if e[0] in ('fsync','fdatasync'))
+    early = list(log)
+    first_ack = early.pop(early.index(['ack']))
+    early.insert(sync,first_ack)
+    for broken in [early, [e for e in log if e[0] not in ('fsync','fdatasync')]]:
+        try:
+            check_trace(broken)
+        except ValueError:
+            continue
+        raise RuntimeError('invalid trace accepted')
+    data['events'] = log
+    return data
+
+
+def interrupt(engine, path):
+    # Only terminate this fresh, owned test child, held at its last successful commit.
+    with sp.Popen(command(engine,'durable-ack',path),stdin=sp.PIPE,stdout=sp.PIPE,bufsize=0) as child:
+        try:
+            for _ in range(50):
+                for marker in (b'BEGIN_TX\n',b'ACK\n'):
+                    require(select.select([child.stdout],[],[],30)[0], 'ack timeout')
+                    require(child.stdout.readline() == marker, 'unexpected ack')
+        finally:
+            child.kill()
+            child.wait(timeout=10)
+        require(child.returncode == -signal.SIGKILL, 'child exited normally')
+    text = sp.check_output(command(engine,'durable-recover',path),text=True,timeout=60)
+    return dict(result(text,False), signal='SIGKILL', acknowledged=50)
+
+
+def run(root, proof_only):
+    parser_controls()
+    data = dict(platform=platform.platform(),cpu=platform.machine(),
+                filesystem=sp.check_output(['stat','-f','-c','%T',root],text=True).strip(),
+                binary_sha256=sha256(binary.read_bytes()).hexdigest(),
+                versions=dict(sqlite=sqlite3.sqlite_version,python=sys.version.split()[0],
+                              duckdb=importlib.metadata.version('duckdb'),
+                              kuzu=importlib.metadata.version('kuzu')),
+                trace={},recovery={},timed={},order=[])
+    for engine in ENGINES:
+        data['trace'][engine] = traced(engine,root/(engine+'-trace'))
+        data['recovery'][engine] = interrupt(engine,root/(engine+'-interrupt'))
+    if proof_only:
+        return data
+    for trial in range(5):
+        order = ENGINES[trial%4:] + ENGINES[:trial%4]
+        data['order'].append(order)
+        for engine in order:
+            path = root/f'{engine}-{trial}'
+            out = sp.check_output(command(engine,'durable',path), text=True, timeout=120)
+            data['timed'].setdefault(engine,[]).append(result(out,True))
+    data['median_updates_per_second'] = {
+        e:statistics.median(t['updates_per_second'] for t in trials)
+        for e,trials in data['timed'].items()}
+    return data
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary', type=Path)
+    parser.add_argument('--proof-only',action='store_true')
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix='.durable-',dir=ROOT) as folder:
+        print(json.dumps(run(Path(folder),args.proof_only),indent=2))

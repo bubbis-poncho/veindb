@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Check interleaved writes against an independent reverse adjacency model."""
+from pathlib import Path
+import tempfile
+import subprocess
+import statistics
+import json
+import sys
+
+binary = Path(sys.argv[1]).resolve(strict=True)
+n = 4096
+edges = [set() for _ in range(n)]
+for src in range(n):
+    for dst in (src + 1, 5*src + 3, 9*src + 5):
+        edges[dst % n].add(src)
+visits = 0
+for i in range(16):
+    edges[31*i].add(31*i + 2)
+    for j in range(8):
+        root = 31 * (i+j)
+        seen = wave = {root, root+1}
+        for depth in range(3):
+            wave = set().union(*(edges[k] for k in wave)) - seen
+            seen = seen | wave
+        visits += min(100, len(seen))
+runs = []
+with tempfile.TemporaryDirectory(prefix="blood-updates-") as root:
+    for trial in range(5):
+        out = subprocess.check_output([binary, "updates", Path(root)/str(trial)], text=True)
+        run = {k:int(v) for k,v in (part.split("=") for part in out.split())}
+        if (run["updates"], run["changed_rows"], run["queries"], run["visits"]) != (16,16,128,visits):
+            raise SystemExit("updated graph disagrees with model")
+        runs.append(run)
+print(json.dumps({"medians": {k: statistics.median(r[k] for r in runs) for k in runs[0]},
+                  "trials":runs}, indent=2))

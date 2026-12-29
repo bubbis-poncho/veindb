@@ -1,0 +1,184 @@
+namespace vein
+
+priv fn vector_options() -> SearchOptions {
+    SearchOptions { kind: "Doc", vector_field: "v", dimensions: 2 }
+}
+
+priv fn vector_fixture() -> Batch {
+    Batch { vertices: [
+        Vertex { id: 1, kind: "Doc", props: r#"{"v":[1,0]}"# },
+        Vertex { id: 2, kind: "Doc", props: r#"{"v":[1,0.003]}"# },
+        Vertex { id: 3, kind: "Doc", props: r#"{"v":[0,1]}"# },
+        Vertex { id: 4, kind: "Doc", props: r#"{"v":[-1,0]}"# },
+        Vertex { id: 5, kind: "Other", props: r#"{"v":false}"# },
+        Vertex { id: 6, kind: "Doc", props: r#"{"v":null}"# },
+    ] }
+}
+
+test "adaptive vector construction respects logical budgets, opt-in and explicit undo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("adaptive-vectors")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(vector_fixture())?
+        let options = vector_options()
+        let exact = db.adaptive_vectors(options, VectorPolicy { control: .Exact })?
+        assert exact.stats().plan == .Flat && exact.stats().bytes == 96
+        let tiny = db.adaptive_vectors(options, VectorPolicy { max_bytes: 71 })?
+        assert tiny.stats().plan == .Streaming && tiny.stats().bytes == 0
+        assert tiny.stats().decision == .Budget
+        let packed = db.adaptive_vectors(options, VectorPolicy { max_bytes: 72, control: .Packed })?
+        assert packed.stats().plan == .Packed && packed.stats().bytes == 72
+        db.undo_vectors(mut packed)?
+        assert packed.stats().plan == .Streaming && packed.stats().decision == .Undone
+        let too_small: Option<AdaptiveVectors> = try db.adaptive_vectors(options, VectorPolicy { max_bytes: 71, control: .Packed })
+        let too_many: Option<AdaptiveVectors> = try db.adaptive_vectors(options, VectorPolicy { max_examined: 5 })
+        assert too_small.is_none() && too_many.is_none()
+    }
+}
+
+priv fn quality_policy() -> VectorPolicy {
+    VectorPolicy {
+        min_samples: 2, min_comparisons: 8, min_saving: 1, min_recall: 1.0,
+        max_error: 0.01, extra_candidates: 0, audit_every: 4,
+    }
+}
+
+test "adaptive workload promotes on exact samples then reverses after an audit misses a near tie" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("adaptive-vectors")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(vector_fixture())?
+        let cache = db.adaptive_vectors(vector_options(), quality_policy())?
+        let q = SearchQuery { vector: [1.0, 0.0], limit: 1 }
+        let first = db.adaptive_search(mut cache, q)?
+        assert first.used == .Flat && first.sampled && first.stats.decision == .Sampling
+        assert first.stats.samples == 1 && first.stats.comparisons == 4
+        let promote = db.adaptive_search(mut cache, q)?
+        assert promote.stats.decision == .Accepted && promote.stats.plan == .Packed
+        assert promote.stats.bytes == 72 && promote.stats.worst_recall == 1.0
+        let near = SearchQuery { vector: [1.0, 0.003], limit: 1 }
+        let exact = db.search_index(vector_options())?.search(near)?
+        assert exact[0].id == 2
+        let approx = db.adaptive_search(mut cache, near)?
+        assert approx.used == .Packed && !approx.sampled && approx.point_reads == 1
+        assert approx.hits[0].id == 1 && approx.hits[0].score < 1.0
+        let audit = db.adaptive_search(mut cache, near)?
+        assert audit.sampled && audit.stats.worst_recall == 0.0 && audit.stats.decision == .Rejected
+        assert audit.stats.plan == .Flat && audit.hits[0].id == 2 && audit.point_reads == 4
+        assert db.adaptive_search(mut cache, near)?.hits[0].score == exact[0].score
+    }
+}
+
+test "adaptive vectors rerank candidates with original cosine, thresholds, filters and conservative undo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("adaptive-vectors")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(vector_fixture())?
+        let options = vector_options()
+        let policy = quality_policy()
+        policy.max_bytes = 72
+        policy.extra_candidates = 1
+        policy.audit_every = 100
+        let cache = db.adaptive_vectors(options, policy)?
+        assert cache.stats().plan == .Streaming && cache.stats().decision == .Sampling
+        let q = SearchQuery { vector: [1.0, 0.003], limit: 1 }
+        let source = db.search_index(options)?
+        let winner = source.search(q)?[0]
+        assert winner.id == 2
+        let _ = db.adaptive_search(mut cache, q)?
+        let promote = db.adaptive_search(mut cache, q)?
+        assert promote.stats.plan == .Packed && promote.stats.samples == 2
+        let packed = db.adaptive_search(mut cache, q)?
+        assert packed.point_reads == 2 && packed.hits[0].id == 2
+        assert packed.hits[0].score == winner.score && packed.hits[0].cosine == winner.cosine
+        q.ids = .Some([1, 1, 6])
+        let first = source.search(q)?[0]
+        q.min_cosine = first.cosine
+        let equal = db.adaptive_search(mut cache, q)?
+        assert equal.compared == 1 && equal.hits[0].id == 1 && equal.hits[0].score == first.score
+        q.strict_cosine = true
+        assert db.adaptive_search(mut cache, q)?.hits.is_empty()
+        q.ids = .Some([])
+        assert db.adaptive_search(mut cache, q)?.compared == 0
+        db.undo_vectors(mut cache)?
+        assert cache.stats().plan == .Streaming && cache.stats().decision == .Undone
+        let query = SearchQuery { vector: [1.0, 0.003], limit: 1 }
+        for _ in 0..5 {
+            let again = db.adaptive_search(mut cache, query)?
+            assert again.used == .Streaming && !again.sampled && again.hits[0].id == 2
+        }
+    }
+}
+
+test "adaptive vectors refuse foreign revisions and preserve a projection after a failed rebuild" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("adaptive-vectors")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let foreign = Database.create(tmp.join("other")?)?
+        defer foreign.close_quiet()
+        db.commit(vector_fixture())?
+        foreign.commit(vector_fixture())?
+        let cache = db.adaptive_vectors(vector_options(), quality_policy())?
+        let q = SearchQuery { vector: [1.0, 0.0], limit: 1 }
+        let _ = db.adaptive_search(mut cache, q)?
+        let _ = db.adaptive_search(mut cache, q)?
+        let original = cache.stats()
+        let wrong: Option<VectorResult> = try foreign.adaptive_search(mut cache, q)
+        let unrelated: Option<()> = try foreign.refresh_vectors(mut cache)
+        assert wrong.is_none() && unrelated.is_none()
+        db.commit(Batch { vertices: [Vertex { id: 1, kind: "Doc", props: r#"{"v":[0,0]}"# }] })?
+        let stale: Option<VectorResult> = try db.adaptive_search(mut cache, q)
+        let invalid: Option<()> = try db.refresh_vectors(mut cache)
+        let undo: Option<()> = try db.undo_vectors(mut cache)
+        assert stale.is_none() && invalid.is_none() && undo.is_none()
+        assert cache.stats().revision == original.revision && cache.stats().plan == .Packed
+        db.remove(1, .Restrict)?
+        db.refresh_vectors(mut cache)?
+        assert cache.stats().revision == db.revision()? && cache.stats().queries == 0
+        assert cache.stats().plan == .Flat && cache.stats().rows == 3
+        assert db.adaptive_search(mut cache, q)?.hits[0].id == 2
+    }
+}
+
+test "adaptive accuracy gate, manual controls, nonmatching filters and invalid query limits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("adaptive-vectors")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(vector_fixture())?
+        let policy = quality_policy()
+        policy.max_error = 0.0
+        let cache = db.adaptive_vectors(vector_options(), policy)?
+        let q = SearchQuery { vector: [0.0, 1.0], limit: 1, ids: .Some([]) }
+        let empty = db.adaptive_search(mut cache, q)?
+        assert empty.stats.samples == 0 && empty.stats.comparisons == 0
+        q.ids = .None
+        let bad = db.adaptive_search(mut cache, q)?
+        assert bad.stats.peak_error > 0.002 && bad.stats.worst_recall == 1.0
+        assert bad.stats.plan == .Flat && bad.stats.decision == .Rejected
+        policy.control = .Packed
+        let manual = db.adaptive_vectors(vector_options(), policy)?
+        let chosen = db.adaptive_search(mut manual, q)?
+        assert !chosen.sampled && chosen.used == .Packed && chosen.stats.decision == .Explicit
+        db.undo_vectors(mut manual)?
+        assert manual.stats().plan == .Flat && manual.stats().bytes == 96
+        q.limit = 257
+        let wide: Option<VectorResult> = try db.adaptive_search(mut manual, q)
+        q.limit = 1
+        q.vector = [0.0, 0.0]
+        let zero: Option<VectorResult> = try db.adaptive_search(mut manual, q)
+        assert wide.is_none() && zero.is_none() && manual.stats().queries == 0
+        policy.min_recall = 1.1
+        let invalid: Option<AdaptiveVectors> = try db.adaptive_vectors(vector_options(), policy)
+        assert invalid.is_none()
+    }
+}

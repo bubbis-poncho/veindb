@@ -1,0 +1,32 @@
+{
+  "platform": "Linux x86_64",
+  "toolchain": "blood 0.0.25 (store vintage #e480e909)",
+  "source_sha256": "67ebfffb780e6465d749d16fd82d7a4b5f75f11a98d6687dd1504e925c472646",
+  "mode": "release",
+  "profiles": {
+    "minimal": {
+      "entry": "profiles.minimal.main",
+      "sha256": "77a749a284b4c352325cef2e2f7a8494e4da3fef5a763b668899020e04d21fda",
+      "bytes": 1449560,
+      "exclusive_limit_bytes": 2097152,
+      "under_limit": true,
+      "smoke_passed": true
+    },
+    "standard": {
+      "entry": "profiles.standard.main",
+      "sha256": "32155b96cd1bffaecfa91aa5ec4ecb613228497bb554f6c6018a6a399528d095",
+      "bytes": 1607000,
+      "exclusive_limit_bytes": 8388608,
+      "under_limit": true,
+      "smoke_passed": true
+    },
+    "full": {
+      "entry": "profiles.full.main",
+      "sha256": "a04cf3a1763d7eb49bf5a1c067bac9ed2449283090e8954c5130dc4784eb77ba",
+      "bytes": 2020352,
+      "exclusive_limit_bytes": 20971520,
+      "under_limit": true,
+      "smoke_passed": true
+    }
+  }
+}

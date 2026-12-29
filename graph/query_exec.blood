@@ -1,0 +1,487 @@
+namespace vein
+
+priv fn sql_field(v: Vertex, field: str) -> SqlValue fails { Error } {
+    if field == "id" { return .UInt(v.id) }
+    if field == "kind" { return .Text(v.kind.clone()) }
+    if field == "name" { return .Text(v.name.clone()) }
+    if field == "props" { return .Text(v.props.clone()) }
+    let key = if field.starts_with("props.") { field[6..field.len()].clone() } else { field.clone() }
+    let item = std.json.Cursor.new(v.props).get_field(key) catch { _ => fail Error.Corrupt }
+    let .Some(c) = item else { return .Null }
+    if (try c.as_null()).is_ok() { return .Null }
+    if (try c.as_bool()) is .Ok(b) { return .Bool(b) }
+    if (try c.as_u64()) is .Ok(u) { return .UInt(u) }
+    if (try c.as_i64()) is .Ok(i) { return .Int(i) }
+    if (try c.as_str()) is .Ok(s) { return .Text(s) }
+    fail Error.InvalidRecord
+}
+
+priv fn number_order(a: u64, b: u64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn sql_rank(x: SqlValue) -> u64 {
+    match x {
+        .Null => 0
+        .Bool(_) => 1
+        .Int(_) => 2
+        .UInt(_) => 2
+        .Text(_) => 3
+        .Param => 4
+    }
+}
+
+// Compare signed and unsigned 64-bit values without rounding through f64.
+priv fn sql_order(a: SqlValue, b: SqlValue) -> Ordering {
+    if a is .UInt(x) {
+        if b is .UInt(y) { return number_order(x, y) }
+        if b is .Int(y) {
+            if y < 0 { return .Greater }
+            return number_order(x, y.to_u64())
+        }
+    }
+    if a is .Int(x) {
+        if b is .Int(y) {
+            if x < y { return .Less }
+            if x > y { return .Greater }
+            return .Equal
+        }
+        if b is .UInt(y) {
+            if x < 0 { return .Less }
+            return number_order(x.to_u64(), y)
+        }
+    }
+    if a is .Text(x) {
+        if b is .Text(y) { return std.bytes.cmp(x, y) }
+    }
+    if a is .Bool(x) {
+        if b is .Bool(y) {
+            if x == y { return .Equal }
+            if x { return .Greater }
+            return .Less
+        }
+    }
+    number_order(sql_rank(a), sql_rank(b))
+}
+
+priv fn satisfies(a: SqlValue, p: Predicate) -> bool {
+    if p.op == .IsNull { return a is .Null }
+    if p.op == .IsNotNull { return !(a is .Null) }
+    if a is .Null || p.value is .Null || sql_rank(a) != sql_rank(p.value) { return false }
+    let cmp = sql_order(a, p.value)
+    match p.op {
+        .Eq => cmp is .Equal
+        .Ne => !(cmp is .Equal)
+        .Lt => cmp is .Less
+        .Le => !(cmp is .Greater)
+        .Gt => cmp is .Greater
+        .Ge => !(cmp is .Less)
+        .IsNull => false
+        .IsNotNull => false
+    }
+}
+
+priv struct OrderedRow { priv key: SqlValue, priv id: u64, priv cells: Vec<SqlValue>, priv bytes: u64 }
+
+priv fn ordered_compare(key: SqlValue, id: u64, other: OrderedRow, desc: bool) -> Ordering {
+    let cmp = if desc { sql_order(other.key, key) } else { sql_order(key, other.key) }
+    if cmp is .Equal { number_order(id, other.id) } else { cmp }
+}
+
+priv fn heap_worse(a: OrderedRow, b: OrderedRow, desc: bool) -> bool {
+    ordered_compare(a.key, a.id, b, desc) is .Greater
+}
+
+priv fn empty_ordered() -> OrderedRow { OrderedRow { key: .Null, id: 0, cells: [], bytes: 0 } }
+
+// A max heap under the requested total order keeps the worst retained row
+// at the root. Move rows between slots without copying projected strings.
+priv fn heap_repair(mut rows: Vec<OrderedRow>, desc: bool, replace: bool, move candidate: OrderedRow) {
+    let pos: u64 = 0
+    if replace {
+        while pos < rows.len() / 2 {
+            let child = 2 * pos + 1
+            if child + 1 < rows.len() && heap_worse(rows[child+1], rows[child], desc) { child += 1 }
+            if !heap_worse(rows[child], candidate, desc) { break }
+            let moved = std.mem.replace(mut rows[child], empty_ordered())
+            rows[pos] = move moved
+            pos = child
+        }
+    } else {
+        pos = rows.len()
+        rows.push(empty_ordered())
+        while pos > 0 {
+            let parent = (pos - 1) / 2
+            if !heap_worse(candidate, rows[parent], desc) { break }
+            let moved = std.mem.replace(mut rows[parent], empty_ordered())
+            rows[pos] = move moved
+            pos = parent
+        }
+    }
+    rows[pos] = move candidate
+}
+
+/// Cancellation is independent of budget failures and normal consumer stops.
+/// No partial result is returned by query_until.
+@derive(Copy)
+pub struct QueryCancelled { pub stats: QueryStats }
+
+priv struct QueryState {
+    priv stats: QueryStats,
+    priv ordering: QueryOrder,
+    priv pending: Vec<OrderedRow> = [],
+    priv cancelled: bool = false,
+    priv remaining: u64,
+}
+
+priv fn QueryState.proceed(mut state: QueryState, cancel: (QueryStats) -> bool) -> bool {
+    state.cancelled = cancel(state.stats)
+    !state.cancelled
+}
+
+priv fn QueryState.charge(mut state: QueryState, value: SqlValue) fails { Error } {
+    let extra: u64 = if value is .Text(text) { text.len() } else { 0 }
+    if state.remaining < 32 || state.remaining - 32 < extra { fail Error.TooLarge }
+    state.remaining -= 32 + extra
+}
+
+priv fn QueryState.emit(mut state: QueryState, q: Query, row: Vec<SqlValue>,
+    each: (Vec<SqlValue>) -> bool) -> bool {
+    state.stats.returned += 1
+    if !each(row) {
+        state.stats.stopped = true
+        return false
+    }
+    state.stats.returned < q.limit
+}
+
+priv fn QueryState.accept(mut state: QueryState, q: Query, budget: QueryBudget, v: Vertex,
+    each: (Vec<SqlValue>) -> bool) -> bool fails { Error } {
+    if state.stats.examined == budget.max_examined { fail Error.TooLarge }
+    state.stats.examined += 1
+    if v.kind != q.kind { return true }
+    for p in q.predicates {
+        if !satisfies(sql_field(v, p.field)?, p) { return true }
+    }
+    state.stats.matched += 1
+    let sorted = state.ordering == .Sort || state.ordering == .TopK
+    let key: SqlValue = if q.order_by.is_empty() { .Null } else { sql_field(v, q.order_by)? }
+    let replace = state.ordering == .TopK && state.pending.len() == q.limit
+    if replace {
+        if !(ordered_compare(key, v.id, state.pending[0], q.descending) is .Less) {
+            // Validate projected fields even if this candidate cannot win.
+            for field in q.columns { let _ = sql_field(v, field)? }
+            return true
+        }
+        state.remaining += state.pending[0].bytes
+        state.pending[0] = empty_ordered()
+    } else if sorted && state.pending.len() >= budget.max_buffered_rows { fail Error.TooLarge }
+    let available = state.remaining
+    if sorted { state.charge(key)? }
+    let cells: Vec<SqlValue> = []
+    for field in q.columns {
+        let cell = sql_field(v, field)?
+        state.charge(cell)?
+        cells.push(move cell)
+    }
+    if !sorted { return state.emit(q, cells, each) }
+    let candidate = OrderedRow { key, id: v.id, cells, bytes: available - state.remaining }
+    if state.ordering == .TopK { heap_repair(mut state.pending, q.descending, replace, move candidate) }
+    else { state.pending.push(move candidate) }
+    true
+}
+
+priv fn QueryState.consume(mut state: QueryState, q: Query, budget: QueryBudget,
+    k: [u8], data: [u8], each: (Vec<SqlValue>) -> bool) -> bool fails { Error } {
+    if k.len() != 9 { fail Error.Corrupt }
+    if state.stats.examined == budget.max_examined { fail Error.TooLarge }
+    let v = decode_vertex(data, std.bytes.load_u64_be(k, 1))?
+    state.accept(q, budget, v, each)?
+}
+
+priv fn QueryState.finish(mut state: QueryState, q: Query, cancel: (QueryStats) -> bool,
+    each: (Vec<SqlValue>) -> bool) {
+    if state.cancelled || state.pending.is_empty() { return }
+    // A sort can do substantial work without examining another vertex.
+    let stats = state.stats
+    let until_check: u64 = 64
+    let sorted: Option<()> = try state.pending.sort_by { a, b =>
+        until_check -= 1
+        if until_check == 0 {
+            if cancel(stats) { fail QueryCancelled { stats } }
+            until_check = 64
+        }
+        ordered_compare(a.key, a.id, b, q.descending)
+    }
+    if sorted.is_none() {
+        state.cancelled = true
+        return
+    }
+    for item in state.pending {
+        if cancel(state.stats) {
+            state.cancelled = true
+            return
+        }
+        state.stats.returned += 1
+        if !each(item.cells) {
+            state.stats.stopped = true
+            break
+        }
+        if state.stats.returned == q.limit { break }
+    }
+}
+
+priv fn scan_candidates(db: Database, mut state: QueryState, q: Query, budget: QueryBudget,
+    cancel: (QueryStats) -> bool, each: (Vec<SqlValue>) -> bool) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, data =>
+        match try state.consume(q, budget, k, data, each) {
+            .Ok(more) => more && state.proceed(cancel)
+            .Err(e) => {
+                fault = .Some(e)
+                false
+            }
+        }
+    })?
+    if fault is .Some(e) { fail e }
+}
+
+/// A false callback stops delivery, including the row that stopped it in
+/// returned. Unordered and source-ordered queries can stop during storage
+/// iteration. Other ORDER BY plans retain up to LIMIT rows before delivery.
+pub fn Database.query_each(mut db: Database, q: Query, budget: QueryBudget,
+    each: (Vec<SqlValue>) -> bool) -> QueryStats needs { std.sys.Fs } fails { Error, kv.Error } {
+    let (stats, _) = execute_rows(mut db, q, budget, { _ => false }, each)?
+    stats
+}
+
+/// Returning true from cancel interrupts work even before the first match.
+/// Returning false from each still indicates successful early completion.
+pub fn Database.query_each_until(mut db: Database, q: Query, budget: QueryBudget,
+    cancel: (QueryStats) -> bool, each: (Vec<SqlValue>) -> bool)
+    -> QueryStats needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let (stats, cancelled) = execute_rows(mut db, q, budget, cancel, each)?
+    if cancelled { fail QueryCancelled { stats } }
+    stats
+}
+
+priv fn execute_rows(mut db: Database, q: Query, budget: QueryBudget, cancel: (QueryStats) -> bool,
+    each: (Vec<SqlValue>) -> bool) -> (QueryStats, bool) needs { std.sys.Fs } fails { Error, kv.Error } {
+    if q.kind.is_empty() || q.kind.len() > 1024 || q.columns.is_empty() { fail Error.InvalidRecord }
+    for p in q.predicates {
+        if p.value is .Param { fail Error.InvalidRecord }
+    }
+    let path = db.explain(q)?
+    let plan = path.plan
+    let state = QueryState { stats: QueryStats { plan }, ordering: path.ordering, remaining: budget.max_bytes }
+    if !state.proceed(cancel) || q.limit == 0 { return (state.stats, state.cancelled) }
+    if plan == .Secondary {
+        index_candidates(mut db, mut state, q, budget, path, cancel, each)?
+    } else if plan == .Scan {
+        scan_candidates(db, mut state, q, budget, cancel, each)?
+    } else {
+        let selected = if plan == .Primary {
+            primary_filter(q)
+        } else {
+            let .Some(name) = name_filter(q) else { fail Error.InvalidRecord }
+            db.resolve(q.kind, name)?
+        }
+        if selected is .Some(id) {
+            if db.vertex(id)? is .Some(v) {
+                if state.accept(q, budget, v, each)? { let _ = state.proceed(cancel) }
+            }
+        }
+    }
+    state.finish(q, cancel, each)
+    (state.stats, state.cancelled)
+}
+
+/// Collect an entire bounded result. Use query_each to stream unordered rows.
+pub fn Database.query(mut db: Database, q: Query, budget: QueryBudget) -> QueryResult
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let (result, _) = collect_rows(mut db, q, budget, { _ => false })?
+    result
+}
+
+/// Collect a complete bounded result, or fail with progress on cancellation.
+pub fn Database.query_until(mut db: Database, q: Query, budget: QueryBudget, cancel: (QueryStats) -> bool)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let (result, cancelled) = collect_rows(mut db, q, budget, cancel)?
+    if cancelled { fail QueryCancelled { stats: result.stats } }
+    result
+}
+
+priv fn collect_rows(mut db: Database, q: Query, budget: QueryBudget, cancel: (QueryStats) -> bool)
+    -> (QueryResult, bool) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let rows: Vec<Vec<SqlValue>> = []
+    let (stats, cancelled) = execute_rows(mut db, q, budget, cancel, { row =>
+        if rows.len() == budget.max_buffered_rows { false }
+        else {
+            rows.push(row.clone())
+            true
+        }
+    })?
+    if stats.stopped { fail Error.TooLarge }
+    (QueryResult { columns: q.columns.clone(), rows, stats }, cancelled)
+}
+
+// Avoid borrowing the mutable database from inside a kv scan callback.
+// Each page owns at most 64 candidate IDs and one continuation key.
+priv fn index_candidates(mut db: Database, mut state: QueryState, q: Query, budget: QueryBudget,
+    path: AccessPath, cancel: (QueryStats) -> bool, each: (Vec<SqlValue>) -> bool) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let start = path.lo.clone()
+    while std.bytes.cmp(start, path.hi) is .Less {
+        let ids: Vec<u64> = []
+        let early = path.ordering == .Unordered || path.ordering == .Source
+        let page = if early { std.num.min(64, q.limit - state.stats.returned) } else { 64 }
+        let next = std.bytes.Bytes.new()
+        let bad = false
+        let _ = db.raw.scan_each_while(.Some(start.view_of()), .Some(path.hi.view_of()), { k, v =>
+            if v.len() < 8 { bad = true }
+            else {
+                ids.push(std.bytes.load_u64_be(v, 0))
+                if ids.len() == page {
+                    next.push_bytes(k)
+                    next.push_byte(0)
+                }
+            }
+            !bad && ids.len() < page
+        })?
+        if bad { fail Error.Corrupt }
+        for id in ids {
+            let .Some(v) = db.vertex(id)? else { fail Error.Corrupt }
+            if !state.accept(q, budget, v, each)? || !state.proceed(cancel) { return }
+        }
+        if next.is_empty() { break }
+        start = move next
+    }
+}
+
+/// Shared evaluator for detached historical data. Historical reads cannot use
+/// a live index, as it may belong to a newer schema.
+pub fn Historical.query(h: Historical, q: Query, budget: QueryBudget) -> QueryResult fails { Error } {
+    historical_scan(h, q, budget, .None)?
+}
+
+priv fn historical_scan(h: Historical, q: Query, budget: QueryBudget, valid: Option<ValidTime>)
+    -> QueryResult fails { Error } {
+    if q.kind.is_empty() || q.kind.len() > 1024 || q.columns.is_empty() { fail .InvalidRecord }
+    for p in q.predicates { if p.value is .Param { fail .InvalidRecord } }
+    let rows: Vec<Vec<SqlValue>> = []
+    let state = QueryState { stats: QueryStats { plan: .Scan }, ordering: vertex_order(q), remaining: budget.max_bytes }
+    if q.limit > 0 {
+        let ids: Vec<u64> = []
+        if valid is .Some(v) {
+            // Validate every interval of this kind before applying LIMIT.
+            if h.rows.len() > budget.max_examined { fail .TooLarge }
+            ids = h.valid_at(q.kind, v.begin_field, v.end_field, v.instant)?
+        } else {
+            for id in h.rows.keys_view() { ids.push(id) }
+            ids.sort()
+        }
+        for id in ids {
+            let .Some(v) = h.rows.lookup(id) else { fail .Corrupt }
+            let more = state.accept(q, budget, v, { cells =>
+                if rows.len() == budget.max_buffered_rows { false }
+                else {
+                    rows.push(cells.clone())
+                    true
+                }
+            })?
+            if !more { break }
+        }
+        state.finish(q, { _ => false }, { cells =>
+            if rows.len() == budget.max_buffered_rows { false }
+            else {
+                rows.push(cells.clone())
+                true
+            }
+        })
+    }
+    if state.stats.stopped { fail .TooLarge }
+    if q.limit > 0 && valid.is_some() { state.stats.examined = h.rows.len() }
+    QueryResult { columns: q.columns.clone(), rows, stats: state.stats }
+}
+
+pub fn QueryResult.json(result: QueryResult) -> str fails { Error } {
+    let out = "{\"columns\":"
+    out.push(std.json.encode(result.columns))
+    out.push(",\"rows\":[")
+    for i in 0..result.rows.len() {
+        if i > 0 { out.push(",") }
+        out.push("[")
+        for j in 0..result.rows[i].len() {
+            if j > 0 { out.push(",") }
+            match result.rows[i][j] {
+                .Null => out.push("null")
+                .Bool(b) => out.push(if b { "true" } else { "false" })
+                .UInt(n) => std.text.push_u64(mut out, n)
+                .Int(n) => std.text.push_i64(mut out, n)
+                .Text(s) => out.push(std.json.encode(s))
+                .Param => fail Error.InvalidRecord
+            }
+        }
+        out.push("]")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn ReadImage.query(image: ReadImage, q: Query, budget: QueryBudget) -> QueryResult fails { Error } {
+    if q.kind.is_empty() || q.kind.len() > 1024 || q.columns.is_empty() { fail .InvalidRecord }
+    for p in q.predicates { if p.value is .Param { fail .InvalidRecord } }
+    let rows: Vec<Vec<SqlValue>> = []
+    let order: QueryOrder = if q.order_by.is_empty() { .Unordered }
+        else if q.limit < std.u64.MAX { .TopK } else { .Sort }
+    let state = QueryState { stats: QueryStats { plan: .Scan }, ordering: order, remaining: budget.max_bytes }
+    if q.limit != 0 {
+        for v in image.vertices {
+            if !state.accept(q, budget, v, { row =>
+                if rows.len() == budget.max_buffered_rows { false }
+                else { rows.push(row.clone()); true }
+            })? { break }
+        }
+        state.finish(q, { _ => false }, { row => rows.push(row.clone()); true })
+    }
+    if state.stats.stopped { fail Error.TooLarge }
+    QueryResult { columns: q.columns.clone(), rows, stats: state.stats }
+}
+
+pub fn Transaction.fetch(mut tx: Transaction, mut cursor: ReadCursor, budget: QueryBudget) -> QueryResult
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if cursor.owner != tx.db.instance || cursor.revision != tx.db.revision()? { fail Error.Conflict }
+    if budget.max_buffered_rows == 0 { fail Error.InvalidLimit }
+    let rows: Vec<Vec<SqlValue>> = []
+    let state = QueryState { stats: QueryStats { plan: .Scan }, ordering: .Unordered, remaining: budget.max_bytes }
+    if !cursor.complete {
+        let first = vertex_key(cursor.start)
+        let next: u64 = 0
+        let more = false
+        let bad: Option<Error> = .None
+        let _ = tx.db.raw.scan_each_while(.Some(first.view_of()), .Some(b"W"), { k, data =>
+            match try state.consume(cursor.q, budget, k, data, { cells =>
+                rows.push(cells.clone())
+                rows.len() < budget.max_buffered_rows
+            }) {
+                .Err(e) => { bad = .Some(e); false }
+                .Ok(again) => {
+                    if !again {
+                        let id = std.bytes.load_u64_be(k, 1)
+                        if id < std.u64.MAX && rows.len() < cursor.q.limit {
+                            more = true
+                            next = id + 1
+                        }
+                    }
+                    again
+                }
+            }
+        })?
+        if bad is .Some(e) { fail e }
+        cursor.start = next
+        cursor.complete = !more
+        cursor.q.limit -= rows.len()
+    }
+    QueryResult { columns: cursor.q.columns.clone(), rows, stats: state.stats }
+}

@@ -1,0 +1,21 @@
+# Embedded executable sizes
+
+Run `scripts/profile-check` from the workspace root. It builds three Linux release executables with the same Blood compiler, lockfile, database sources and optimization setting. Each consumer starts at a different main function. Reachability determines what is linked. The script runs them serially against fresh directories, verifies their results and deletes only its temporary outputs. Standard output is JSON and progress is on standard error.
+
+| Entry point | Operations verified | Binary size target |
+|---|---|---|
+| `profiles.minimal.main` | Create, savepoint rollback, atomic commit, schema migration, range index, document update, delete, flush and reopen, point lookup, field decode, native query | Under 2 MiB |
+| `profiles.standard.main` | Minimal operations plus incremental adjacency, a bound SQL join with multiplication and directed Cypher MATCH | Under 8 MiB |
+| `profiles.full.main` | Standard operations plus spatial and temporal bitmap intersection, substring matching, packed HNSW, hybrid text, vector, property and graph filtering, workload advice, columnar cache promotion, named snapshot, branch edit and merge, bitemporal read, reactive grouped sum, differential backup and restore, integrity verification | Under 20 MiB |
+
+To keep a specific executable, run this from the workspace root.
+
+```sh
+blood --frozen build profiles.full.main --release -o ./vein-full
+trial=$(mktemp -d)
+./vein-full "$trial/probe"
+```
+
+All executables take one argument, a new run directory under an existing parent. Full also checks transactional projection indexes, journal-based search refresh, adaptive vector packing and undo, bound subscriptions, bitemporal SQL, differential restore and an independent paged copy. Each probe checks its data and the final close before reporting success. See the [eight additional consumers](FEATURES.md) for individual features.
+
+The script computes the source digest by hashing the ordered sha256sum listing of workspace.blood, package.lock, graph/*.blood and profiles/*.blood in the current locale. It refuses to certify a source tree that changes during the run. The report measures on-disk executable lengths for these workloads. The separately built C ABI shared object, host libraries, process memory and database files are outside these byte counts. The minimal entry still links shared storage code, including relationship handling in batch updates. The [compiler inventory](../docs/MODULARITY.md) checks which public definitions are excluded across consumers. Shared helpers remain in the core.

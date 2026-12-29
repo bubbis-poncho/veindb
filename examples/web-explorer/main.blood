@@ -1,0 +1,324 @@
+/// Single-Binary Hybrid Web Explorer & Live Query Playground backed by VeinDB.
+///
+/// Serves an interactive dark-mode browser UI + JSON API directly from a single
+/// ~2 MiB Blood binary using std.sys.Net (zero Node, zero Docker, zero external DB).
+namespace web_explorer
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct Overview {
+    pub vertices: u64
+    pub edges: u64
+    pub revision: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpatialReply {
+    pub matched_ids: Vec<u64>
+    pub matched_names: Vec<str>
+    pub elapsed_us: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HybridHit {
+    pub id: u64
+    pub name: str
+    pub org: str
+    pub score: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HybridReply {
+    pub hits: Vec<HybridHit>
+    pub elapsed_us: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BranchReply {
+    pub branch: str
+    pub diff_vertices: u64
+    pub diff_edges: u64
+    pub merged: bool
+    pub live_veindb_stars: u64
+}
+
+pub fn search_opts() -> vein.SearchOptions {
+    vein.SearchOptions {
+        kind: "Project",
+        text_field: "summary",
+        vector_field: "vec",
+        dimensions: 4,
+        storage: .HnswPacked,
+    }
+}
+
+pub fn init_atlas(path: str) -> vein.Database
+    needs { std.sys.Fs } fails { vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.create(path)?
+    {
+        errdefer db.close_quiet()
+        let cat = db.catalog()?
+        cat.version += 1
+        cat.indexes.push(vein.Index { name: "proj_terms", kind: "Project", fields: ["summary"], full_text: true })
+        cat.indexes.push(vein.Index.spatial("proj_geo", "Project", "point"))
+        cat.indexes.push(vein.Index.interval("proj_years", "Project", vein.IntervalFields { begin: "start", end: "end" }))
+        cat.indexes.push(vein.Index.search("proj_rank", search_opts()))
+        db.migrate(cat)?
+        db.commit(vein.Batch {
+            vertices: [
+                // Organizations / Ecosystems
+                vein.Vertex { id: 1, kind: "Org", name: "Anomaly", props: r#"{"focus":"systems"}"# },
+                vein.Vertex { id: 2, kind: "Org", name: "Poncho", props: r#"{"focus":"databases"}"# },
+                vein.Vertex { id: 3, kind: "Org", name: "OpenInfra", props: r#"{"focus":"cloud"}"# },
+                // Core Technologies
+                vein.Vertex { id: 20, kind: "Tech", name: "LLVM", props: r#"{"layer":"compiler"}"# },
+                vein.Vertex { id: 21, kind: "Tech", name: "KV-WAL", props: r#"{"layer":"storage"}"# },
+                vein.Vertex { id: 22, kind: "Tech", name: "LinearTypes", props: r#"{"layer":"safety"}"# },
+                // Projects (with 2D coordinates, active year intervals, BM25 text, 4D embeddings)
+                vein.Vertex {
+                    id: 10, kind: "Project", name: "VeinDB",
+                    props: r#"{"org":2,"stars":420,"summary":"embedded multi-model graph sql vector database in blood","point":[2,2],"start":2025,"end":2028,"vec":[0.95,0.30,0.10,0.05]}"#,
+                },
+                vein.Vertex {
+                    id: 11, kind: "Project", name: "BloodLang",
+                    props: r#"{"org":1,"stars":850,"summary":"fast compiled systems language with typed effects and embedded runtime","point":[3,4],"start":2025,"end":2028,"vec":[0.85,0.45,0.20,0.10]}"#,
+                },
+                vein.Vertex {
+                    id: 12, kind: "Project", name: "RuneUI",
+                    props: r#"{"org":1,"stars":610,"summary":"native gpu rendered ui toolkit with headless agent testing","point":[5,3],"start":2025,"end":2028,"vec":[0.30,0.85,0.40,0.10]}"#,
+                },
+                vein.Vertex {
+                    id: 13, kind: "Project", name: "KvEngine",
+                    props: r#"{"org":1,"stars":290,"summary":"embedded transactional lsm kv storage engine with wal","point":[1,5],"start":2024,"end":2027,"vec":[0.92,0.20,0.15,0.05]}"#,
+                },
+                vein.Vertex {
+                    id: 14, kind: "Project", name: "AtlasSQL",
+                    props: r#"{"org":3,"stars":190,"summary":"distributed sql query optimizer for cloud analytics","point":[8,8],"start":2022,"end":2026,"vec":[0.40,0.20,0.90,0.15]}"#,
+                },
+                vein.Vertex {
+                    id: 15, kind: "Project", name: "CloudMesh",
+                    props: r#"{"org":3,"stars":140,"summary":"service mesh proxy and telemetry graph router","point":[9,2],"start":2023,"end":2025,"vec":[0.15,0.25,0.35,0.92]}"#,
+                },
+            ],
+            edges: [
+                vein.Edge { src: 2, dst: 1, label: "Allied" },
+                vein.Edge { src: 3, dst: 1, label: "Allied" },
+                vein.Edge { src: 10, dst: 21, label: "Uses" },
+                vein.Edge { src: 10, dst: 22, label: "Uses" },
+                vein.Edge { src: 11, dst: 20, label: "Uses" },
+                vein.Edge { src: 11, dst: 22, label: "Uses" },
+                vein.Edge { src: 13, dst: 21, label: "Uses" },
+                vein.Edge { src: 14, dst: 20, label: "Uses" },
+            ],
+        })?
+        db.name_snapshot("launch_snap")?
+    }
+    move db
+}
+
+pub fn handle_http_route(mut db: vein.Database, method: str, path: str, body: str)
+    -> (u64, str, str) needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    if method == "GET" && (path == "/" || path == "/index.html") {
+        return (200, "text/html; charset=utf-8", index_html())
+    }
+    if method == "GET" && path == "/api/overview" {
+        let c = db.counts()?
+        let rev = db.revision()?
+        return (200, "application/json", std.json.encode<Overview>(Overview {
+            vertices: c.vertices, edges: c.edges, revision: rev,
+        }))
+    }
+    if method == "POST" && path == "/api/query" {
+        let raw_body = std.bytes.of_str(body)
+        let cur = std.json.Cursor.new(raw_body)
+        let sql = cur.field("sql").as_str() catch { std.json.Bad { .. } => return (400, "application/json", r#"{"error":"missing sql"}"#) }
+        let t0 = std.perf.now_ns()
+        let res = db.read(sql, [], vein.QueryBudget {})?
+        let elapsed_us = (std.perf.now_ns() - t0) / 1000
+        let payload = res.json()?
+        return (200, "application/json", "{\"elapsed_us\":$elapsed_us,\"result\":$payload}")
+    }
+    if method == "POST" && path == "/api/spatial" {
+        let raw_body = std.bytes.of_str(body)
+        let cur = std.json.Cursor.new(raw_body)
+        let min_x = cur.field("min_x").as_f64() catch { std.json.Bad { .. } => 0.0 }
+        let min_y = cur.field("min_y").as_f64() catch { std.json.Bad { .. } => 0.0 }
+        let max_x = cur.field("max_x").as_f64() catch { std.json.Bad { .. } => 6.0 }
+        let max_y = cur.field("max_y").as_f64() catch { std.json.Bad { .. } => 6.0 }
+        let start = cur.field("start").as_i64() catch { std.json.Bad { .. } => 2024 }
+        let end = cur.field("end").as_i64() catch { std.json.Bad { .. } => 2027 }
+        let t0 = std.perf.now_ns()
+        let geo = db.stored_spatial("proj_geo")?
+        let yrs = db.stored_intervals("proj_years")?
+        let area = db.spatial_current(geo, vein.Box2D { min_x, min_y, max_x, max_y })?
+        let active = db.interval_current(yrs, start, end)?
+        let both = active.intersection(area)
+        let ids = both.ids()
+        let names: Vec<str> = []
+        for id in ids {
+            if db.vertex(id)? is .Some(v) { names.push(v.name) }
+        }
+        let elapsed_us = (std.perf.now_ns() - t0) / 1000
+        return (200, "application/json", std.json.encode<SpatialReply>(SpatialReply {
+            matched_ids: ids, matched_names: names, elapsed_us,
+        }))
+    }
+    if method == "POST" && path == "/api/hybrid" {
+        let raw_body = std.bytes.of_str(body)
+        let cur = std.json.Cursor.new(raw_body)
+        let term = cur.field("text").as_str() catch { std.json.Bad { .. } => "embedded" }
+        let safe = term.replace("'", "")
+        let t0 = std.perf.now_ns()
+        let idx = db.stored_search("proj_rank", .HnswPacked)?
+        let sql_text = "SELECT p.id, o.name, hybrid_score(p) AS score FROM Project p JOIN Org o ON p.org = o.id WHERE p.stars >= 100 AND text_match(p.summary, '$safe') AND vector_similarity(p.vec, $$v) > 0.3 AND graph_distance(o, $$root) <= 2 ORDER BY score DESC LIMIT 5"
+        let prepared = vein.HybridSql.prepare(sql_text)?
+        let args = vein.HybridArgs { values: Map.new(), label: "Allied", direction: .In }
+        args.values.insert("v", .Vector([0.95, 0.30, 0.10, 0.05]))
+        args.values.insert("root", .Scalar(.UInt(1)))
+        let ranked = db.hybrid_sql(idx, prepared, args, vein.QueryBudget {})?
+        let hits: Vec<HybridHit> = []
+        for row in ranked.rows {
+            let id = match row[0] { .Scalar(.UInt(n)) => n, .Scalar(.Int(n)) => n.to_u64(), _ => 0 }
+            let org = match row[1] { .Scalar(.Text(s)) => s.clone(), _ => "" }
+            let score = match row[2] { .Score(f) => std.text.show(f), _ => "0" }
+            let name = if db.vertex(id)? is .Some(v) { v.name } else { "" }
+            hits.push(HybridHit { id, name, org, score })
+        }
+        let elapsed_us = (std.perf.now_ns() - t0) / 1000
+        return (200, "application/json", std.json.encode<HybridReply>(HybridReply { hits, elapsed_us }))
+    }
+    if method == "POST" && path == "/api/branch" {
+        let raw_body = std.bytes.of_str(body)
+        let cur = std.json.Cursor.new(raw_body)
+        let bname = cur.field("branch").as_str() catch { std.json.Bad { .. } => "star_boost" }
+        let stars = cur.field("stars").as_u64() catch { std.json.Bad { .. } => 999 }
+        let merge = cur.field("merge").as_bool() catch { std.json.Bad { .. } => false }
+        let _ = try { db.drop_reference(bname)?; true } catch {
+            vein.Error.MissingVertex => false,
+            vein.Error.InvalidRecord => false,
+            vein.Error.Conflict => false,
+            _ => ?,
+        }
+        db.branch(bname, "launch_snap")?
+        let props = "{\"org\":2,\"stars\":$stars,\"summary\":\"embedded multi-model graph sql vector database in blood\",\"point\":[2,2],\"start\":2025,\"end\":2028,\"vec\":[0.95,0.30,0.10,0.05]}"
+        db.edit_branch(bname, vein.Batch {
+            vertices: [vein.Vertex { id: 10, kind: "Project", name: "VeinDB", props }],
+        })?
+        let delta = db.diff(bname)?
+        let dv = delta.vertices.len()
+        let de = delta.edges.len()
+        if merge { db.merge(bname)? } else { db.drop_reference(bname)? }
+        let live_q = db.read("SELECT stars FROM Project WHERE id = 10", [], vein.QueryBudget {})?
+        let live_stars = if live_q.rows.len() == 1 {
+            match live_q.rows[0][0] { .UInt(n) => n, .Int(n) => n.to_u64(), _ => 0 }
+        } else { 0 }
+        return (200, "application/json", std.json.encode<BranchReply>(BranchReply {
+            branch: bname, diff_vertices: dv, diff_edges: de, merged: merge, live_veindb_stars: live_stars,
+        }))
+    }
+    (404, "application/json", r#"{"error":"not found"}"#)
+}
+
+pub fn parse_http_request(raw: str) -> (str, str, str) {
+    let split = raw.find("\r\n\r\n") catch { NotFound { .. } => raw.len() }
+    let head = raw[0..split]
+    let body = if split + 4 <= raw.len() { raw[split + 4..raw.len()].clone() } else { "" }
+    let lines = head.lines()
+    if lines.is_empty() { return ("GET", "/", "") }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 { return ("GET", "/", "") }
+    (parts[0].clone(), parts[1].clone(), body)
+}
+
+priv fn send_all(fd: std.os.Fd, data: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    loop (off: u64 = 0) {
+        if off >= data.len() { return }
+        let n = std.sys.Net.send_from(fd, data, off)?
+        if n == 0 { return }
+        continue(off + n)
+    }
+}
+
+priv fn serve(path: str, port: u16)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { vein.Error, kv.Error, std.sys.IoError } {
+    let db = if std.sys.Fs.exists(std.path.join(path, "CURRENT"))? {
+        vein.Database.open_mapped(path)?
+    } else {
+        init_atlas(path)?
+    }
+    {
+        errdefer db.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let actual = std.sys.Net.local_port(listener)?
+        std.sys.Stdio.write_out("VeinDB Web Explorer listening at http://127.0.0.1:$actual (store: $path)\n")?
+        loop () {
+            let peer = std.sys.Net.accept(listener)?
+            {
+                defer { std.sys.Net.close_quiet(move peer) }
+                let rx = std.bytes.Bytes.with_capacity(8192)
+                let read_n = std.sys.Net.recv_upto(peer, mut rx, 65536) catch { std.sys.IoError { .. } => 0u64 }
+                if read_n > 0 {
+                    if (try rx.to_str()) is .Ok(raw) && !raw.is_empty() {
+                        let (method, route, body) = parse_http_request(raw)
+                        let (status, ctype, payload): (u64, str, str) = handle_http_route(mut db, method, route, body) catch {
+                            vein.Error.InvalidRecord => (400u64, "application/json", r#"{"error":"invalid query or record"}"#),
+                            vein.Error.WrongFormat => (400u64, "application/json", r#"{"error":"unsupported syntax"}"#),
+                            vein.Error.Conflict => (409u64, "application/json", r#"{"error":"conflict"}"#),
+                            vein.Error.InvalidLimit => (400u64, "application/json", r#"{"error":"invalid limit"}"#),
+                            vein.Error.TooLarge => (413u64, "application/json", r#"{"error":"payload too large"}"#),
+                            e => {
+                                std.sys.Stdio.eprintln("route error")
+                                let _ = e
+                                (500u64, "application/json", r#"{"error":"query failed"}"#)
+                            },
+                        }
+                        let reason = if status == 200 { "OK" } else if status == 400 { "Bad Request" } else if status == 404 { "Not Found" } else { "Internal Server Error" }
+                        let plen = payload.len()
+                        let resp = "HTTP/1.1 $status $reason\r\nContent-Type: $ctype\r\nContent-Length: $plen\r\nConnection: close\r\n\r\n$payload"
+                        let resp_bytes = std.bytes.Bytes.new()
+                        resp_bytes.push_str(resp)
+                        if (try send_all(peer, resp_bytes)) is .Err(io_err) {
+                            std.sys.Stdio.eprintln("socket write failed: $io_err")
+                        }
+                    }
+                }
+            }
+            continue()
+        }
+    }
+    db.close()?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let db_path = "/tmp/veindb-web-explorer"
+        let port: u16 = 8080
+        loop (i: u64 = 0) {
+            if i >= args.len() { break }
+            if args[i] == "--db" && i + 1 < args.len() {
+                db_path = args[i + 1].clone()
+                continue(i + 2)
+            }
+            if args[i] == "--port" && i + 1 < args.len() {
+                let parsed = std.num.parse_u64(args[i + 1]) catch {
+                    std.Malformed { .. } => 8080,
+                    std.Overflow { .. } => 8080,
+                }
+                port = parsed.to_u16()
+                continue(i + 2)
+            }
+            continue(i + 1)
+        }
+        let ok = try {
+            serve(db_path, port)?
+            true
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("web-explorer failed")
+                false
+            }
+        }
+        if ok { 0 } else { 1 }
+    }
+}

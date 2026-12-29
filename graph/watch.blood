@@ -1,0 +1,156 @@
+namespace vein
+
+/// Current materialized rows of an unordered, unlimited single-kind query.
+/// A watch belongs to the open handle that seeded it.
+pub struct RowWatch {
+    priv owner: u64,
+    priv revision: u64,
+    priv query: Query,
+    priv budget: QueryBudget,
+    priv bytes: u64 = 0,
+    priv rows: Map<u64, Vec<SqlValue>> = Map.new(),
+}
+
+@derive(std.Eq)
+pub struct RowDifference {
+    pub id: u64,
+    pub before: Option<Vec<SqlValue>>,
+    pub after: Option<Vec<SqlValue>>,
+}
+
+pub fn RowWatch.revision(w: RowWatch) -> u64 { w.revision }
+pub fn RowWatch.logical_bytes(w: RowWatch) -> u64 { w.bytes }
+pub fn RowWatch.columns(w: RowWatch) -> [str] { w.query.columns.view_of() }
+pub fn RowWatch.ids(w: RowWatch) -> [u64] { w.rows.keys_view() }
+pub fn RowWatch.row(w: RowWatch, id: u64) -> Option<Vec<SqlValue>> { w.rows.lookup(id) }
+
+// The source ID is an extra 32-byte cell regardless of the visible columns.
+// Only sum previously charged rows, so this cannot overflow.
+priv fn watched_bytes(cells: Vec<SqlValue>) -> u64 {
+    let count: u64 = 32
+    for cell in cells { count += 32 + text_bytes(cell) }
+    count
+}
+
+/// Seed through the ordinary query planner and bind the watch to this owner.
+pub fn Database.watch(mut db: Database, query: Query, budget: QueryBudget)
+    -> RowWatch needs { std.sys.Fs } fails { Error, kv.Error } {
+    if !query.order_by.is_empty() || query.descending || query.limit != std.u64.MAX || query.columns.is_empty() {
+        fail Error.InvalidRecord
+    }
+    let seed = query.clone()
+    let width = seed.columns.len()
+    seed.columns.push("id")
+    let w = RowWatch { owner: db.instance, revision: db.revision()?, query: query.clone(), budget }
+    let invalid = false
+    let stats = db.query_each(seed, budget, { cells =>
+        if cells[width] is .UInt(id) {
+            if w.rows.contains(id) {
+                invalid = true
+                false
+            } else if w.rows.len() < budget.max_buffered_rows {
+                let row = cells.slice(0, width)
+                w.bytes += watched_bytes(row)
+                w.rows.insert(id, move row)
+                true
+            } else { false }
+        } else {
+            invalid = true
+            false
+        }
+    })?
+    if invalid { fail Error.Corrupt }
+    if stats.stopped { fail Error.TooLarge }
+    w
+}
+
+priv struct WatchPage {
+    priv seen: Set<u64> = Set.new(),
+    priv out: Vec<RowDifference> = [],
+    priv left: u64,
+    priv untouched_rows: u64,
+    priv untouched_bytes: u64,
+    priv remaining_rows: u64,
+    priv remaining_bytes: u64,
+}
+
+// Read a page backwards. The first occurrence is the only version of this ID
+// visible at the page boundary. Charge all vertex edits, including overwritten
+// ones, against the work limit.
+priv fn WatchPage.first(mut page: WatchPage, id: u64) -> bool fails { Error } {
+    if page.left == 0 { fail Error.TooLarge }
+    page.left -= 1
+    page.seen.insert(id)
+}
+
+priv fn WatchPage.stage(mut page: WatchPage, w: RowWatch, id: u64, move after: Option<Vec<SqlValue>>) {
+    let before = w.rows.lookup(id)
+    if before is .Some(row) {
+        page.untouched_rows -= 1
+        page.untouched_bytes -= watched_bytes(row)
+    }
+    if before != after { page.out.push(RowDifference { id, before, after }) }
+}
+
+priv fn WatchPage.project(mut page: WatchPage, q: Query, v: Vertex) -> Option<Vec<SqlValue>> fails { Error } {
+    if q.kind != v.kind { return .None }
+    for p in q.predicates {
+        if !satisfies(sql_field(v, p.field)?, p) { return .None }
+    }
+    if page.remaining_rows == 0 || q.columns.len() + 1 > page.remaining_bytes / 32 { fail Error.TooLarge }
+    page.remaining_rows -= 1
+    page.remaining_bytes -= 32 * (q.columns.len() + 1)
+    let cells: Vec<SqlValue> = []
+    for field in q.columns {
+        let cell = sql_field(v, field)?
+        let bytes = text_bytes(cell)
+        if bytes > page.remaining_bytes { fail Error.TooLarge }
+        page.remaining_bytes -= bytes
+        cells.push(move cell)
+    }
+    .Some(cells)
+}
+
+priv fn WatchPage.apply(mut page: WatchPage, w: RowWatch, event: Change) fails { Error } {
+    for id in event.deleted_ids() {
+        if page.first(id)? { page.stage(w, id, .None) }
+    }
+    for v in event.batch.vertices {
+        if !page.first(v.id)? { continue }
+        let after = page.project(w.query, v)?
+        page.stage(w, v.id, move after)
+    }
+}
+
+/// Advance at most commits complete revisions. All fallible work precedes
+/// publication so an expired cursor or failed budget leaves the watch intact.
+pub fn Database.poll_rows(mut db: Database, mut w: RowWatch, commits: u64)
+    -> Vec<RowDifference> needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != w.owner { fail Error.Conflict }
+    if commits == 0 { fail Error.InvalidLimit }
+    let head = db.revision()?
+    let floor = db.history_start()?
+    if w.revision > head || (floor > 1 && w.revision < floor) { fail Error.Conflict }
+    let end = w.revision + std.num.min(commits, head - w.revision)
+    let page = WatchPage {
+        left: w.budget.max_examined, untouched_rows: w.rows.len(), untouched_bytes: w.bytes,
+        remaining_rows: w.budget.max_buffered_rows, remaining_bytes: w.budget.max_bytes,
+    }
+    let pos = end
+    while pos > w.revision {
+        pos -= 1
+        let events = db.changes(pos, 1)?
+        if events.len() != 1 { fail Error.Corrupt }
+        page.apply(w, events[0])?
+    }
+    if page.untouched_rows > page.remaining_rows ||
+        page.untouched_bytes > page.remaining_bytes { fail Error.TooLarge }
+    page.out.sort_by { a, b => number_order(a.id, b.id) }
+    for diff in page.out { let _ = w.rows.remove(diff.id) }
+    for diff in page.out {
+        if diff.after is .Some(row) { w.rows.insert(diff.id, row.clone()) }
+    }
+    w.bytes = w.budget.max_bytes - page.remaining_bytes + page.untouched_bytes
+    w.revision = end
+    move page.out
+}

@@ -1,0 +1,169 @@
+namespace vein
+
+/// Optional interpretation of one JSON value. Timestamps count microseconds
+/// from the Unix epoch. Decimals retain their exact numeric spelling.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum FieldType {
+    Null, Bool, Integer, Unsigned, Decimal, Timestamp, Uuid, Bytes,
+    Vector, String, Array, Object, Float,
+}
+
+pub enum TypedValue {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    Unsigned(u64),
+    Decimal(str),
+    Timestamp(i64),
+    Uuid([u8; 16]),
+    Bytes(Vec<u8>),
+    Vector(Vec<f64>),
+    String(str),
+    Array(Vec<TypedValue>),
+    Object(Map<str, TypedValue>),
+    Float(f64),
+}
+
+priv fn uuid_digit(c: u8) -> u8 fails { Error } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    fail Error.InvalidRecord
+}
+
+priv fn uuid_bytes(s: str) -> [u8; 16] fails { Error } {
+    if s.len() != 36 { fail Error.InvalidRecord }
+    let bytes: [u8; 16] = [0; 16]
+    let at: u64 = 0
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            if s.byte(at) != '-' { fail Error.InvalidRecord }
+            at += 1
+        }
+        let hi = uuid_digit(s.byte(at))?
+        let lo = uuid_digit(s.byte(at + 1))?
+        bytes[i] = hi * 16 + lo
+        at += 2
+    }
+    bytes
+}
+
+priv fn as_decimal(c: std.json.Cursor) -> str fails { Error } {
+    let kind = c.kind() catch { _ => fail Error.InvalidRecord }
+    if kind == .Str {
+        let s = c.as_str() catch { _ => fail Error.InvalidRecord }
+        let number = std.json.Cursor.new(s)
+        let token = number.next_doc() catch { _ => fail Error.InvalidRecord }
+        let .Some(child) = token else { fail Error.InvalidRecord }
+        let shape = child.kind() catch { _ => fail Error.InvalidRecord }
+        let raw = child.raw() catch { _ => fail Error.InvalidRecord }
+        if shape != .Number || raw.len() != s.len() { fail Error.InvalidRecord }
+        return s
+    }
+    if kind != .Number { fail Error.InvalidRecord }
+    let raw = c.raw() catch { _ => fail Error.InvalidRecord }
+    std.text.from_utf8_slice(raw) catch { _ => fail Error.InvalidRecord }
+}
+
+priv fn finite_number(c: std.json.Cursor) -> f64 fails { Error } {
+    let x = c.as_f64() catch { _ => fail Error.InvalidRecord }
+    if !x.is_finite() { fail Error.InvalidRecord }
+    x
+}
+
+priv fn auto_value(c: std.json.Cursor) -> TypedValue fails { Error } {
+    let kind = c.kind() catch { _ => fail Error.InvalidRecord }
+    match kind {
+        .Null => .Null
+        .Bool => .Bool(c.as_bool() catch { _ => fail Error.InvalidRecord })
+        .Str => .String(c.as_str() catch { _ => fail Error.InvalidRecord })
+        .Number => {
+            if (try c.as_i64()) is .Ok(n) { return .Integer(n) }
+            if (try c.as_u64()) is .Ok(n) { return .Unsigned(n) }
+            .Decimal(as_decimal(c)?)
+        }
+        .Array => {
+            let array: Vec<TypedValue> = []
+            let reader = c
+            loop {
+                let item = reader.next_elem() catch { _ => fail Error.InvalidRecord }
+                let .Some(elem) = item else { break }
+                array.push(auto_value(elem)?)
+            }
+            .Array(array)
+        }
+        .Object => {
+            let map: Map<str, TypedValue> = Map.new()
+            let reader = c
+            loop {
+                let item = reader.next_field() catch { _ => fail Error.InvalidRecord }
+                let .Some(field) = item else { break }
+                let key = field.key_str() catch { _ => fail Error.InvalidRecord }
+                if map.contains(key) { fail Error.Duplicate }
+                map.insert(key, auto_value(field.value)?)
+            }
+            .Object(map)
+        }
+    }
+}
+
+/// Validate and decode exactly one JSON value. A string is only interpreted
+/// as a UUID or exact decimal when its caller supplies that field type.
+pub fn typed_value(raw: str, kind: FieldType) -> TypedValue fails { Error } {
+    let stream = std.json.Cursor.new(raw)
+    let doc = stream.next_doc() catch { _ => fail Error.InvalidRecord }
+    let .Some(c) = doc else { fail Error.InvalidRecord }
+    if !stream.at_end() { fail Error.InvalidRecord }
+    match kind {
+        .Null => {
+            c.as_null() catch { _ => fail Error.InvalidRecord }
+            .Null
+        }
+        .Bool => .Bool(c.as_bool() catch { _ => fail Error.InvalidRecord })
+        .Integer => .Integer(c.as_i64() catch { _ => fail Error.InvalidRecord })
+        .Unsigned => .Unsigned(c.as_u64() catch { _ => fail Error.InvalidRecord })
+        .Float => .Float(finite_number(c)?)
+        .String => .String(c.as_str() catch { _ => fail Error.InvalidRecord })
+        .Timestamp => .Timestamp(c.as_i64() catch { _ => fail Error.InvalidRecord })
+        .Decimal => .Decimal(as_decimal(c)?)
+        .Uuid => .Uuid(uuid_bytes(c.as_str() catch { _ => fail Error.InvalidRecord })?)
+        .Bytes => {
+            let bytes: Vec<u8> = []
+            loop {
+                let item = c.next_elem() catch { _ => fail Error.InvalidRecord }
+                let .Some(elem) = item else { break }
+                let b = elem.as_u64() catch { _ => fail Error.InvalidRecord }
+                if b > 255 { fail Error.InvalidRecord }
+                bytes.push(b.to_u8())
+            }
+            .Bytes(bytes)
+        }
+        .Vector => {
+            let vector: Vec<f64> = []
+            loop {
+                let item = c.next_elem() catch { _ => fail Error.InvalidRecord }
+                let .Some(elem) = item else { break }
+                vector.push(finite_number(elem)?)
+            }
+            if vector.is_empty() { fail Error.InvalidRecord }
+            .Vector(vector)
+        }
+        .Array => {
+            let shape = c.kind() catch { _ => fail Error.InvalidRecord }
+            if shape != .Array { fail Error.InvalidRecord }
+            auto_value(c)?
+        }
+        .Object => {
+            let shape = c.kind() catch { _ => fail Error.InvalidRecord }
+            if shape != .Object { fail Error.InvalidRecord }
+            auto_value(c)?
+        }
+    }
+}
+
+pub fn Database.field(mut db: Database, id: u64, field: str, kind: FieldType)
+    -> Option<TypedValue> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let bytes = std.bytes.Bytes.new()
+    if !db.raw.get_into(vertex_key(id), mut bytes)? { return .None }
+    vertex_typed_field(bytes, id, field, kind, false)?
+}

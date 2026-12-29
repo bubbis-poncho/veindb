@@ -1,0 +1,85 @@
+namespace vein
+
+priv fn search_fixture() -> Batch {
+    Batch { vertices: [
+        Vertex { id: 1, kind: "Doc", props: r#"{"text":"Blood database database","vec":[0,1]}"# },
+        Vertex { id: 2, kind: "Doc", props: r#"{"text":"database storage","vec":[1,0]}"# },
+        Vertex { id: 3, kind: "Doc", props: r#"{"text":"database","vec":[-1,0]}"# },
+        Vertex { id: 4, kind: "Doc", props: r#"{"text":"BLOOD search","vec":[1,1]}"# },
+        Vertex { id: 5, kind: "Doc", props: r#"{"text":"Bloom filter"}"# },
+        Vertex { id: 6, kind: "Other", props: r#"{"text":"database"}"# },
+    ] }
+}
+
+priv fn search_config(mode: VectorStorage) -> SearchOptions {
+    SearchOptions { kind: "Doc", text_field: "text", vector_field: "vec", dimensions: 2, storage: mode }
+}
+
+test "text index confirms candidates, ranks BM25, handles short strings and filters" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("store")?)?
+        defer db.close_quiet()
+        db.commit(search_fixture())?
+        db.flush()?
+        let idx = db.search_index(search_config(.Flat))?
+        assert idx.len() == 5
+        let words = idx.search(SearchQuery { text: "DATABASE" })?
+        assert words.len() == 3 && words[0].id == 3 && words[1].id == 1
+        let expected = std.f64.ln(1.0 + 2.5 / 3.5) * 4.4 / (2.0 + 1.2 * (0.25 + 0.75 * 3.0 / 2.0))
+        assert (words[1].lexical - expected).abs() < 0.000001
+        let sub = idx.search(SearchQuery { text: "base STO", mode: .Substring })?
+        assert sub.len() == 1 && sub[0].id == 2
+        let short = idx.search(SearchQuery { text: "bl", mode: .Substring })?
+        assert short.len() == 3
+        let fuzzy = idx.search(SearchQuery { text: "databaze", mode: .Fuzzy })?
+        assert fuzzy[0].id == 3
+        let filtered = idx.search(SearchQuery { text: "blood", ids: .Some([4]) })?
+        assert filtered.len() == 1 && filtered[0].id == 4
+        assert idx.search(SearchQuery { text: "database", ids: .Some([]) })?.is_empty()
+    }
+}
+
+test "vector storage, hybrid ranking and stale projection guard" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        db.commit(search_fixture())?
+        let foreign = Database.create(tmp.join("foreign")?)?
+        defer foreign.close_quiet()
+        foreign.commit(search_fixture())?
+        let q = SearchQuery { vector: [1.0, 0.0], limit: 3 }
+        let exact = db.search_index(search_config(.Flat))?
+        let baseline = db.search_current(exact, q)?
+        assert baseline[0].id == 2 && baseline[1].id == 4 && baseline[2].id == 1
+        let modes: Vec<VectorStorage> = [.Packed, .Hnsw, .HnswPacked]
+        for mode in modes {
+            let idx = db.search_index(search_config(mode))?
+            let query = q.clone()
+            if linked(mode) { query.ef = 8 }
+            let hits = idx.search(query)?
+            assert hits.len() == baseline.len()
+            for i in 0..hits.len() {
+                assert hits[i].id == baseline[i].id
+                assert (hits[i].score - baseline[i].score).abs() < 0.01
+            }
+            query.text = "database"
+            let hybrid = idx.search(query)?
+            assert hybrid.len() == 3 && hybrid[0].id == 2
+            query.ids = .Some([3])
+            assert idx.search(query)?[0].id == 3
+        }
+        let cross: Option<Vec<SearchHit>> = try foreign.search_current(exact, q)
+        assert cross.is_none()
+        assert (try exact.search(SearchQuery { vector: [0.0, 0.0] })).is_err()
+        assert (try exact.search(SearchQuery { vector: [1.0] })).is_err()
+        db.remove(2, .Restrict)?
+        let stale: Option<Vec<SearchHit>> = try db.search_current(exact, q)
+        assert stale.is_none()
+        assert exact.search(q)?[0].id == 2
+        assert db.search_index(search_config(.Flat))?.search(q)?[0].id == 4
+    }
+}

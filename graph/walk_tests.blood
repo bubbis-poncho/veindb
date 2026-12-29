@@ -1,0 +1,298 @@
+namespace vein
+
+priv fn imports(a: u64, b: u64) -> Edge { Edge { src: a, dst: b, label: "Imports" } }
+
+test "cycles, ties, high IDs, labels, budgets and overlapping seeds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        let ids: Vec<u64> = [std.u64.MAX, 4, 20, 1, 0, 3]
+        let changes = Batch {}
+        for id in ids { changes.vertices.push(Vertex { id, kind: "File" }) }
+        changes.edges = [
+            imports(0, 20), imports(0, 3), imports(0, 0), imports(4, 20),
+            imports(20, 1), imports(3, 1), imports(1, 0), imports(1, std.u64.MAX),
+            Edge { src: 0, dst: 4, label: "Import" },
+        ]
+        db.commit(changes)?
+        let expected = Walk { rows: [
+            Visit { id: 0, depth: 0 }, Visit { id: 4, depth: 0 },
+            Visit { id: 3, depth: 1 }, Visit { id: 20, depth: 1 },
+            Visit { id: 1, depth: 2 }, Visit { id: std.u64.MAX, depth: 3 },
+        ] }
+        assert db.walk([0, 0, 4], "Imports", .Out, 5, 6)? == expected
+        assert db.walk([0], "Import", .Out, 1, 2)?.rows[1].id == 4
+        let scratch = Scratch.new()
+        let dirs: Vec<Direction> = [.In, .Out]
+        for dir in dirs {
+            let p = db.project("Imports", dir)?
+            for id in ids {
+                for depth in 0..5 {
+                    for cap in 2..8 {
+                        let live = db.walk([id, 4], "Imports", dir, depth, cap)?
+                        assert live == p.walk(mut scratch, [id, 4], depth, cap)?
+                    }
+                }
+            }
+        }
+        let old = db.project("Imports", .Out)?
+        assert old.walk(mut scratch, [0, 0, 4], 5, 6)? == expected
+        assert old.walk(mut scratch, [0], 1, 2)?.truncated
+        assert !old.walk(mut scratch, [0], 1, 3)?.truncated
+        assert (try old.walk(mut scratch, [0, 1], 0, 1)).is_err()
+        assert (try old.walk(mut scratch, [99], 1, 1)).is_err()
+        db.commit(Batch { unlinks: [imports(0, 3)] })?
+        assert old.walk(mut scratch, [0, 4], 5, 6)? == expected
+        assert db.walk([0], "Imports", .Out, 1, 3)?.rows.len() == 2
+        assert db.walk([3], "Imports", .In, 1, 3)?.rows.len() == 1
+        assert db.verify()?.edges == 8
+    }
+}
+
+test "live adjacency ignores partial rows and invalidates after commit, delete and ID reuse" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-live-walk")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        let changes = Batch {}
+        for i in 0..6 { changes.vertices.push(Vertex { id: i, kind: "File" }) }
+        changes.edges = [imports(0, 1), imports(0, 3), imports(1, 5), imports(3, 4)]
+        db.commit(changes)?
+        assert db.walk([0], "Imports", .Out, 2, 2)?.truncated
+        assert db.walk_cache.pages.len() == 0
+        let whole = db.walk([0], "Imports", .Out, 2, 16)?
+        assert !whole.truncated && whole.rows.len() == 5
+        assert whole.rows[3].id == 5 && whole.rows[4].id == 4
+        assert db.walk_cache.pages.len() == 1 && db.walk_cache.targets == 4
+        assert db.walk([0], "Imports", .Out, 2, 4)?.truncated
+        assert db.walk([4], "Imports", .Out, 1, 5)?.rows.len() == 1
+        db.commit(Batch { edges: [imports(4, 1)], unlinks: [imports(0, 1)] })?
+        assert db.walk([4], "Imports", .Out, 1, 16)?.rows[1].id == 1
+        assert db.walk([0], "Imports", .Out, 2, 16)?.rows.len() == 3
+        assert db.walk([0], "Other", .Out, 2, 5)?.rows.len() == 1
+        assert db.walk([0], "Imports", .In, 2, 5)?.rows.len() == 1
+        assert db.walk([0], "Imports", .Out, 2, 16)?.rows.len() == 3
+        db.remove(3, .Cascade)?
+        db.commit(Batch { vertices: [Vertex { id: 3, kind: "File" }] })?
+        assert db.walk([0], "Imports", .Out, 2, 5)?.rows.len() == 1
+    }
+}
+
+test "dense projected BFS reuses output across error, truncation and sparse ID projections" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-reuse-walk")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        let changes = Batch {}
+        for i in 0..19 {
+            changes.vertices.push(Vertex { id: i, kind: "File" })
+            changes.edges.push(imports(i, (i + 1) % 19))
+            changes.edges.push(imports(i, (i + 2) % 19))
+        }
+        db.commit(changes)?
+        let dense = db.project("Imports", .In)?
+        let scratch = Scratch.new()
+        let result = Walk {}
+        for count in 2..22 {
+            let roots: Vec<u64> = [0, 0, 5]
+            dense.walk_into(mut scratch, roots, 20, count, mut result)?
+            assert result == db.walk(roots, "Imports", .In, 20, count)?
+        }
+        assert (try dense.walk_into(mut scratch, [19], 1, 5, mut result)).is_err()
+        assert (try dense.walk_into(mut scratch, [9, 8], 1, 1, mut result)).is_err()
+        assert (try dense.walk_into(mut scratch, [9], 1, 0, mut result)).is_err()
+        dense.walk_into(mut scratch, [], 1, 2, mut result)?
+        assert result == (Walk {})
+        db.commit(Batch { vertices: [Vertex { id: std.u64.MAX, kind: "File" }],
+            edges: [imports(std.u64.MAX, 0)] })?
+        let sparse = db.project("Imports", .In)?
+        sparse.walk_into(mut scratch, [0], 1, 8, mut result)?
+        assert result == db.walk([0], "Imports", .In, 1, 8)?
+        assert result.rows[3].id == std.u64.MAX
+        let out = Vec.filled<Visit>(8, Visit { id: 0, depth: 0 })
+        let sparse_count = sparse.walk_buffer(mut scratch, [0], 1, mut out.slice_mut(0, 8))?
+        assert sparse_count.visits == 4 && !sparse_count.truncated
+        assert out.slice(0, 4) == result.rows
+        let empty = try dense.walk_buffer(mut scratch, [], 0, mut out.slice_mut(0, 0))
+        assert empty.is_err()
+        let invalid = try dense.walk_buffer(mut scratch, [0, 1], 0, mut out.slice_mut(0, 1))
+        assert invalid.is_err()
+        let absent = try dense.walk_buffer(mut scratch, [19], 1, mut out.slice_mut(0, 8))
+        assert absent.is_err()
+        scratch.epoch = std.u16.MAX
+        dense.walk_into(mut scratch, [0], 0, 8, mut result)?
+        assert result.rows.len() == 1 && result.rows[0].id == 0
+    }
+}
+
+test "live pages handle sparse high IDs, adjacent source blocks and eviction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-walk-pages")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        let changes = Batch {}
+        for page in 0..WALK_CACHE_PAGES + 2 {
+            let id = page * 256
+            changes.vertices.push(Vertex { id, kind: "File" })
+            changes.edges.push(imports(id, std.u64.MAX))
+        }
+        changes.vertices.push(Vertex { id: std.u64.MAX, kind: "File" })
+        changes.vertices.push(Vertex { id: 255, kind: "File" })
+        changes.edges.push(imports(255, 256))
+        changes.edges.push(imports(std.u64.MAX, 255))
+        db.commit(changes)?
+        let p = db.project("Imports", .Out)?
+        let scratch = Scratch.new()
+        for page in 0..WALK_CACHE_PAGES + 2 {
+            let roots: Vec<u64> = [page * 256]
+            assert db.walk(roots, "Imports", .Out, 5, 16)? == p.walk(mut scratch, roots, 5, 16)?
+            assert db.walk_cache.pages.len() <= WALK_CACHE_PAGES
+            assert db.walk_cache.targets <= WALK_CACHE_TARGETS
+        }
+        assert db.walk([0], "Imports", .Out, 5, 16)? == p.walk(mut scratch, [0], 5, 16)?
+        assert db.walk([std.u64.MAX], "Imports", .In, 1, 16)?.truncated
+        assert db.walk([std.u64.MAX], "Imports", .In, 1, 100)?.rows.len() == WALK_CACHE_PAGES + 3
+    }
+}
+
+test "oversized live adjacency pages fall back without losing the tail of a row" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-walk-degree")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        let changes = Batch {}
+        for id in 0..66 {
+            changes.vertices.push(Vertex { id, kind: "File" })
+            for dst in 0..66 { changes.edges.push(imports(id, dst)) }
+        }
+        db.commit(changes)?
+        let partial = db.walk([65], "Imports", .Out, 1, 16)?
+        assert partial.truncated && partial.rows.len() == 16
+        let .Some(page) = db.walk_cache.pages.get_view(0) else { fail Error.Corrupt }
+        assert page.offsets.is_empty() && page.targets.is_empty()
+        let all = db.walk([65], "Imports", .Out, 1, 66)?
+        assert !all.truncated && all.rows.len() == 66 && all.rows[65].id == 64
+    }
+}
+
+test "live page bypass preserves source-local corruption reporting and raw sequence invalidation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-walk-malformed")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [Vertex { id: 1, kind: "File" }, Vertex { id: 2, kind: "File" }],
+            edges: [imports(1, 2)] })?
+        assert db.walk([2], "Imports", .Out, 1, 16)?.rows.len() == 1
+        let key = relation("Imports", .Out)?
+        key.push_u64_be(2)
+        key.push_byte(0)
+        db.raw.put(key, b"{}")?
+        assert db.walk([1], "Imports", .Out, 1, 16)?.rows.len() == 2
+        let rejected: Option<Walk> = try db.walk([2], "Imports", .Out, 1, 16)
+        assert rejected.is_none()
+        db.raw.delete(key)?
+        assert db.walk([2], "Imports", .Out, 1, 16)?.rows.len() == 1
+    }
+}
+
+test "dense fixed-width traversal agrees with live ordering at every cutoff" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-strides")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        let changes = Batch {}
+        for id in 0..27 {
+            changes.vertices.push(Vertex { id, kind: "File" })
+            for degree in 1..6 {
+                for j in 0..degree {
+                    changes.edges.push(Edge { src: id, dst: (id + j + 1) % 27, label: "edge$degree" })
+                }
+            }
+        }
+        db.commit(changes)?
+        let scratch = Scratch.new()
+        let buffer = Walk {}
+        let sentinel = Visit { id: std.u64.MAX, depth: std.u64.MAX }
+        let out = Vec.filled<Visit>(30, sentinel)
+        for degree in 1..6 {
+            let label = "edge$degree"
+            let p = db.project(label, .In)?
+            assert p.stride == degree
+            for cap in 2..29 {
+                p.walk_into(mut scratch, [0, 0, 1], 6, cap, mut buffer)?
+                assert buffer == db.walk([0, 0, 1], label, .In, 6, cap)?
+                out[cap] = sentinel
+                let n = p.walk_buffer(mut scratch, [0, 0, 1], 6, mut out.slice_mut(0, cap))?
+                assert n.visits == buffer.rows.len() && n.truncated == buffer.truncated
+                assert out.slice(0, n.visits) == buffer.rows && out[cap] == sentinel
+            }
+        }
+        let missing: Option<Walk> = try db.walk([27], "edge5", .In, 2, 20)
+        assert missing.is_none()
+        db.commit(Batch { vertices: [Vertex { id: 27, kind: "File" }] })?
+        assert db.walk([27], "edge5", .In, 2, 20)?.rows.len() == 1
+        db.remove(27, .Restrict)?
+        let gone: Option<Walk> = try db.walk([27], "edge5", .In, 2, 20)
+        assert gone.is_none()
+        // The same edge count and mean degree do not imply constant stride.
+        db.commit(Batch { unlinks: [Edge { src: 2, dst: 3, label: "edge2" }],
+            edges: [Edge { src: 2, dst: 7, label: "edge2" }] })?
+        let mixed = db.project("edge2", .In)?
+        assert mixed.stride == 0
+        assert mixed.walk(mut scratch, [3, 7], 4, 20)? == db.walk([3, 7], "edge2", .In, 4, 20)?
+    }
+}
+
+test "large vertex pages use exact root validation for positions after the read-ahead budget" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-root-page")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        let payload = ""
+        for _ in 0..8192 { payload.push("0123456789") }
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "File", props: "{\"body\":\"${payload}\"}" },
+            Vertex { id: 2, kind: "File" },
+        ] })?
+        assert db.walk([2], "Imports", .Out, 1, 16)?.rows.len() == 1
+        let .Some(bits) = db.walk_cache.roots.get_view(0) else { fail Error.Corrupt }
+        assert bits.is_empty()
+        assert db.walk([1], "Imports", .Out, 1, 16)?.rows.len() == 1
+        let missing: Option<Walk> = try db.walk([3], "Imports", .Out, 1, 16)
+        assert missing.is_none()
+    }
+}
+
+test "large edge properties bypass live page reads without hiding following sources" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-edge-page")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        let body = ""
+        for _ in 0..4096 { body.push("0123456789") }
+        let first = imports(1, 2)
+        first.props = "{\"note\":\"$body\"}"
+        let second = imports(1, 3)
+        second.props = first.props.clone()
+        db.commit(Batch {
+            vertices: [Vertex { id: 1, kind: "File" }, Vertex { id: 2, kind: "File" },
+                Vertex { id: 3, kind: "File" }],
+            edges: [first, second, imports(2, 1)],
+        })?
+        assert db.walk([2], "Imports", .Out, 1, 16)?.rows[1].id == 1
+        let .Some(page) = db.walk_cache.pages.get_view(0) else { fail Error.Corrupt }
+        assert page.offsets.is_empty() && page.targets.is_empty()
+        assert db.walk([1], "Imports", .Out, 1, 16)?.rows.len() == 3
+        assert db.walk([1], "Imports", .In, 1, 16)?.rows.len() == 2
+    }
+}

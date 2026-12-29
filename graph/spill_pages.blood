@@ -1,0 +1,85 @@
+namespace vein
+
+priv struct SpillCursor {
+    start: std.bytes.Bytes,
+    end: std.bytes.Bytes,
+    done: bool = false,
+}
+
+priv fn spill_prefix(prefix: std.bytes.Bytes) -> SpillCursor fails { Error } {
+    SpillCursor { start: prefix.clone(), end: prefix_end(prefix)? }
+}
+
+priv fn spill_family(tag: u8) -> SpillCursor fails { Error } {
+    let key = std.bytes.Bytes.new()
+    key.push_byte(tag)
+    spill_prefix(key)?
+}
+
+priv fn spill_source(mut db: Database, q: Query, path: AccessPath)
+    -> SpillCursor needs { std.sys.Fs } fails { Error, kv.Error } {
+    if path.plan == .Scan { return spill_family('V')? }
+    if path.plan == .Secondary {
+        return SpillCursor { start: path.lo.clone(), end: path.hi.clone() }
+    }
+    let id = primary_filter(q)
+    if path.plan == .Name {
+        let .Some(name) = name_filter(q) else { fail Error.InvalidRecord }
+        id = db.resolve(q.kind,name)?
+    }
+    if id is .Some(value) { return spill_prefix(vertex_key(value))? }
+    let empty = spill_family('V')?
+    empty.done = true
+    empty
+}
+
+// End the KV scan before invoking application code, reading vertices or
+// updating scratch. A continuation is strictly after the last accepted key.
+priv fn spill_ids(raw: kv.KvDb, mut cursor: SpillCursor, secondary: bool, cap: u64)
+    -> Vec<u64> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let ids: Vec<u64> = []
+    let next = std.bytes.Bytes.new()
+    let bad = false
+    if std.bytes.cmp(cursor.start, cursor.end) is .Less {
+        let _ = raw.scan_each_while(.Some(cursor.start.view_of()), .Some(cursor.end.view_of()), { k,v =>
+            if secondary {
+                if v.len() < 8 { bad = true } else { ids.push(std.bytes.load_u64_be(v,0)) }
+            } else {
+                if k.len() != 9 { bad = true } else { ids.push(std.bytes.load_u64_be(k,1)) }
+            }
+            if ids.len() == cap {
+                next.push_bytes(k)
+                next.push_byte(0)
+            }
+            !bad && ids.len() < cap
+        })?
+    }
+    if bad { fail Error.Corrupt }
+    cursor.done = next.is_empty()
+    cursor.start = move next
+    ids
+}
+
+priv fn spill_page(raw: kv.KvDb, mut cursor: SpillCursor, budget: SpillBudget)
+    -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let rows: Vec<Vec<u8>> = []
+    let remaining = budget.max_page_bytes
+    let more = false
+    let next = std.bytes.Bytes.new()
+    let _ = raw.scan_each_while(.Some(cursor.start.view_of()), .Some(cursor.end.view_of()), { k,v =>
+        if v.len() > remaining { more = true }
+        else {
+            remaining -= v.len()
+            rows.push(v.to_vec())
+            next.clear()
+            next.push_bytes(k)
+            next.push_byte(0)
+            more = rows.len() == budget.max_page_rows
+        }
+        !more
+    })?
+    if more && rows.is_empty() { fail Error.TooLarge }
+    cursor.done = !more
+    cursor.start = move next
+    rows
+}

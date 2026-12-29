@@ -1,0 +1,165 @@
+namespace vein
+
+priv fn numeric_predicate(query: NumericQuery, kind: FieldType) -> ColumnQuery fails { Error } {
+    if query.kind.is_empty() || query.measure.is_empty() { fail .InvalidRecord }
+    if query.datatype != .Float && query.datatype != .Unsigned && query.datatype != .Integer {
+        fail .InvalidRecord
+    }
+    if kind != .Integer && kind != .Unsigned && kind != .Timestamp && kind != .Float && kind != .Bool {
+        fail .InvalidRecord
+    }
+    let range = ColumnQuery { kind: query.kind.clone(), measure: query.measure.clone(),
+        filter: query.filter.clone(), mode: query.mode }
+    if query.low is .Some(a) { range.low = .Some(numeric_bound(a, kind)?) }
+    if query.high is .Some(b) { range.high = .Some(numeric_bound(b, kind)?) }
+    if range.low is .Some(a) {
+        if range.high is .Some(b) { if a >= b { fail .InvalidRecord } }
+    }
+    range
+}
+
+priv fn numeric_page(mut state: NumericState, range: ColumnQuery, page: ColumnBatch) fails { Error } {
+    state.stats.batches += 1
+    if !range_hit(range, page.smallest, page.largest) {
+        state.stats.pruned += 1
+        return
+    }
+    let low = range.low ?? std.i64.MIN
+    let high = range.high ?? std.i64.MAX
+    let bounded = range.low.is_some() || range.high.is_some()
+    let base: u64 = 0
+    while base < page.valid.len() {
+        let n = std.num.min<u64>(64, page.valid.len() - base)
+        let mask: u64 = 0
+        for lane in 0..n {
+            let at = base + lane
+            let key = page.filters[at]
+            if !bounded || ((page.valid[at] & 2) != 0 && key >= low && (range.high.is_none() || key < high)) {
+                mask = mask | (1 << lane)
+            }
+        }
+        while mask != 0 {
+            let at = base + mask.trailing_zeros()
+            add_measure(mut state, page.measures[at], page.valid[at])?
+            mask = mask & (mask - 1)
+        }
+        base += n
+    }
+}
+
+priv fn numeric_row(mut state: NumericState, range: ColumnQuery, mut page: ColumnBatch,
+    id: u64, data: [u8]) fails { Error } {
+    if !column_kind(data, id, range.kind)? { return }
+    state.stats.examined += 1
+    let measure = numeric_lane(data, id, range.measure, state.datatype)?
+    let key = if range.filter.is_empty() || range.filter == range.measure {
+        measure
+    } else { numeric_lane(data, id, range.filter, state.filter_type)? }
+    let flags: u8 = if measure.is_some() { 1 } else { 0 }
+    let x = key ?? 0
+    if key.is_some() { flags += 2 }
+    if state.stats.plan == .Rows {
+        if (range.low.is_none() && range.high.is_none()) || (key.is_some() && range_hit(range, x, x)) {
+            add_measure(mut state, measure ?? 0, flags)?
+        }
+        return
+    }
+    page.measures.push(measure ?? 0)
+    page.filters.push(x)
+    page.valid.push(flags)
+    if key.is_some() {
+        if x < page.smallest { page.smallest = x }
+        if x > page.largest { page.largest = x }
+    }
+}
+
+priv fn numeric_path(cache: NumericCache, range: ColumnQuery, budget: ColumnBudget,
+    mut state: NumericState, instance: u64) -> ColumnPlan {
+    if range.mode == .Streaming { return .Streaming }
+    if range.mode == .Rows || cache.columns.instance != instance ||
+       cache.columns.generation != state.stats.revision || cache.columns.kind != range.kind ||
+       cache.columns.measure != range.measure || cache.columns.filter != range.filter ||
+       cache.datatype != state.datatype || cache.filter_type != state.filter_type ||
+       cache.columns.batch_rows != budget.batch_rows || cache.columns.max_size > budget.max_record_bytes ||
+       cache.source_rows > budget.max_examined { return .Rows }
+    state.stats.prior_rows = cache.cumulative
+    if cache.cumulative < budget.promote_rows || cache.columns.observed == 0 { return .Rows }
+    let pages = 1 + (cache.columns.observed - 1) / budget.batch_rows
+    if pages > budget.cache_bytes / page_cost(budget.batch_rows) { return .Rows }
+    if cache.columns.pages.is_empty() { return .Build }
+    .Cached
+}
+
+// Budget charge covers full page capacity even when the last page is short.
+priv fn numeric_scan(db: Database, mut state: NumericState, range: ColumnQuery,
+    budget: ColumnBudget) -> NumericCache needs { std.sys.Fs } fails { Error, kv.Error } {
+    let next = ColumnCache {
+        instance: db.instance, generation: state.stats.revision, kind: range.kind.clone(),
+        measure: range.measure.clone(), filter: range.filter.clone(), batch_rows: budget.batch_rows,
+    }
+    let plan = state.stats.plan
+    let page = fresh_batch(if plan == .Rows { 0 } else { budget.batch_rows })
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, data =>
+        if k.len() != 9 { fault = .Some(.Corrupt) }
+        else if state.stats.row_reads == budget.max_examined || data.len() > budget.max_record_bytes {
+            fault = .Some(.InvalidLimit)
+        } else {
+            state.stats.row_reads += 1
+            if data.len() > next.max_size { next.max_size = data.len() }
+            let id = std.bytes.load_u64_be(k, 1)
+            if (try numeric_row(mut state, range, mut page, id, data)) is .Err(e) {
+                fault = .Some(e)
+            } else if page.valid.len() == budget.batch_rows {
+                if (try numeric_page(mut state, range, page)) is .Err(e) { fault = .Some(e) }
+                else {
+                    let full = std.mem.replace(mut page, fresh_batch(budget.batch_rows))
+                    if plan == .Build { next.pages.push(full) }
+                }
+            }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    if !page.valid.is_empty() {
+        numeric_page(mut state, range, page)?
+        if plan == .Build { next.pages.push(page) }
+    }
+    next.observed = state.stats.examined
+    next.bytes = next.pages.len() * page_cost(budget.batch_rows)
+    if next.bytes > budget.cache_bytes { fail Error.TooLarge }
+    let prior = state.stats.prior_rows
+    let cumulative = if std.u64.MAX - prior < next.observed { std.u64.MAX } else { prior + next.observed }
+    NumericCache { columns: next, datatype: state.datatype, filter_type: state.filter_type,
+        cumulative, source_rows: state.stats.row_reads }
+}
+
+/// Reuse typed pages across changing predicates at a single revision.
+/// Repeated scans accumulate observed rows until promotion pays for itself
+/// under the caller's threshold and retained-byte allowance.
+pub fn Database.analyze_numeric(mut db: Database, mut cache: NumericCache, query: NumericQuery,
+    budget: ColumnBudget) -> NumericStats needs { std.sys.Fs } fails { Error, kv.Error } {
+    if budget.batch_rows == 0 || budget.batch_rows > 65536 || budget.max_record_bytes == 0 ||
+       budget.max_examined == 0 { fail Error.InvalidLimit }
+    let filter_type = if query.filter.is_empty() || query.filter == query.measure {
+        query.datatype
+    } else { query.filter_type }
+    let range = numeric_predicate(query, filter_type)?
+    let state = NumericState {
+        stats: NumericStats { plan: .Rows, revision: db.revision()? }, datatype: query.datatype, filter_type,
+    }
+    let plan = numeric_path(cache, range, budget, mut state, db.instance)
+    state.stats.plan = plan
+    if plan == .Cached {
+        state.stats.examined = cache.columns.observed
+        for block in cache.columns.pages { numeric_page(mut state, range, block)? }
+        finish_numeric(mut state)?
+    } else {
+        let next = numeric_scan(db, mut state, range, budget)?
+        finish_numeric(mut state)?
+        if query.mode == .Adaptive { cache = move next }
+        else { cache.clear() }
+    }
+    state.stats.cache_bytes = cache.bytes()
+    state.stats
+}

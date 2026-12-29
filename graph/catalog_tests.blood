@@ -1,0 +1,87 @@
+namespace vein
+
+priv fn product(id: u64, sku: str, price: i64, active: bool) -> Vertex {
+    let props = "{\"sku\":\"$sku\",\"price\":$price,\"active\":$active,\"group\":\"book\"}"
+    Vertex { id, kind: "Product", props }
+}
+
+priv fn products() -> Catalog {
+    Catalog {
+        version: 1,
+        columns: [Column { kind: "Product", field: "price", datatype: "int", required: true }],
+        indexes: [
+            Index { name: "sku", kind: "Product", fields: ["sku"], unique: true },
+            Index {
+                name: "price", kind: "Product", fields: ["group", "price"],
+                where_true: "active", include: ["sku"],
+            },
+        ],
+    }
+}
+
+test "index ranges order signed integers, partial predicate, cover and atomic key swaps" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("catalog")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            product(1, "X", 10, true), product(2, "Y", -2, true),
+            product(3, "Z", 5, false), product(4, "W", 1, true),
+        ] })?
+        db.migrate(products())?
+        let book: Vec<str> = [r#""book""#]
+        let hits = db.index_range("price", book, .Some("-2"), .Some("10"), 10)?
+        assert hits.len() == 2 && hits[0].id == 2 && hits[1].id == 4
+        assert hits[0].included[0] == r#""Y""#
+        let head = db.revision()?
+        let dup: Option<()> = try db.commit(Batch { vertices: [product(1, "Y", 7, false)] })
+        assert dup.is_none()
+        let bad: Option<()> = try db.commit(Batch { vertices: [Vertex { kind: "Product", id: 5 }] })
+        assert bad.is_none()
+        assert db.revision()? == head
+        db.commit(Batch { vertices: [product(1, "Y", 7, false), product(2, "X", 0, true)] })?
+        assert db.index_range("sku", [r#""X""#], .None, .None, 1)?[0].id == 2
+        db.remove(4, .Restrict)?
+        assert db.index_range("price", book, .None, .None, 10)?.len() == 1
+        assert db.changes(head, 4)?.len() == 2
+        assert db.verify()?.vertices == 3
+        let image = db.backup()?
+        let copy = Database.restore(tmp.join("copy")?, image)?
+        defer copy.close_quiet()
+        assert copy.catalog()? == products()
+        assert copy.backup()? == image
+        assert copy.index_range("price", book, .None, .None, 10)?[0].id == 2
+    }
+}
+
+test "failed index build is invisible, catalog and deltas survive reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("catalog")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [product(1, "X", 2, true), product(2, "X", 3, true)] })?
+            let bad: Option<()> = try db.migrate(products())
+            assert bad.is_none()
+            assert db.catalog()?.version == 0
+            db.remove(2, .Restrict)?
+            db.migrate(products())?
+            db.flush()?
+        }
+        db.close()?
+        let db2 = Database.open(path)?
+        defer db2.close_quiet()
+        assert db2.catalog()? == products()
+        assert db2.changes(0, 100)?.len() == 4
+        assert db2.field_json(1, "price")? == .Some("2")
+        assert db2.verify()?.vertices == 1
+        let next = products()
+        next.version = 2
+        next.indexes.clear()
+        db2.migrate(next)?
+        assert db2.verify()?.vertices == 1
+    }
+}

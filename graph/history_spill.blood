@@ -1,0 +1,129 @@
+namespace vein
+
+/// Replay and query scratch statistics are reported separately. Both
+/// phases draw from the same logical byte and examined-row budgets.
+pub struct HistorySpillReport {
+    pub revision: u64,
+    pub events: u64,
+    pub replay_rows: u64,
+    pub replay_bytes: u64,
+    pub result: SpillReport,
+}
+
+@derive(Copy)
+priv struct HistoryScratch {
+    events: u64 = 0,
+    rows: u64 = 0,
+    bytes: u64 = 0,
+}
+
+priv fn history_charge(mut used: HistoryScratch, budget: SpillBudget, bytes: u64) fails { Error } {
+    if bytes > budget.max_spill_bytes - used.bytes { fail Error.TooLarge }
+    used.bytes += bytes
+}
+
+priv fn history_progress(used: HistoryScratch, cancel: (QueryStats) -> bool) fails { QueryCancelled } {
+    let stats = QueryStats { plan: .Scan, examined: used.rows }
+    if cancel(stats) { fail QueryCancelled { stats } }
+}
+
+// Release all names in this revision before publishing replacements, so
+// a pair of rows swapping names never erases a newly written owner.
+priv fn history_forget(mut scratch: Database, id: u64, remove: bool,
+    budget: SpillBudget, mut used: HistoryScratch, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    history_progress(used, cancel)?
+    if used.rows >= budget.max_examined { fail Error.TooLarge }
+    used.rows += 1
+    if scratch.vertex(id)? is .Some(old) {
+        if !old.name.is_empty() {
+            let key = name_key(old.kind, old.name)?
+            history_charge(mut used, budget, key.len())?
+            scratch.raw.delete(key)?
+        }
+    } else if remove { fail Error.Corrupt }
+    if remove {
+        let key = vertex_key(id)
+        history_charge(mut used, budget, key.len())?
+        scratch.raw.delete(key)?
+    }
+}
+
+priv fn history_stage(mut scratch: Database, change: Change, budget: SpillBudget,
+    mut used: HistoryScratch, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    history_progress(used, cancel)?
+    for id in change.deleted_ids() {
+        history_forget(mut scratch, id, true, budget, mut used, cancel)?
+    }
+    for v in change.batch.vertices {
+        history_forget(mut scratch, v.id, false, budget, mut used, cancel)?
+    }
+    for v in change.batch.vertices {
+        history_progress(used, cancel)?
+        let key = vertex_key(v.id)
+        let bytes = encode_vertex(v)?
+        if bytes.len() > budget.max_page_bytes { fail Error.TooLarge }
+        history_charge(mut used, budget, key.len() + bytes.len())?
+        scratch.raw.put(key, bytes)?
+        if !v.name.is_empty() {
+            let name = name_key(v.kind, v.name)?
+            if scratch.raw.contains(name)? { fail Error.Corrupt }
+            history_charge(mut used, budget, name.len() + 8)?
+            let owner = std.bytes.Bytes.new()
+            owner.push_u64_be(v.id)
+            scratch.raw.put(name, owner)?
+        }
+    }
+    used.events += 1
+}
+
+/// Replay a retained main revision to private disk scratch and execute
+/// spill_each there. Scratch contains rows and name keys only. Never open
+/// a preexisting path, publish a store identity or borrow live indexes.
+pub fn Database.spill_history_each(mut db: Database, path: str, revision: u64,
+    sql: str, args: [SqlValue], budget: SpillBudget, cancel: (QueryStats) -> bool,
+    each: (Vec<SqlValue>) -> bool) -> HistorySpillReport
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled, std.sys.IoError } {
+    let floor = db.history_start()?
+    if revision < floor || revision > db.revision()? { fail Error.InvalidRecord }
+    let _ = spill_plan(sql, args, budget)?
+    std.sys.Fs.create_dir(path) catch { e => {
+        if e.kind is .Exists { fail Error.AlreadyExists }
+        fail e
+    } }
+    let report = {
+        errdefer { let _ = try std.sys.Fs.remove_tree(path) }
+        let cfg = config()
+        cfg.memtable_bytes = std.num.clamp<u64>(budget.max_page_bytes,65536,2097152)
+        cfg.block_cache_slots = 2
+        let rows = std.path.join(path, "rows")
+        std.sys.Fs.create_dir(rows)?
+        let scratch = Database { raw: kv.KvDb.open_with(rows, cfg)? }
+        let used = HistoryScratch {}
+        let result = {
+            errdefer scratch.close_quiet()
+            let pos = floor - 1
+            while pos < revision {
+                let events = replay_page(mut db, pos, 1)?
+                if events.len() != 1 { fail Error.Corrupt }
+                history_stage(mut scratch, events[0], budget, mut used, cancel)?
+                pos = events[0].revision
+            }
+            if used.bytes == budget.max_spill_bytes { fail Error.TooLarge }
+            let remaining = budget
+            remaining.max_spill_bytes -= used.bytes
+            remaining.max_examined -= used.rows
+            scratch.spill_each(std.path.join(path, "sql"), sql, args, remaining, { stats =>
+                let progress = stats
+                progress.examined += used.rows
+                cancel(progress)
+            }, each)?
+        }
+        scratch.close()?
+        HistorySpillReport { revision, events: used.events, replay_rows: used.rows, replay_bytes: used.bytes, result }
+    }
+    std.sys.Fs.remove_tree(path)?
+    report
+}
+

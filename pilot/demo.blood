@@ -1,0 +1,79 @@
+namespace pilot
+
+@derive(std.Show, Copy)
+pub enum Failure { WrongResult, Usage }
+
+@derive(std.Json)
+priv struct FileProps { pub path: str }
+
+priv fn file(id: u64, path: str) -> vein.Vertex {
+    vein.Vertex { id, kind: "RepoFile", name: path.clone(), props: std.json.encode(FileProps { path: path.clone() }) }
+}
+
+priv fn link(src: u64, dst: u64) -> vein.Edge {
+    vein.Edge { src, dst, label: "Imports" }
+}
+
+priv fn check_chain(mut db: vein.Database, paths: [str], n: u64) -> str
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let count = db.verify()?
+    if count.vertices != n || count.edges != n - 1 { fail Failure.WrongResult }
+    let out = db.walk([1], "Imports", .Out, n, n)?
+    let back = db.walk([n], "Imports", .In, n, n)?
+    if out.rows.len() != n || back.rows.len() != n || out.truncated || back.truncated {
+        fail Failure.WrongResult
+    }
+    let names: Vec<str> = []
+    for i in 0..n {
+        if out.rows[i].id != i + 1 || back.rows[i].id != n - i ||
+            out.rows[i].depth != i || back.rows[i].depth != i { fail Failure.WrongResult }
+        let .Some(v) = db.vertex(i + 1)? else { fail Failure.WrongResult }
+        if v != file(i + 1, paths[i]) { fail Failure.WrongResult }
+        if db.resolve("RepoFile", paths[i])? != .Some(i + 1) { fail Failure.WrongResult }
+        names.push(paths[i].clone())
+    }
+    let chain = std.text.join(names, " -> ")
+    "$n files, ${count.edges} imports | $chain\n"
+}
+
+priv fn demo(root: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    std.sys.Fs.create_dir(root)?
+    let path = std.path.join(root, "graph")
+    let paths: Vec<str> = ["src/main.rs", "src/import.rs", "src/model.rs", "src/types.rs"]
+    let initial = vein.Batch {
+        vertices: [file(1, paths[0]), file(2, paths[1]), file(3, paths[2])],
+        edges: [link(1, 2), link(2, 3)],
+    }
+    let first = vein.Database.create(path)?
+    {
+        errdefer first.close_quiet()
+        first.commit(initial)?
+        std.sys.Stdio.write_out(check_chain(mut first, paths, 3)?)?
+    }
+    first.close()?
+    let second = vein.Database.open(path)?
+    {
+        errdefer second.close_quiet()
+        std.sys.Stdio.write_out(check_chain(mut second, paths, 3)?)?
+        second.commit(vein.Batch { vertices: [file(4, paths[3])], edges: [link(3, 4)] })?
+        second.flush()?
+    }
+    second.close()?
+    let third = vein.Database.open(path)?
+    let data = {
+        errdefer third.close_quiet()
+        std.sys.Stdio.write_out(check_chain(mut third, paths, 4)?)?
+        third.backup()?
+    }
+    third.close()?
+    let archive = std.path.join(root, "snapshot.vein")
+    std.sys.Fs.write(archive, data)?
+    let restored = vein.Database.restore(std.path.join(root, "restored"), std.sys.Fs.read(archive)?)?
+    {
+        errdefer restored.close_quiet()
+        std.sys.Stdio.write_out(check_chain(mut restored, paths, 4)?)?
+    }
+    restored.close()?
+    std.sys.Stdio.write_out("Verified both directions, IDs, properties and restore.\n")?
+}

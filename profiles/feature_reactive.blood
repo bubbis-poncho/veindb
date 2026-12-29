@@ -1,0 +1,27 @@
+namespace profiles.reactive
+
+pub fn main() fails { vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let path = std.path.join(profiles.minimal.root()?, "store")
+        let db = profiles.minimal.seed(path)?
+        {
+            errdefer db.close_quiet()
+            let q = vein.Query {
+                kind: "Book", columns: ["price"],
+                predicates: [vein.Predicate { field: "price", op: .Ge, value: .UInt(15) }],
+            }
+            let watch = db.watch(q, vein.QueryBudget {})?
+            if watch.row(1) != .Some([.UInt(20)]) { fail vein.Error.Corrupt }
+            db.commit(vein.Batch { vertices: [
+                vein.Vertex { id: 1, kind: "Book", name: "A", props: r#"{"price":10}"# },
+                vein.Vertex { id: 2, kind: "Book", name: "B", props: r#"{"price":25}"# },
+            ] })?
+            let diff = db.poll_rows(mut watch, 1)?
+            if diff.len() != 2 || diff[0].id != 1 || diff[0].after.is_some() ||
+                diff[1].id != 2 || diff[1].after != .Some([.UInt(25)]) ||
+                !db.poll_rows(mut watch, 1)?.is_empty() { fail vein.Error.Corrupt }
+        }
+        db.close()?
+        std.sys.Stdio.write_out("reactive ok\n")?
+    }
+}

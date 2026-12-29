@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Fresh local stores, one transaction and 1,024 checked point reads per trial."""
+import argparse
+import gc
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import statistics
+import subprocess
+import sys
+import tempfile
+from time import perf_counter_ns as ns
+
+import duckdb
+import kuzu
+
+N = 1024
+ROWS = [(i, 3 * i) for i in range(N)]
+KEYS = [(i * 997) % N for i in range(N)]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("binary", type=Path)
+parser.add_argument("--abi", type=Path)
+args = parser.parse_args()
+BINARY = args.binary.resolve(strict=True)
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def python_abi(path):
+    sys.path.insert(0, str(ROOT / "bindings"))
+    from vein import Store
+    db = Store(args.abi.resolve(strict=True), path)
+    db.create()
+    db.batch(vertices=[dict(id=i, kind="Item", name="", props=json.dumps({"value": v}))
+                       for i, v in ROWS])
+    stmt = "SELECT value FROM Item WHERE id=?"
+    result = verify(lambda i: db.query(stmt, [i])["rows"][0][0])
+    args_many = [[i] for i in KEYS]
+    begin = ns()
+    answers = db.query_many(stmt, args_many)
+    if len(answers) != N or any(row["rows"] != [[i * 3]] for row, i in zip(answers, KEYS)):
+        raise ValueError("invalid batch")
+    result["batch_ns"] = ns() - begin
+    return result
+
+
+def blood(path):
+    raw = subprocess.check_output([BINARY, "metrics", path], text=True)
+    data = {k: int(v) for k, v in (part.split("=") for part in raw.split())}
+    with subprocess.Popen([BINARY, "idle", path], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        if proc.stdout.readline() != b"ready\n":
+            raise ValueError("idle reader did not open")
+        status = Path(f"/proc/{proc.pid}/status").read_text()
+        data["idle_rss_kib"] = int(status.split("VmRSS:")[1].split()[0])
+        proc.communicate(b"x", timeout=10)
+        if proc.returncode:
+            raise ValueError("idle reader did not close")
+    return data
+
+
+def verify(get):
+    if get(42) != 126:
+        raise ValueError("warm-up mismatch")
+    total = 0
+    start = ns()
+    for i in KEYS:
+        v = get(i)
+        if v != i * 3:
+            raise ValueError((i, v))
+        total += v
+    return dict(count=N, sum=total, reads_ns=ns() - start)
+
+
+def relational(path, sqlite):
+    def connect():
+        if sqlite:
+            con = sqlite3.connect(path)
+            con.execute("PRAGMA synchronous=FULL")
+            return con
+        return duckdb.connect(str(path), config={"threads": 1, "memory_limit": "128MB"})
+
+    db = connect()
+    db.execute("CREATE TABLE Item(id BIGINT PRIMARY KEY, val BIGINT NOT NULL)")
+    db.execute("BEGIN")
+    db.executemany("INSERT INTO Item VALUES (?,?)", ROWS)
+    db.commit()
+    db.close()
+    begin = ns()
+    db = connect()
+    opened = ns() - begin
+    result = verify(lambda i: db.execute("SELECT val FROM Item WHERE id=?", [i]).fetchone()[0])
+    db.close()
+    return dict(open_ns=opened, **result)
+
+
+def graph(path):
+    def connect():
+        db = kuzu.Database(str(path), buffer_pool_size=64 << 20, max_num_threads=1)
+        return db, kuzu.Connection(db)
+
+    db, client = connect()
+    client.execute("CREATE NODE TABLE Item(id INT64, val INT64, PRIMARY KEY (id))").close()
+    client.execute("BEGIN TRANSACTION").close()
+    client.execute("UNWIND range(0, 1023) AS x CREATE (:Item {id:x, val:3*x})").close()
+    client.execute("COMMIT").close()
+    client.close()
+    db.close()
+    start = ns()
+    db, client = connect()
+    opened = ns() - start
+
+    def get(i):
+        result = client.execute("MATCH (n:Item {id:$id}) RETURN n.val", {"id": i})
+        try:
+            return result.get_next()[0]
+        finally:
+            result.close()
+
+    result = verify(get)
+    client.close()
+    db.close()
+    return dict(open_ns=opened, **result)
+
+
+def main():
+    report = {"versions": dict(sqlite=sqlite3.sqlite_version, duckdb=duckdb.__version__,
+                               kuzu=kuzu.__version__, python=sys.version.split()[0]), "trials": {}}
+    report["binary_sha256"] = hashlib.sha256(BINARY.read_bytes()).hexdigest()
+    if args.abi:
+        report["abi_sha256"] = hashlib.sha256(args.abi.read_bytes()).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="blood-engines-") as root:
+        engines = {"sqlite": lambda p: relational(p, True),
+                   "duckdb": lambda p: relational(p, False), "kuzu": graph}
+        engines["blood"] = blood
+        if args.abi:
+            engines["blood_python_abi"] = python_abi
+        for trial in range(3):
+            for name, run in engines.items():
+                gc.collect()
+                result = run(Path(root) / f"{name}-{trial}")
+                if result["count"] != N or result["sum"] != 3 * N * (N - 1) // 2:
+                    raise ValueError((name, result))
+                report["trials"].setdefault(name, []).append(result)
+    report["median_ns_per_read"] = {
+        name: statistics.median(x["reads_ns"] for x in trials) / N
+        for name, trials in report["trials"].items()
+    }
+    report["median_ns_per_read"]["blood_prepared_sql"] = statistics.median(
+        x["sql_reads_ns"] for x in report["trials"]["blood"]) / N
+    if args.abi:
+        report["median_ns_per_read"]["blood_python_batch"] = statistics.median(
+            x["batch_ns"] for x in report["trials"]["blood_python_abi"]) / N
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()
