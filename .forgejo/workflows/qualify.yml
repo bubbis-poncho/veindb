@@ -22,30 +22,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Cache the pinned compiler archive
+      - name: Cache the pinned compiler archives
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
         with:
           path: .blood/archives
           key: veindb-blood-linux-x86_64-0.0.28-6722f48e
-      - name: Verify Blood and fetch the locked dependency
+      - name: Verify Blood 0.0.28 and fetch the candidate lock
         shell: bash
-        run: |
-          set -euo pipefail
-          version=0.0.28
-          digest=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
-          archive="blood-$version-linux-x86_64.tar.gz"
-          mkdir -p .blood/archives .blood/compiler
-          file=".blood/archives/$archive"
-          if [[ ! -f "$file" ]]; then
-            curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$file"
-          fi
-          printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
-          tar -xzf "$file" -C .blood/compiler
-          echo "$PWD/.blood/compiler" >> "$GITHUB_PATH"
-          export PATH="$PWD/.blood/compiler:$PATH"
-          blood --version | grep -F "blood $version "
-          blood pkg fetch
-          if [[ "$GITHUB_REF" == refs/heads/ci/kv-* ]]; then experiments/kv-boundary/ci; fi
+        run: scripts/ci-blood candidate
+      - name: Verify Blood 0.0.27 and fetch the historical lock
+        if: github.ref == 'refs/heads/ci/w7retention'
+        shell: bash
+        run: scripts/ci-blood baseline
       - name: Exercise the selected disposable fixture
         shell: bash
         run: |

@@ -1,7 +1,7 @@
 name: VeinDB scale
 on:
   push:
-    branches: [ci/scale, ci/baseline, ci/quality, ci/stress, ci/storage, ci/100m, ci/pair1, ci/pair2, ci/pair3, ci/stretch, ci/w8trace, ci/w8tune, ci/w8pairs, ci/w8recovery, ci/w8history, ci/w8history1m, ci/w8retrieval, ci/w8latency, ci/kv-storage, ci/kv-pair1, ci/kv-pair2, ci/kv-pair3, ci/kv-100m, ci/kv-w8recovery, ci/kv-w8pairs, ci/kv-w8trace]
+    branches: [ci/scale, ci/baseline, ci/quality, ci/stress, ci/storage, ci/100m, ci/pair1, ci/pair2, ci/pair3, ci/w9pairs, ci/stretch, ci/w8trace, ci/w8tune, ci/w8pairs, ci/w8recovery, ci/w8history, ci/w8history1m, ci/w8retrieval, ci/w8latency, ci/kv-storage, ci/kv-pair1, ci/kv-pair2, ci/kv-pair3, ci/kv-100m, ci/kv-w8recovery, ci/kv-w8pairs, ci/kv-w8trace]
   workflow_dispatch:
 
 permissions:
@@ -23,30 +23,17 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Cache the pinned compiler archive
+      - name: Cache the pinned compiler archives
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
         with:
           path: .blood/archives
-          key: veindb-blood-linux-x86_64-0.0.27-cf8ed842
-      - name: Verify Blood and fetch the locked dependency
+          key: veindb-blood-linux-x86_64-0.0.28-6722f48e-0.0.27-cf8ed842
+      - name: Verify Blood 0.0.28 and fetch the candidate lock
         shell: bash
-        run: |
-          set -euo pipefail
-          version=0.0.27
-          digest=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
-          archive="blood-$version-linux-x86_64.tar.gz"
-          mkdir -p .blood/archives .blood/compiler
-          file=".blood/archives/$archive"
-          if [[ ! -f "$file" ]]; then
-            curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$file"
-          fi
-          printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
-          tar -xzf "$file" -C .blood/compiler
-          echo "$PWD/.blood/compiler" >> "$GITHUB_PATH"
-          export PATH="$PWD/.blood/compiler:$PATH"
-          blood --version | grep -F "blood $version "
-          blood pkg fetch
-          if [[ "$GITHUB_REF" == refs/heads/ci/kv-* ]]; then experiments/kv-boundary/ci; fi
+        run: scripts/ci-blood candidate
+      - name: Verify Blood 0.0.27 and fetch the historical lock
+        shell: bash
+        run: scripts/ci-blood baseline
       - name: Validate both layouts on identical fixtures
         shell: bash
         run: |
@@ -54,6 +41,13 @@ jobs:
           export PYTHONDONTWRITEBYTECODE=1
           suite_ref=${GITHUB_REF/refs\/heads\/ci\/kv-/refs/heads/ci/}
           case "$suite_ref" in
+            refs/heads/ci/w9pairs)
+              blood --frozen build pilot.main --release -o ./vein-pilot
+              scripts/storage-lab qualify storage.jsonl
+              for pair in 1 2 3; do
+                scripts/paired "pair$pair.jsonl" --pair "$pair"
+              done
+              exec scripts/paired-report storage.jsonl pair{1,2,3}.jsonl ;;
             refs/heads/ci/w8tune) exec scripts/capacity-pairs tune scale.jsonl ;;
             refs/heads/ci/w8pairs) exec scripts/capacity-pairs compare scale.jsonl ;;
             refs/heads/ci/w8*)
@@ -71,7 +65,11 @@ jobs:
                   base=$(mktemp -d)
                   git worktree add --detach "$base" befe7c5cee95396b5c4ed76f407fc323d10a6722
                   trap 'git worktree remove "$base"' EXIT
-                  (cd "$base" && blood pkg fetch && blood --frozen build vein_abi --release --emit cdylib -o ./libvein.so)
+                  (
+                    cd "$base"
+                    export PATH="$VEIN_BLOOD_027_DIR:$PATH"
+                    blood --frozen build vein_abi --release --emit cdylib -o ./libvein.so
+                  )
                   blood --frozen build vein_abi --release --emit cdylib -o ./libvein.so
                   scripts/history-pairs scale.jsonl --release "$base" --rows "$rows"
                   exit 0 ;;
@@ -121,6 +119,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/ci/w9pairs ]]; then
+            # Keep each original byte stream recoverable by the row's pair
+            # number (absent for storage), including any incomplete run.
+            for log in storage.jsonl pair{1,2,3}.jsonl; do
+              if [[ -f "$log" ]]; then
+                sha256sum "$log"
+                cat "$log" >> scale.jsonl
+              fi
+            done
+          fi
           if [[ -f scale.jsonl ]]; then
             sha256sum scale.jsonl
             gzip -cn scale.jsonl | base64 -w 1024 | sed 's/^/scale-data /'
