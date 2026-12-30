@@ -7,7 +7,7 @@ description: Build apps, queries, and embedded storage with VeinDB — a compact
 
 In-process embedded multi-model database written in [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). One application owns each store directory. The core uses filesystem access only (`caps: [.Fs]`).
 
-> **Pre-alpha.** Use a trusted local filesystem and keep source data rebuildable. Blood 0.0.25 stores can contain incompatible SST v3 files. Preserve those directories and rebuild from source in fresh directories.
+> **VeinDB 0.2.0 alpha.** Use a trusted local filesystem and keep source data rebuildable. Blood 0.0.25 stores can contain incompatible SST v3 files. Preserve those directories and rebuild from source in fresh directories.
 
 ## Quick Setup
 

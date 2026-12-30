@@ -21,16 +21,22 @@ Say you want to find articles about energy, filter them by vector similarity, an
 within two hops of a collaborator. [One SQL query](#one-engine-every-model) can do all three
 against the same snapshot. You can also branch the store, try an edit, and inspect the diff before merging.
 
-> **Pre-alpha** · One process owns each store on a trusted local filesystem. The disk format can still change.
-> See the [current limits](#honest-boundaries-pre-alpha) before using VeinDB with data you need to keep.
+> **[v0.2.0 alpha](https://github.com/bubbis-poncho/veindb/releases/tag/v0.2.0)** · One process owns each store on a trusted local filesystem. The disk format can still change.
+> See the [current limits](#honest-boundaries-alpha) before using VeinDB with data you need to keep.
 >
 > **Upgrading from Blood 0.0.25?** Keep your old directories untouched. Rebuild stores and disk projections from source data in fresh directories. The [new `kv` table format](https://github.com/anomalyco/blood/releases/tag/v0.0.26) rejects SST v3 tables with `Error.Corrupt`.
 
 ## The Receipts
 
+**VeinDB 0.2.0.** A two-hour, single-writer run on 10 million indexed items checked
+2,335,620 mixed operations, including 467,124 commits. The worker reopened the
+store seven times during the run, then verified a full copy. Separate tests
+covered 1,000 process interruptions. See the [release measurements and limits](docs/RELEASE-0.2.0.md)
+and [qualification guide](docs/QUALIFICATION.md) for hardware, fixture sizes and reproduction steps.
+
 **Blood 0.0.27.** On a three-table fixture with 1,024 records, a batch of 1,024 warm field lookups through `Database.open` took 0.273 ms, down from 7.291 ms on 0.0.25. Mapped reads took about 0.214 ms on both versions. See the [upgrade results and reproduction steps](docs/BLOOD-0.0.27.md) for all 60 pairs, size checks and durability evidence.
 
-**Historical baseline with Blood 0.0.25.** These measurements come from local Linux x86-64 runs of `scripts/v2-trials`, `scripts/profile-check`, `scripts/modularity-check`, `scripts/compare` and `scripts/guest-capacity`. The current workspace uses Blood 0.0.27.
+**Historical baseline with Blood 0.0.25.** These measurements come from local Linux x86-64 runs of `scripts/v2-trials`, `scripts/profile-check`, `scripts/modularity-check`, `scripts/compare` and `scripts/guest-capacity`. The current workspace uses Blood 0.0.28.
 
 | Metric | Measured Result | Notes & Conditions |
 |---|---:|---|
@@ -271,7 +277,7 @@ blood --frozen run web_explorer.main -- --db "$(mktemp -d)/atlas" --port 8080
 
 ---
 
-## Honest Boundaries (Pre-Alpha)
+## Honest Boundaries (Alpha)
 
 VeinDB is experimental and built on pre-alpha Blood `0.0.28`. Know the sharp edges before using it:
 

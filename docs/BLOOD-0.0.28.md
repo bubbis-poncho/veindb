@@ -4,12 +4,12 @@
 
 | Input | Revision |
 |---|---|
-| VeinDB before the upgrade | `abca565` |
+| VeinDB before the upgrade | `befe7c5` |
 | [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and locked `pkg/kv` | `c3b7430d145ebedb7248e0b92a86780d14c8c211` |
 
 ## Stores
 
-The compiler upgrade itself needs no rebuild: the lock's content hash for `kv` is the same for 0.0.27 and 0.0.28. The `vein/4` format in the same release does. Rebuild `vein/2` and `vein/3` stores in fresh directories from source data.
+The compiler upgrade itself needs no rebuild: the lock's content hash for `kv` is the same for 0.0.27 and 0.0.28. The upgrade follows the 0.2.0 release, whose `vein/4` format does. Rebuild `vein/2` and `vein/3` stores in fresh directories from source data.
 
 ## Qualification
 

@@ -1,7 +1,7 @@
 name: VeinDB CI
 on:
   push:
-    branches: [main, ci/candidate]
+    branches: [main, ci/candidate, ci/release]
   workflow_dispatch:
 
 permissions:
@@ -63,7 +63,20 @@ jobs:
           cache: false
       - name: Five language bindings
         if: matrix.suite == 'engine'
-        run: scripts/abi-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/ci/release ]]; then
+            exec scripts/abi-check
+          fi
+          out=$(mktemp -d)
+          trap 'rm -r -- "$out"' EXIT
+          scripts/abi-check --release "$out/dist"
+          cd "$out/dist"
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+          # Keep the tested public binaries with this private release run.
+          tar -cf - SHA256SUMS *.tar.gz *.whl | base64 -w 1024 | sed 's/^/release-data /'
       - name: Release examples
         if: matrix.suite == 'engine'
         shell: bash

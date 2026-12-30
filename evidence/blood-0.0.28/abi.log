@@ -1,13 +1,13 @@
 ok: built vein_abi -> $WORK/libvein.so
 C ABI v1 checks passed
-C ABI small store RSS 4728 KiB before and 4864 KiB with 64 open point transactions
+C ABI small store RSS 4732 KiB before and 4868 KiB with 64 open point transactions
 C ABI v2 checks passed
 C workflow checks passed
 C++ ABI v1 checks passed
 C++ ABI v2 checks passed
-Processing ./veindb-0.1.0-py3-none-linux_x86_64.whl
+Processing ./veindb-0.2.0-py3-none-linux_x86_64.whl
 Installing collected packages: veindb
-Successfully installed veindb-0.1.0
+Successfully installed veindb-0.2.0
 WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv
 2  Meet in Oslo  (invitation)
 3  Meet in Berlin  (correction)
@@ -20,8 +20,8 @@ ok seed 7919 historical and current comparisons 10955
 Python ABI v1 checks passed
 Python ABI v2 transactions, cursor replay and concurrent snapshots passed
 Optimistic transactions passed four disjoint threaded commits, one write-skew conflict and close rollback
-ok  	github.com/bubbis-poncho/veindb/bindings/go	0.072s
-   Compiling veindb v0.1.0 ($WORK/rust)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.47s
+ok  	github.com/bubbis-poncho/veindb/bindings/go	0.044s
+   Compiling veindb v0.2.0 ($WORK/rust)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.15s
 Rust ABI v1 checks passed
 Rust ABI v2 checks passed

@@ -14,8 +14,8 @@ changed=1 direct=1 depth2=1 depth3=1
 pilot.fixture seeds and joins agree (depth 0, Direct) native
   pass cases=1
 vertices=4096 edges=12288 queries=128 visits=8233
-fixture_flush_ns=117982125 projection_ns=6038912 payload_bytes=98308
-direct_ns=1586474 projected_ns=130125 cold_direct_ns=7880907 reused_ns=85612 buffered_ns=75807
+fixture_flush_ns=118514629 projection_ns=7168159 payload_bytes=98308
+direct_ns=1899362 projected_ns=207316 cold_direct_ns=9719981 reused_ns=194933 buffered_ns=223044
 
 vein.interrupted WAL appends recover the last independently recorded prefix across seeds (depth 0, Direct) native
   pass cases=1

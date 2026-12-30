@@ -100,7 +100,7 @@ separately before making latency or capacity claims.
 ## Testing the current engine
 
 > These tools require Blood 0.0.27 and build the checked-out commit with it.
-> Use a commit up to `abca565`. Later ones select 0.0.28, and the baseline
+> Use a commit up to `befe7c5`. Later ones select 0.0.28, and the baseline
 > still selects 0.0.27, so a new comparison must first settle which compiler
 > each side uses.
 

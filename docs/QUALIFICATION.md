@@ -108,7 +108,7 @@ in the [storage gates](SCALE.md) does not apply to a full historical image.
 
 * `scripts/retention FILE` compares three alternating pairs against the
   previous release on 4,096 indexed rows. That baseline selects Blood
-  0.0.27, so the pair works only up to `abca565`. `scripts/refresh FILE` compares
+  0.0.27, so the pair works only up to `befe7c5`. `scripts/refresh FILE` compares
   short flat-index refreshes with cold rebuilds over the same mutations on
   100K rows. A change in the allowed byte budget forces the cold path.
   A refreshed query reports a cache miss. Same-revision reuse reports a hit.
