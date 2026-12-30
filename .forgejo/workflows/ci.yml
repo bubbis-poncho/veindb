@@ -1,7 +1,7 @@
 name: VeinDB CI
 on:
   push:
-    branches: [main, ci/candidate, ci/release]
+    branches: [main, ci/candidate, ci/release, ci/kv-candidate]
   workflow_dispatch:
 
 permissions:
@@ -49,6 +49,7 @@ jobs:
           export PATH="$PWD/.blood/compiler:$PATH"
           blood --version | grep -F "blood $version "
           blood pkg fetch
+          if [[ "$GITHUB_REF" == refs/heads/ci/kv-* ]]; then experiments/kv-boundary/ci; fi
       - name: Tests, check, lint, release pilot and smoke
         if: matrix.suite == 'engine'
         run: scripts/check

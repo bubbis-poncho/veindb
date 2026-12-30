@@ -1,7 +1,7 @@
 name: VeinDB scale
 on:
   push:
-    branches: [ci/scale, ci/baseline, ci/quality, ci/stress, ci/storage, ci/100m, ci/pair1, ci/pair2, ci/pair3, ci/stretch, ci/w8trace, ci/w8tune, ci/w8pairs, ci/w8recovery, ci/w8history, ci/w8history1m, ci/w8retrieval, ci/w8latency]
+    branches: [ci/scale, ci/baseline, ci/quality, ci/stress, ci/storage, ci/100m, ci/pair1, ci/pair2, ci/pair3, ci/stretch, ci/w8trace, ci/w8tune, ci/w8pairs, ci/w8recovery, ci/w8history, ci/w8history1m, ci/w8retrieval, ci/w8latency, ci/kv-storage, ci/kv-pair1, ci/kv-pair2, ci/kv-pair3, ci/kv-100m, ci/kv-w8recovery, ci/kv-w8pairs, ci/kv-w8trace]
   workflow_dispatch:
 
 permissions:
@@ -9,7 +9,7 @@ permissions:
 
 concurrency:
   group: veindb-scale-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   verify:
@@ -46,17 +46,19 @@ jobs:
           export PATH="$PWD/.blood/compiler:$PATH"
           blood --version | grep -F "blood $version "
           blood pkg fetch
+          if [[ "$GITHUB_REF" == refs/heads/ci/kv-* ]]; then experiments/kv-boundary/ci; fi
       - name: Validate both layouts on identical fixtures
         shell: bash
         run: |
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
-          case "$GITHUB_REF" in
+          suite_ref=${GITHUB_REF/refs\/heads\/ci\/kv-/refs/heads/ci/}
+          case "$suite_ref" in
             refs/heads/ci/w8tune) exec scripts/capacity-pairs tune scale.jsonl ;;
             refs/heads/ci/w8pairs) exec scripts/capacity-pairs compare scale.jsonl ;;
             refs/heads/ci/w8*)
               blood --frozen build pilot.main --release -o ./vein-pilot
-              case "$GITHUB_REF" in
+              case "$suite_ref" in
                 refs/heads/ci/w8trace)
                   scripts/compaction-trace-test
                   exec scripts/compaction-trace scale.jsonl --rows 40000000 ;;
@@ -65,7 +67,7 @@ jobs:
                 refs/heads/ci/w8retrieval) exec scripts/retrieval scale.jsonl --cost-aware ;;
                 refs/heads/ci/w8history|refs/heads/ci/w8history1m)
                   rows=100000
-                  if [[ "$GITHUB_REF" == refs/heads/ci/w8history1m ]]; then rows=1000000; fi
+                  if [[ "$suite_ref" == refs/heads/ci/w8history1m ]]; then rows=1000000; fi
                   base=$(mktemp -d)
                   git worktree add --detach "$base" befe7c5cee95396b5c4ed76f407fc323d10a6722
                   trap 'git worktree remove "$base"' EXIT
@@ -76,25 +78,25 @@ jobs:
                 *) exit 2 ;;
               esac ;;
           esac
-          if [[ "$GITHUB_REF" == refs/heads/ci/stretch ]]; then
+          if [[ "$suite_ref" == refs/heads/ci/stretch ]]; then
             scripts/stretch scale.jsonl
             exit 0
           fi
-          if [[ "$GITHUB_REF" == refs/heads/ci/pair* ]]; then
+          if [[ "$suite_ref" == refs/heads/ci/pair* ]]; then
             scripts/paired scale.jsonl --pair "${GITHUB_REF: -1}"
             exit 0
           fi
-          if [[ "$GITHUB_REF" == refs/heads/ci/storage || "$GITHUB_REF" == refs/heads/ci/100m ]]; then
+          if [[ "$suite_ref" == refs/heads/ci/storage || "$suite_ref" == refs/heads/ci/100m ]]; then
             blood --frozen build pilot.main --release -o ./vein-pilot
             suite=qualify
-            if [[ "$GITHUB_REF" == refs/heads/ci/100m ]]; then suite=100m; fi
+            if [[ "$suite_ref" == refs/heads/ci/100m ]]; then suite=100m; fi
             scripts/storage-lab "$suite" scale.jsonl
             if [[ "$suite" == 100m ]]; then scripts/capacity-report scale.jsonl --gate; fi
             exit 0
           fi
-          if [[ "$GITHUB_REF" == refs/heads/ci/quality || "$GITHUB_REF" == refs/heads/ci/stress ]]; then
+          if [[ "$suite_ref" == refs/heads/ci/quality || "$suite_ref" == refs/heads/ci/stress ]]; then
             blood --frozen build pilot.main --release -o ./vein-pilot
-            if [[ "$GITHUB_REF" == refs/heads/ci/stress ]]; then
+            if [[ "$suite_ref" == refs/heads/ci/stress ]]; then
               scripts/quality tune scale.jsonl
               scripts/quality stress stress.jsonl
               cat stress.jsonl >> scale.jsonl
@@ -108,7 +110,7 @@ jobs:
             fi
             exit 0
           fi
-          if [[ "$GITHUB_REF" == refs/heads/ci/baseline ]]; then
+          if [[ "$suite_ref" == refs/heads/ci/baseline ]]; then
             scripts/scale --baseline-only --rows 100000 1000000 10000000 --output scale.jsonl
             exit 0
           fi

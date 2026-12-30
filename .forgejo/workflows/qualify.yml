@@ -1,7 +1,7 @@
 name: VeinDB qualification
 on:
   push:
-    branches: [ci/w7smoke, ci/w7refresh, ci/w7small, ci/w7medium, ci/w7check, ci/w7soak, ci/w7recovery, ci/w7retrieval, ci/w7retention]
+    branches: [ci/w7smoke, ci/w7refresh, ci/w7small, ci/w7medium, ci/w7check, ci/w7soak, ci/w7recovery, ci/w7retrieval, ci/w7retention, ci/kv-w7recovery]
 
 permissions:
   contents: read
@@ -45,6 +45,7 @@ jobs:
           export PATH="$PWD/.blood/compiler:$PATH"
           blood --version | grep -F "blood $version "
           blood pkg fetch
+          if [[ "$GITHUB_REF" == refs/heads/ci/kv-* ]]; then experiments/kv-boundary/ci; fi
       - name: Exercise the selected disposable fixture
         shell: bash
         run: |
@@ -57,7 +58,8 @@ jobs:
           lscpu
           stat -f -c '%T' .
           cat /sys/fs/cgroup/{cpu,memory}.max
-          case "$GITHUB_REF" in
+          suite_ref=${GITHUB_REF/refs\/heads\/ci\/kv-/refs/heads/ci/}
+          case "$suite_ref" in
             refs/heads/ci/w7retention) exec scripts/retention scale.jsonl ;;
             refs/heads/ci/w7recovery) suite=recovery ;;
             refs/heads/ci/w7retrieval) suite=retrieval ;;
