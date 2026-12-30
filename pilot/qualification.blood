@@ -28,3 +28,33 @@ priv fn qualify_seed(path: str, rows: str)
     }
     db.close()?
 }
+
+// A paged scrub checks derived keys and history while copying the database.
+// A checkpoint is one indivisible journal event, even with 4K-key pages.
+priv fn qualify_copy(path: str, dest: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.open(path)?
+    let counts = {
+        errdefer db.close_quiet()
+        db.copy_to(dest, vein.ScrubBudget { max_keys: 4096, max_bytes: 2147483648, max_probes: 30000000 })?
+    }
+    db.close()?
+    let copy = vein.Database.open_mapped(dest)?
+    {
+        errdefer copy.close_quiet()
+        let head = copy.revision()?
+        let floor = copy.history_start()?
+        let n = counts.vertices - 4
+        let query = "SELECT id, stamp FROM Item WHERE project=1 AND stamp>=0 ORDER BY stamp DESC LIMIT 20 AS OF REVISION $floor"
+        let found = copy.read(query, [], vein.QueryBudget {
+            max_examined: 30000000, max_buffered_rows: 10000100, max_bytes: 2147483648,
+        })?
+        if found.rows.len() != 20 { fail Failure.WrongResult }
+        for i in 0..20 {
+            let k = n - 1 - i
+            if found.rows[i][0] != .UInt(10000 + k) || found.rows[i][1] != .UInt(k) { fail Failure.WrongResult }
+        }
+        std.sys.Stdio.write_out("$head $floor ${counts.vertices} ${counts.edges}\n")?
+    }
+    copy.close()?
+}

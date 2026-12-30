@@ -80,6 +80,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          for log in vein-recovery-*/stderr; do
+            if [[ -s "$log" ]]; then tail -c 2048 "$log"; fi
+          done
           if [[ -f scale.jsonl ]]; then
             sha256sum scale.jsonl
             gzip -cn scale.jsonl | base64 -w 1024 | sed 's/^/scale-data /'

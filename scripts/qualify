@@ -2,6 +2,7 @@
 """Run the indexed mixed client and replay its evidence without the database."""
 import argparse
 import hashlib
+import shutil
 import json
 import math
 import multiprocessing as mp
@@ -13,7 +14,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'bindings'))
@@ -73,6 +74,7 @@ def changes(step, revision):
 def opening(n):
     rev = 2 + math.ceil(n/2000)
     yield 'open', None, dict(revision=rev, floor=1)
+    yield 'check_seed', n, n
     yield 'load', fixtures['seed'], rev+1
     rev += 1
     yield 'name_snapshot', 'base', rev
@@ -84,6 +86,7 @@ def opening(n):
     yield 'edit_branch', ['draft', dict(deleted=[101])], rev
     yield 'search', 'draft', [False, rev, [[102, 'corrected', 1.0]]]
     yield 'merge', 'draft', rev+1
+    yield 'as_of', [10000+n-1, rev], item(n-1)
     yield 'as_of', [101, rev], fixtures['seed']['vertices'][0]
     yield 'get', 101, -5
     yield 'retain_from', rev+1, -13
@@ -134,6 +137,7 @@ def closing(n, rounds):
     yield 'watch', None, [rev, initial(rounds*4)]
     yield 'get', 102, note(rounds*4)
     yield 'as_of', [102, floor], note(0)
+    yield 'as_of', [10000+n-1, floor], item(n-1)
     yield 'scan', None, n
     yield 'close', None, True
 
@@ -187,6 +191,23 @@ class Writer:
             return self.db.head()
         if op == 'close':
             return self.close()
+        if op == 'check_seed':
+            schema, = db.changes(1, 1)
+            require(schema['revision'], 2)
+            require(schema['schema']['version'], 1)
+            ix, = schema['schema']['indexes']
+            for field, value in dict(name="latest", kind="Item", fields=["project", "stamp"], descending=["stamp"]).items():
+                require(ix[field], value)
+            count = 0
+            for i in range(math.ceil(arg/2000)):
+                change, = db.changes(i+2, 1)
+                require(change['revision'], i+3)
+                for field in ('removed', 'merge_deletes', 'schema'):
+                    require(change.get(field), None)
+                stop = min(arg, count+2000)
+                require(change['batch'], dict(vertices=[item(k) for k in range(count, stop)], edges=[], unlinks=[]))
+                count = stop
+            return count
         if op == 'load':
             db.begin()
             db.stage(**arg)
@@ -224,8 +245,7 @@ class Writer:
             self.previous = poll(self.watches, arg, self.previous)
             return self.previous
         if op == 'stats':
-            s = db.storage_stats()
-            return s['peak_descriptors'] <= 32 and s['budget_exhaustions'] == 0
+            return db.storage_stats()
         if op == 'maintain':
             db.maintain()
             return db.head()
@@ -279,7 +299,13 @@ def seal(stream):
     return h.hexdigest()
 
 
-def replay(path):
+def validate_stats(stats):
+    if stats['peak_descriptors'] > 32 or stats['budget_exhaustions'] or stats['auto_compact_faults']:
+        raise ValueError(f"storage incident {stats}")
+    return True
+
+
+def replay(path, quiet=False):
     with open(path) as f:
         lines = map(json.loads, f)
         header = next(lines)
@@ -290,7 +316,10 @@ def replay(path):
         def phase(ops):
             for op, arg, expected in ops:
                 require(next(lines)['intent'], [op, arg])
-                require(next(lines)['ack'], expected)
+                reply = next(lines)
+                require(encode(reply['ack']), encode(expected))
+                if reply['ns'] <= 0:
+                    raise ValueError('invalid phase duration')
         phase(opening(n))
         count = 0
         elapsed = 0
@@ -303,25 +332,43 @@ def replay(path):
             if end <= count or record['elapsed'] <= elapsed:
                 raise ValueError('empty or reordered interval')
             require(record['seal'], seal(event for i in range(count, end) for event in cycle(n, i)))
-            require(sum(v[0] for v in record['ns'].values()), (end-count)*20)
+            counts = Counter(op for i in range(count, end) for op, _, _ in cycle(n, i))
+            require({k: v[0] for k, v in record['ns'].items()}, dict(counts))
+            for m, *q in record['ns'].values():
+                if len(q) != 4 or q != sorted(q) or q[0] <= 0:
+                    raise ValueError('invalid quantiles')
+            validate_stats(record['storage'])
             elapsed = record['elapsed']
             count = end
         if not count or elapsed < header['seconds']:
             raise ValueError('short trial')
         phase(closing(n, count))
+        floor = 4+math.ceil(n/2000)
+        require(next(lines)['copy'], [floor+4*count, floor, n+4, 1])
         require(next(lines), dict(complete=True, rounds=count))
         require(next(lines, None), None)
-        print(f"replayed {n} rows, {count} rounds, {elapsed:.1f}s", flush=True)
+        if not quiet:
+            print(f"replayed {n} rows, {count} rounds, {elapsed:.1f}s", flush=True)
 
 
-def controls():
-    trace = list(opening(100)) + list(cycle(100, 0)) + list(closing(100, 1))
-    stale = trace.copy()
-    pos = next(i for i, t in enumerate(stale) if t[0] == 'search')
-    stale[pos] = ('search', 'draft', [True, 1, []])
-    for altered in (trace[1:], trace[:1]+trace, [trace[1], trace[0]]+trace[2:], stale, trace[:-1]):
-        if seal(trace) == seal(altered):
-            raise ValueError('undetected tamper')
+def controls(path):
+    rows = path.read_text().splitlines()
+    pos = next(i for i, t in enumerate(rows) if json.loads(t).get('intent', [None])[0] == 'search')
+    stale = rows.copy()
+    stale[pos+1] = encode(dict(ack=[True, 1, []], ns=10))
+    interval = next(i for i, t in enumerate(rows) if 'elapsed' in json.loads(t))
+    forged = rows.copy()
+    forged[interval] = encode(dict(json.loads(rows[interval]), seal='0'*64))
+    with tempfile.TemporaryDirectory() as work:
+        test = Path(work)/'negative.jsonl'
+        for altered in (rows[:3]+rows[4:], rows[:3]+rows[2:], rows[:2]+[rows[3],rows[2]]+rows[4:],
+                        stale, rows[:-1], forged):
+            test.write_text('\n'.join(altered)+'\n')
+            try:
+                replay(test, quiet=True)
+            except (ValueError, KeyError, StopIteration):
+                continue
+            raise ValueError("undetected tamper")
 
 
 def run(args, work, emit):
@@ -343,19 +390,34 @@ def run(args, work, emit):
     proc = mp.Process(target=worker, args=(child, args.library, path))
     proc.start()
     child.close()
+    ledger = (work/"witness").open("x+")
     samples = defaultdict(list)
     try:
+        stats = None
         def execute(ops, batch=None):
+            nonlocal stats
             for j, (op, arg, expected) in enumerate(ops):
                 if batch is None:
                     print('phase', op, flush=True)
                     emit(dict(intent=[op, arg]))
                 try:
+                    if batch is not None:
+                        # Keep a rolling external witness. Completed intervals are
+                        # represented in the receipt by their verified transcript hash.
+                        print(encode([rounds, j, op, arg]), file=ledger, flush=True)
                     parent.send((op, arg))
+                    if not parent.poll(1800):
+                        raise TimeoutError(op)
                     actual, elapsed = parent.recv()
-                    require(actual, expected)
+                    if op == 'stats':
+                        stats = actual
+                        actual = validate_stats(stats)
+                    if batch is not None:
+                        print(encode([rounds, j, actual]), file=ledger, flush=True)
+                    require(encode(actual), encode(expected))
                 except Exception:
-                    emit(dict(failed=op, round=rounds, prefix=j+1, exit=proc.exitcode))
+                    emit(dict(failed=op, round=rounds, prefix=j+1, exit=proc.exitcode, intent=arg,
+                              reproduce=dict(rows=n, seed=SEED, complete_rounds=rounds)))
                     raise
                 if batch is None:
                     emit(dict(ack=actual, ns=elapsed, resources=resource_sample(proc.pid) if op != 'close' else {}))
@@ -374,8 +436,10 @@ def run(args, work, emit):
             elapsed = time.monotonic()-start
             if elapsed >= min(boundary, args.seconds):
                 emit(dict(first=first, end=rounds, elapsed=elapsed, seal=batch.hexdigest(),
-                          ns=summary(samples), **resource_sample(proc.pid)))
+                          ns=summary(samples), storage=stats, **resource_sample(proc.pid)))
                 print('interval', rounds, elapsed, flush=True)
+                ledger.seek(0)
+                ledger.truncate()
                 samples.clear()
                 first = rounds
                 batch = hashlib.sha256()
@@ -386,8 +450,13 @@ def run(args, work, emit):
         execute(closing(n, rounds))
         proc.join(10)
         require(proc.exitcode, 0)
+        print('phase scrub and copy', flush=True)
+        started = time.monotonic_ns()
+        info = sp.check_output([args.pilot, 'qualify-copy', path, work/'copy'], text=True, timeout=1800)
+        emit(dict(copy=list(map(int, info.split())), ns=time.monotonic_ns()-started))
         emit(dict(complete=True, rounds=rounds))
     finally:
+        ledger.close()
         if proc.is_alive():
             proc.terminate()
             proc.join()
@@ -402,10 +471,19 @@ if __name__ == '__main__':
     parser.add_argument('--rows', type=int, default=100)
     parser.add_argument('--seconds', type=int, default=0)
     args = parser.parse_args()
-    controls()
     if not args.replay:
         if not 100 <= args.rows <= 10_000_000 or not 0 <= args.seconds <= 7200:
             parser.error('outside fixture or duration limits')
-        with tempfile.TemporaryDirectory() as work, args.output.open('x') as out:
-            run(args, Path(work), lambda event: print(encode(event), file=out, flush=True))
-    replay(args.output)
+        with args.output.open('x') as out:
+            work = Path(tempfile.mkdtemp(prefix='vein-trial-', dir=args.output.resolve().parent))
+            try:
+                run(args, work, lambda event: print(encode(event), file=out, flush=True))
+                replay(args.output)
+            except BaseException as exc:
+                print(encode(dict(error=type(exc).__name__, failed_store=work.name)), file=out, flush=True)
+                raise
+            shutil.rmtree(work)
+    else:
+        replay(args.output)
+    if not args.seconds and not args.replay:
+        controls(args.output)
