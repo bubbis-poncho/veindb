@@ -62,15 +62,14 @@ priv fn restore_topology(mut index: SearchIndex, data: [u8], fingerprint: u64) -
 
 priv fn load_topology(mut index: SearchIndex, path: str, fingerprint: u64, limit: u64)
     -> bool needs { std.sys.Fs } {
-    let data = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch { _ => return false }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch { std.sys.IoError { .. } => return false }
     restore_topology(mut index, data, fingerprint)
 }
 
 priv fn save_topology(index: SearchIndex, path: str, fingerprint: u64, limit: u64)
     -> bool needs { std.sys.Fs } {
-    let data = topology_payload(index, fingerprint, limit) catch { _ => return false }
-    std.sys.Fs.write_atomic(path, data) catch { _ => return false }
-    true
+    let .Ok(data) = try topology_payload(index, fingerprint, limit) else { return false }
+    (try std.sys.Fs.write_atomic(path, data)).is_ok()
 }
 
 priv fn cached_topology(db: Database, ix: Index, mut index: SearchIndex, policy: SearchCachePolicy,

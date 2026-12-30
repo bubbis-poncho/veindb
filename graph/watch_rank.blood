@@ -41,7 +41,7 @@ priv fn watch_heap_insert(mut h: WatchHeap, id: u64, before: (u64, u64) -> bool)
 
 priv fn watch_heap_erase(mut h: WatchHeap, id: u64, before: (u64, u64) -> bool) {
     let .Some(pos) = h.slots.remove(id) else { return }
-    let _ = h.ids.swap_remove(pos) catch { _ => return }
+    let .Ok(_) = try h.ids.swap_remove(pos) else { return }
     if pos < h.ids.len() { h.repair(pos, before) }
 }
 
