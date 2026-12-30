@@ -35,7 +35,7 @@ priv fn spill_source(mut db: Database, q: Query, path: AccessPath)
 
 // End the KV scan before invoking application code, reading vertices or
 // updating scratch. A continuation is strictly after the last accepted key.
-priv fn spill_ids(raw: kv.KvDb, mut cursor: SpillCursor, secondary: bool, cap: u64)
+priv fn spill_ids(raw: StorageEngine, mut cursor: SpillCursor, secondary: bool, cap: u64)
     -> Vec<u64> needs { std.sys.Fs } fails { Error, kv.Error } {
     let ids: Vec<u64> = []
     let next = std.bytes.Bytes.new()
@@ -60,7 +60,7 @@ priv fn spill_ids(raw: kv.KvDb, mut cursor: SpillCursor, secondary: bool, cap: u
     ids
 }
 
-priv fn spill_page(raw: kv.KvDb, mut cursor: SpillCursor, budget: SpillBudget)
+priv fn spill_page(raw: StorageEngine, mut cursor: SpillCursor, budget: SpillBudget)
     -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error, kv.Error } {
     let rows: Vec<Vec<u8>> = []
     let remaining = budget.max_page_bytes

@@ -1,4 +1,4 @@
-//! Safe, path-scoped UTF-8 wrappers over VeinDB ABI v1. Link with libvein.so.
+//! Safe UTF-8 wrappers over VeinDB ABI v1 and v2. Link with libvein.so.
 #[link(name = "vein")]
 extern "C" {
     fn vein_v1_version() -> u32;
@@ -91,6 +91,7 @@ impl Store {
 }
 
 extern "C" {
+    fn vein_v2_open_with(path: *const u8, len: usize, options: *const u8, size: usize) -> i64;
     fn vein_v2_open(path: *const u8, len: usize) -> i64;
     fn vein_v2_call(
         handle: u64,
@@ -110,6 +111,15 @@ extern "C" {
 pub struct Session(u64);
 
 impl Store {
+    pub fn connect_with(&self, options: &str) -> Result<Session, Error> {
+        // SAFETY: both borrowed spans live through the synchronous open.
+        let id = unsafe {
+            vein_v2_open_with(self.0.as_ptr(), self.0.len(), options.as_ptr(), options.len())
+        };
+        checked(id)?;
+        Ok(Session(id as u64))
+    }
+
     pub fn connect(&self) -> Result<Session, Error> {
         // SAFETY: the owner copies the path before returning.
         let id = unsafe { vein_v2_open(self.0.as_ptr(), self.0.len()) };
@@ -198,6 +208,71 @@ impl Session {
     }
     pub fn next_page(&mut self, count: u64) -> Result<String, Error> {
         self.read(11, count, "", "")
+    }
+    /// Workflow replies are JSON, including scalar revision numbers.
+    pub fn head(&mut self) -> Result<String, Error> {
+        self.read(20, 0, "", "")
+    }
+    pub fn name_snapshot(&mut self, name: &str) -> Result<String, Error> {
+        self.read(21, 0, name, "")
+    }
+    pub fn branch(&mut self, name: &str, from: &str) -> Result<String, Error> {
+        self.read(22, 0, name, from)
+    }
+    pub fn edit_branch(&mut self, name: &str, delta: &str, cascade: bool) -> Result<String, Error> {
+        self.read(23, u64::from(cascade), name, delta)
+    }
+    pub fn diff(&mut self, name: &str) -> Result<String, Error> {
+        self.read(24, 0, name, "")
+    }
+    pub fn compare(&mut self, name: &str) -> Result<String, Error> {
+        self.read(25, 0, name, "")
+    }
+    pub fn merge(&mut self, name: &str) -> Result<String, Error> {
+        self.read(26, 0, name, "")
+    }
+    pub fn discard(&mut self, name: &str) -> Result<String, Error> {
+        self.read(27, 0, name, "")
+    }
+    pub fn hybrid(&mut self, request: &str, values: &str) -> Result<String, Error> {
+        self.read(28, 0, request, values)
+    }
+    pub fn changes(&mut self, after: u64, count: u64) -> Result<String, Error> {
+        self.read(29, after, &count.to_string(), "")
+    }
+    /// The returned token belongs to this writer. Release it with unwatch.
+    pub fn watch(&mut self, request: &str, args: &str) -> Result<String, Error> {
+        self.read(30, 0, request, args)
+    }
+    pub fn poll(&mut self, token: u64, count: u64) -> Result<String, Error> {
+        self.read(31, token, &count.to_string(), "")
+    }
+    pub fn unwatch(&mut self, token: u64) -> Result<String, Error> {
+        self.read(32, token, "", "")
+    }
+    pub fn remember(&mut self, memory: &str) -> Result<String, Error> {
+        self.read(33, 0, memory, "")
+    }
+    pub fn recall(&mut self, query: &str) -> Result<String, Error> {
+        self.read(34, 0, query, "")
+    }
+    pub fn retain_from(&mut self, revision: u64) -> Result<String, Error> {
+        self.read(35, revision, "", "")
+    }
+    pub fn storage_stats(&mut self) -> Result<String, Error> {
+        self.read(37, 0, "", "")
+    }
+    pub fn maintain(&mut self) -> Result<String, Error> {
+        self.read(38, 0, "", "")
+    }
+    pub fn append_groups(&mut self, request: &str) -> Result<String, Error> {
+        self.read(39, 0, request, "")
+    }
+    pub fn vector_search(&mut self, request: &str) -> Result<String, Error> {
+        self.read(40, 0, request, "")
+    }
+    pub fn as_of(&mut self, id: u64, revision: u64) -> Result<String, Error> {
+        self.read(36, revision, &id.to_string(), "")
     }
     pub fn close(mut self) -> Result<(), Error> {
         let result = self.call(3, 0, "", "", &mut []).map(drop);

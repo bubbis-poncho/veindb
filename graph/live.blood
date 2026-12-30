@@ -1,16 +1,31 @@
 namespace vein
 
-@derive(std.Eq, Copy, std.Show)
+@derive(std.Eq, Copy, std.Show, std.Json)
 pub struct Aggregate { pub count: u64 = 0, pub sum: i64 = 0 }
 
-@derive(std.Eq)
+@derive(std.Eq, std.Json)
 pub struct Difference {
     pub key: str,
     pub before: Option<Aggregate>,
     pub after: Option<Aggregate>,
 }
 
+@derive(std.Eq)
 priv struct Contribution { key: str, amount: i64 }
+
+// Each materialized row holds an ID, a signed amount and a group key.
+// Each distinct group holds a count, a sum and its own copy of the key.
+priv fn group_bytes(key: str) -> u64 { 16 + key.len() }
+
+priv fn charge_group(mut bytes: u64, key: str, limit: u64) fails { Error } {
+    let cost = group_bytes(key)
+    if cost > limit - bytes { fail Error.TooLarge }
+    bytes += cost
+}
+
+priv fn unbounded_groups() -> QueryBudget {
+    QueryBudget { max_buffered_rows: std.u64.MAX, max_bytes: std.u64.MAX, max_examined: std.u64.MAX }
+}
 
 /// A materialized grouped sum and count, advanced by committed journal pages.
 pub struct Subscription {
@@ -20,11 +35,14 @@ pub struct Subscription {
     priv group: str,
     priv amount: str,
     priv predicates: Vec<Predicate>,
+    priv budget: QueryBudget,
+    priv bytes: u64 = 0,
     priv rows: Map<u64, Contribution> = Map.new(),
     priv totals: Map<str, Aggregate> = Map.new(),
 }
 
 pub fn Subscription.revision(s: Subscription) -> u64 { s.revision }
+pub fn Subscription.logical_bytes(s: Subscription) -> u64 { s.bytes }
 pub fn Subscription.total(s: Subscription, key: str) -> Option<Aggregate> { s.totals.lookup(key) }
 pub fn Subscription.keys(s: Subscription) -> [str] { s.totals.keys_view() }
 
@@ -55,7 +73,11 @@ priv fn seed_row(mut s: Subscription, k: [u8], data: [u8]) fails { Error } {
     let id = std.bytes.load_u64_be(k, 1)
     let v = decode_vertex(data, id)?
     let .Some(entry) = contribution(s, v)? else { return }
+    if s.rows.len() == s.budget.max_buffered_rows { fail Error.TooLarge }
+    let limit = s.budget.max_bytes
+    charge_group(mut s.bytes, entry.key, limit)?
     let prior = s.totals.lookup(entry.key) ?? Aggregate {}
+    if prior.count == 0 { charge_group(mut s.bytes, entry.key, limit)? }
     s.totals.insert(entry.key.clone(), adjusted(prior, entry.amount, true)?)
     s.rows.insert(id, entry)
 }
@@ -68,21 +90,28 @@ pub fn Database.subscribe(mut db: Database, sql: str) -> Subscription
     if !source.starts_with("SUBSCRIBE ") { fail Error.InvalidRecord }
     let plan = Select.prepare(source[10..].clone())?
     if !plan.predicates.is_empty() { fail Error.InvalidRecord }
-    seed_subscription(mut db, plan)?
+    seed_subscription(mut db, plan, unbounded_groups())?
 }
 
 /// Bind positional values once and retain the resolved predicates. Changing
 /// the application argument vector cannot change a running subscription.
 pub fn Database.subscribe_bound(mut db: Database, sql: str, args: [SqlValue]) -> Subscription
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.subscribe_budget(sql, args, unbounded_groups())?
+}
+
+/// Bound the initial scan and every poll independently. The row budget
+/// counts matching source records, including rows sharing an aggregate.
+pub fn Database.subscribe_budget(mut db: Database, sql: str, args: [SqlValue], budget: QueryBudget)
+    -> Subscription needs { std.sys.Fs } fails { Error, kv.Error } {
     if sql.len() > 65536 { fail Error.TooLarge }
     let reader = SqlReader { sql: sql.clone() }
     if !sql_take(mut reader, "SUBSCRIBE") { fail Error.InvalidRecord }
     let plan = Select.prepare(sql[reader.at..].clone())?.bind(args)?
-    seed_subscription(mut db, plan)?
+    seed_subscription(mut db, plan, budget)?
 }
 
-priv fn seed_subscription(mut db: Database, plan: Select) -> Subscription
+priv fn seed_subscription(mut db: Database, plan: Select, budget: QueryBudget) -> Subscription
     needs { std.sys.Fs } fails { Error, kv.Error } {
     if plan.terms.len() != 2 || plan.terms[0].op != .Field || plan.terms[1].op != .Sum ||
         plan.group_by != plan.terms[0].field || plan.join.is_some() || plan.membership.is_some() ||
@@ -94,11 +123,16 @@ priv fn seed_subscription(mut db: Database, plan: Select) -> Subscription
     let s = Subscription {
         owner: db.instance, revision: db.revision()?, kind: plan.kind.clone(),
         group: input[resolved.group].clone(), amount: input[resolved.ops[1].field].clone(),
-        predicates: resolved.sources.left.predicates.clone(),
+        predicates: resolved.sources.left.predicates.clone(), budget,
     }
     let fault: Option<Error> = .None
+    let left = budget.max_examined
     let _ = db.raw.scan_prefix_each_while(b"V", { k, data =>
-        if (try seed_row(mut s, k, data)) is .Err(e) { fault = .Some(e) }
+        if left == 0 { fault = .Some(.TooLarge) }
+        else {
+            left -= 1
+            if (try seed_row(mut s, k, data)) is .Err(e) { fault = .Some(e) }
+        }
         fault.is_none()
     })?
     if fault is .Some(e) { fail e }
@@ -113,24 +147,65 @@ priv fn update_group(s: Subscription, mut pending: Map<str, Aggregate>, entry: C
 
 pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec<Difference>
     needs { std.sys.Fs } fails { Error, kv.Error } {
-    if db.instance != s.owner { fail Error.Conflict }
-    let changes = db.changes(s.revision, commits)?
+    let end = watch_end(mut db, s.owner, s.revision, commits)?
+    let pos = end
+    let left = s.budget.max_examined
+    let staged_rows: u64 = 0
+    let staged_bytes: u64 = 0
+    let seen: Set<u64> = Set.new()
     let final_rows: Map<u64, Option<Contribution>> = Map.new()
-    for change in changes {
-        for id in change.deleted_ids() { final_rows.insert(id, .None) }
-        for v in change.batch.vertices { final_rows.insert(v.id, contribution(s, v)?) }
+    // Work backwards to keep only the final contribution per edited ID.
+    // Validate earlier versions too, as in the original subscription API.
+    while pos > s.revision {
+        pos -= 1
+        let changes = db.changes(pos, 1)?
+        if changes.len() != 1 { fail Error.Corrupt }
+        let change: view Change = changes[0]
+        for id in change.deleted_ids() {
+            if left == 0 { fail Error.TooLarge }
+            left -= 1
+            if seen.insert(id) && s.rows.contains(id) { final_rows.insert(id, .None) }
+        }
+        for v in change.batch.vertices {
+            if left == 0 { fail Error.TooLarge }
+            left -= 1
+            let value = contribution(s, v)?
+            // The final contribution already matches the materialized row
+            // when only unrelated fields changed. In particular removing a
+            // negative contribution from a maximum sum can overflow.
+            if !seen.insert(v.id) || s.rows.lookup(v.id) == value { continue }
+            if value is .Some(entry) {
+                if staged_rows == s.budget.max_buffered_rows { fail Error.TooLarge }
+                staged_rows += 1
+                charge_group(mut staged_bytes, entry.key, s.budget.max_bytes)?
+            }
+            final_rows.insert(v.id, move value)
+        }
     }
     // Compute before publication so a decode or arithmetic error cannot
     // partially advance the subscription.
     let pending: Map<str, Aggregate> = Map.new()
+    let untouched_rows = s.rows.len()
+    let untouched_bytes = s.bytes
     for id in final_rows.keys_view() {
-        if s.rows.lookup(id) is .Some(old) { update_group(s, mut pending, old, false)? }
+        if s.rows.lookup(id) is .Some(old) {
+            untouched_rows -= 1
+            untouched_bytes -= group_bytes(old.key)
+            update_group(s, mut pending, old, false)?
+        }
     }
     for id in final_rows.keys_view() {
         if final_rows.lookup(id) is .Some(next) {
             if next is .Some(entry) { update_group(s, mut pending, entry, true)? }
         }
     }
+    for key in pending.keys_view() {
+        if s.totals.contains(key) { untouched_bytes -= group_bytes(key) }
+        let total = pending.lookup(key) ?? Aggregate {}
+        if total.count > 0 { charge_group(mut staged_bytes, key, s.budget.max_bytes)? }
+    }
+    if untouched_rows > s.budget.max_buffered_rows - staged_rows ||
+        untouched_bytes > s.budget.max_bytes - staged_bytes { fail Error.TooLarge }
     let out: Vec<Difference> = []
     for key in pending.keys_view() {
         let prior = s.totals.lookup(key)
@@ -146,6 +221,7 @@ pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec
             if val is .Some(entry) { s.rows.insert(id, entry.clone()) }
         }
     }
-    if !changes.is_empty() { s.revision = changes[changes.len() - 1].revision }
+    s.bytes = untouched_bytes + staged_bytes
+    s.revision = end
     out
 }

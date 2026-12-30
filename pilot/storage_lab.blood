@@ -1,0 +1,88 @@
+namespace pilot
+
+priv fn report_storage(db: vein.Database, phase: str, started: u64, rows: u64, logical: u64)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ns = std.perf.now_ns() - started
+    let stats = std.json.encode(db.storage_stats())
+    std.sys.Stdio.write_out("{\"phase\":\"$phase\",\"elapsed_ns\":$ns,\"rows\":$rows,\"props\":$logical,\"stats\":$stats}\n")?
+}
+
+pub fn storage_lab(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    if args.len() != 5 { fail Failure.Usage }
+    let path = args[1]
+    let n = std.num.parse_u64(args[2]) catch { _ => fail Failure.Usage }
+    let opts = std.json.decode<vein.DatabaseOptions>(args[3]) catch { _ => fail Failure.Usage }
+    let mode = args[4]
+    if n < 100 || n > 100000000 { fail Failure.Usage }
+    let db = vein.Database.create_with(path, opts)?
+    {
+        errdefer db.close_quiet()
+        let bytes: u64 = 0
+        let start = std.perf.now_ns()
+        let pos: u64 = 0
+        while pos < n {
+            let batch = vein.Batch {}
+            let groups: Vec<Vec<vein.Vertex>> = []
+            let stop = std.num.min(pos + 2000, n)
+            while pos < stop {
+                let id = if mode == "random" { (pos * 7919) % n } else { pos }
+                let row = scale_note(id, id)
+                if mode == "large" {
+                    let blob = ""
+                    for j in 0..512 { blob.push("data-$j-") }
+                    row.props = "{\"data\":\"$blob\"}"
+                }
+                bytes += row.props.len()
+                batch.vertices.push(move row)
+                pos += 1
+                if mode == "group" && (pos % 100 == 0 || pos == stop) {
+                    groups.push(std.mem.take(mut batch.vertices))
+                }
+            }
+            if mode == "group" { let _ = db.append_groups(groups)? }
+            else { db.commit(batch)? }
+            if pos == 1000000 || pos % 10000000 == 0 { report_storage(db,"progress",start,pos,bytes)? }
+        }
+        db.flush()?
+        report_storage(db,"ingest",start,n,bytes)?
+        db.maintain()?
+        report_storage(db,"maintained",start,n,bytes)?
+        if mode == "hot" {
+            let updates = std.perf.now_ns()
+            let logical: u64 = 0
+            for i in 0..1000 {
+                let batch = vein.Batch {}
+                for j in 0..100 {
+                    let row = scale_note(j, n + i)
+                    logical += row.props.len()
+                    batch.vertices.push(move row)
+                }
+                db.commit(batch)?
+            }
+            db.maintain()?
+            report_storage(db,"churn",updates,100000,logical)?
+        }
+        if n <= 1000000 {
+            let inventory = std.json.encode(db.storage_inventory()?)
+            std.sys.Stdio.write_out("{\"phase\":\"inventory\",\"logical\":${inventory}}\n")?
+        }
+    }
+    db.close()?
+    let begin = std.perf.now_ns()
+    for i in 0..2 {
+        let options = opts
+        options.mapped = i == 1
+        let reader = vein.Database.open_with(path, options)?
+        {
+            errdefer reader.close_quiet()
+            let .Some(v) = reader.vertex(i)? else { fail Failure.WrongResult }
+            if v.id != i || reader.counts()?.vertices != n { fail Failure.WrongResult }
+            report_storage(reader, if options.mapped { "mapped" } else { "pread" },begin,n,0)?
+        }
+        reader.close()?
+    }
+    std.sys.Stdio.write_out("{\"phase\":\"closed\"}\n")?
+    let input = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut input)?
+}

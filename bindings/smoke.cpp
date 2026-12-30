@@ -2,6 +2,73 @@
 #include <cassert>
 #include <iostream>
 
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+
+static void workflows(const std::string& path, const std::string& root) {
+    auto input = [&](const std::string& name) {
+        std::ifstream in(root + "/" + name + ".json");
+        assert(in);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    vein::store db(path);
+    db.create();
+    db.batch(input("seed"));
+    vein::session s(path);
+    assert(s.head().find(R"("revision":2)") != std::string::npos);
+    s.name_snapshot("base");
+    s.branch("draft", "base");
+    s.edit_branch("draft", input("edit"), false);
+    assert(s.diff("draft").find("corrected") != std::string::npos);
+    assert(s.compare("draft").find(R"("conflicts":[])") != std::string::npos);
+    auto result = s.hybrid(input("hybrid"), input("values"));
+    const std::string prefix = R"("rows":[[102,"corrected",)";
+    auto start = result.find(prefix);
+    assert(start != std::string::npos);
+    size_t consumed = 0;
+    auto score = std::stod(result.substr(start + prefix.size()), &consumed);
+    assert(std::abs(score - 1.0) < 1e-9);
+    const std::string second = R"(],[101,"original",)";
+    auto next = start + prefix.size() + consumed;
+    assert(result.compare(next, second.size(), second) == 0);
+    score = std::stod(result.substr(next + second.size()), &consumed);
+    assert(std::abs(score - 0.8) < 1e-9);
+    assert(result.substr(next + second.size() + consumed) == "]]}");
+    auto seed = s.watch(input("ranked"));
+    assert(seed.find(R"("initial":[{"id":101,)") != std::string::npos);
+    const std::string key = R"({"token":)";
+    assert(seed.find(key) == 0);
+    auto token = std::stoull(seed.substr(key.size()));
+    assert(s.merge("draft") == "3");
+    try {
+        s.poll(token, 0);
+        assert(false);
+    } catch (const vein::error& e) { assert(e.status == VEIN_INVALID); }
+    assert(s.poll(token, 1).find(R"("id":102,)") != std::string::npos);
+    s.unwatch(token);
+    try {
+        s.poll(token, 1);
+        assert(false);
+    } catch (const vein::error& e) { assert(e.status == VEIN_INVALID); }
+    assert(s.storage_stats().find("descriptor_budget") != std::string::npos);
+    assert(s.as_of(101, 2).find("original") != std::string::npos);
+    assert(s.remember(input("memory")) == "4");
+    assert(s.recall(input("recall")).find("atlas") != std::string::npos);
+    s.close();
+    vein::session reopened(path);
+    assert(reopened.changes(2, 1).find("corrected") != std::string::npos);
+    reopened.discard("base");
+    reopened.retain_from(3);
+    try {
+        reopened.changes(2, 1);
+        assert(false);
+    } catch (const vein::error& e) { assert(e.status == VEIN_CONFLICT); }
+    assert(reopened.changes(3, 1).find("atlas") != std::string::npos);
+    reopened.close();
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     vein::store db(argv[1]);
@@ -34,5 +101,6 @@ int main(int argc, char **argv) {
     writer.optimistic_rollback(b);
     writer.close();
     assert(snapshot.get(7).find("book") != std::string::npos);
+    if (auto root = std::getenv("VEIN_FIXTURES")) workflows(std::string(argv[1]) + "-flow", root);
     std::cout << "C++ ABI v2 checks passed\n";
 }

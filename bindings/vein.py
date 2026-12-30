@@ -73,13 +73,19 @@ class Store:
         return self._read(self.lib.vein_v1_query_many, stmt, len(stmt), bindings, len(bindings),
                           capacity=max(512, 64 * min(4096, len(arg_sets))))
 
-    def connect(self):
+    def connect(self, *, options=None):
         """Open a persistent writer. Use as a context manager."""
         span = [c.c_char_p, c.c_size_t]
         self.lib.vein_v2_open.argtypes = span
         self.lib.vein_v2_open.restype = c.c_int64
         self.lib.vein_v2_call.argtypes = [c.c_uint64] * 3 + span * 2 + [c.c_void_p, c.c_size_t]
         self.lib.vein_v2_call.restype = c.c_int64
+        if options is not None:
+            data = _json(options)
+            self.lib.vein_v2_open_with.argtypes = span * 2
+            self.lib.vein_v2_open_with.restype = c.c_int64
+            return Session(self.lib, _check(self.lib.vein_v2_open_with(
+                self.path, len(self.path), data, len(data))))
         return Session(self.lib, _check(self.lib.vein_v2_open(self.path, len(self.path))))
 
 
@@ -115,7 +121,7 @@ class Session:
             out = c.create_string_buffer(512)
             n = _check(self.lib.vein_v2_call(self.token, op, arg, data, len(data),
                                                params, len(params), out, len(out)))
-            if op not in (8, 9, 11, 15):
+            if op < 20 and op not in (8, 9, 11, 15):
                 return n
             if n > len(out):
                 out = c.create_string_buffer(n)
@@ -171,6 +177,116 @@ class Session:
             yield from rows
             if len(rows) < page_size:
                 break
+
+
+    def storage_stats(self):
+        return self._call(37)
+
+    def maintain(self):
+        return self._call(38)
+
+    def append_groups(self, groups):
+        return self._call(39, data=_json(groups))
+
+    def vector_search(self, *, options, query, policy, max_bytes=67108864, max_examined=1000000):
+        return self._call(40, data=_json(dict(options=options, query=query,
+                                              policy=policy, max_bytes=max_bytes, max_examined=max_examined)))
+
+    def head(self):
+        return self._call(20)
+
+    def name_snapshot(self, name):
+        return self._call(21, data=_name(name))
+
+    def branch(self, name, base):
+        return self._call(22, data=_name(name), params=_name(base))
+
+    def edit_branch(self, name, *, vertices=(), edges=(), unlinks=(), deleted=(),
+                    schema=None, cascade=False):
+        delta = dict(batch=dict(vertices=vertices, edges=edges, unlinks=unlinks),
+                     deleted=deleted, schema=schema)
+        return self._call(23, int(cascade), _name(name), _json(delta))
+
+    def diff(self, name):
+        return self._call(24, data=_name(name))
+
+    def compare(self, name):
+        return self._call(25, data=_name(name))
+
+    def merge(self, name):
+        return self._call(26, data=_name(name))
+
+    def discard(self, name):
+        return self._call(27, data=_name(name))
+
+    def hybrid(self, sql, values, *, options, label, branch="", **settings):
+        request = dict(sql=sql, options=options, label=label, branch=branch, **settings)
+        return self._call(28, data=_json(request), params=_json(values))
+
+    def changes(self, after, count=64):
+        """Read a page after a saved revision. Reseed on a retention conflict."""
+        return self._call(29, after, _number(count))
+
+    def watch(self, mode, *, args=(), **settings):
+        """Seed a session-bound watch. Close it or use a with block."""
+        seed = self._call(30, data=_json(dict(mode=mode, **settings)), params=_json(args))
+        return Watch(self, seed)
+
+    def remember(self, **memory):
+        return self._call(33, data=_json(memory))
+
+    def recall(self, **query):
+        return self._call(34, data=_json(query))
+
+    def retain_from(self, revision):
+        return self._call(35, revision)
+
+    def as_of(self, vertex_id, revision):
+        return self._call(36, revision, _number(vertex_id))
+
+
+def _json(obj):
+    return json.dumps(obj, allow_nan=False, separators=(",", ":")).encode()
+
+
+def _number(value):
+    if type(value) is not int or not 0 <= value < 2**64:
+        raise ValueError("expected an unsigned 64-bit integer")
+    return str(value).encode()
+
+
+def _name(value):
+    if not isinstance(value, str) or not value:
+        raise ValueError("expected a nonempty reference name")
+    return value.encode()
+
+
+class Watch:
+    """The initial result and subsequent incremental pages belong to one writer."""
+
+    def __init__(self, owner, seed):
+        self.owner = owner
+        self.token = seed["token"]
+        self.initial = seed["initial"]
+        self.revision = seed["revision"]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def poll(self, count=64):
+        with self.owner.lock:
+            result = self.owner._call(31, self.token, _number(count))
+            self.revision = result["revision"]
+            return result
+
+    def close(self):
+        with self.owner.lock:
+            if self.token and self.owner.token:
+                self.owner._call(32, self.token)
+            self.token = 0
 
 
 class Optimistic:

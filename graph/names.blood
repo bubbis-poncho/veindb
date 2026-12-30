@@ -20,46 +20,27 @@ pub fn Database.resolve(mut db: Database, kind: str, name: str) -> Option<u64>
     .Some(std.bytes.load_u64_be(value, 0))
 }
 
-// First reserve all final names. A batch can swap two names without an
-// intermediate conflict. Only remove former names that nobody will own.
-priv fn stage_names(mut db: Database, mut batch: kv.WriteBatch, rows: Vec<Vertex>,
-    gone: Vec<Vertex>, changed: Set<u64>, fresh: bool) needs { std.sys.Fs } fails { Error, kv.Error } {
-    let reserved: Set<Vec<u8>> = Set.new()
-    for v in rows {
-        if v.name.is_empty() { continue }
-        let key = name_key(v.kind, v.name)?
-        if !fresh {
-            if db.resolve(v.kind, v.name)? is .Some(owner) {
-                if !changed.contains(owner) {
-                    db.clash = .Some(.Name { kind: v.kind.clone(), name: v.name.clone(), id: v.id, owner: .Some(owner) })
-                    fail Error.Duplicate
-                }
+// A name and a secondary entry use disjoint prefixes. Reserve them in
+// one set so displacement can release both with one old-row read.
+priv fn reserve_name(mut db: Database, mut batch: kv.WriteBatch, row: Vertex,
+    changed: Set<u64>, fresh: bool, mut reserved: Set<Vec<u8>>)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let key = name_key(row.kind, row.name)?
+    if !fresh {
+        if db.raw.get(key)? is .Some(owner) {
+            if owner.len() != 8 { fail Error.Corrupt }
+            let held = std.bytes.load_u64_be(owner, 0)
+            if !changed.contains(held) {
+                db.clash = .Some(.Name { kind: row.kind.clone(), name: row.name.clone(), id: row.id, owner: .Some(held) })
+                fail Error.Duplicate
             }
         }
-        let value = std.bytes.Bytes.new()
-        value.push_u64_be(v.id)
-        batch.put(key, value)
-        if !reserved.insert(std.bytes.Bytes.into_vec(move key)) {
-            db.clash = .Some(.Name { kind: v.kind.clone(), name: v.name.clone(), id: v.id, owner: .None })
-            fail Error.Duplicate
-        }
     }
-    if fresh { return }
-    for v in rows {
-        // A read-modify-write may already have decoded the previous vertex.
-        // Only reuse proof of an absent name at that exact KV sequence.
-        if db.unnamed_seq != 0 && db.unnamed_id == v.id && db.unnamed_seq == db.raw.stats().next_seq {
-            continue
-        }
-        let .Some(old) = db.vertex(v.id)? else { continue }
-        if old.name.is_empty() { continue }
-        let key = name_key(old.kind, old.name)?
-        let bytes = std.bytes.Bytes.into_vec(move key)
-        if !reserved.contains(bytes) { batch.delete(bytes) }
-    }
-    for old in gone {
-        if old.name.is_empty() { continue }
-        let bytes = name_key(old.kind, old.name)?.into_vec()
-        if !reserved.contains(bytes) { batch.delete(bytes) }
+    let value = std.bytes.Bytes.new()
+    value.push_u64_be(row.id)
+    batch.put(key, value)
+    if !reserved.insert(key.into_vec()) {
+        db.clash = .Some(.Name { kind: row.kind.clone(), name: row.name.clone(), id: row.id, owner: .None })
+        fail Error.Duplicate
     }
 }

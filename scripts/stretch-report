@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Verify cold rewrites and replay uniform queries for the two pinned builds."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import runpy
+import subprocess as sp
+import tempfile
+
+scripts = Path(__file__).resolve().parent
+paired = runpy.run_path(str(scripts / 'paired-report'))
+quality = runpy.run_path(str(scripts / 'quality-report'))
+require = quality['require']
+
+
+def check(rows, baseline, reference):
+    meta, ingest, churn, raw, *scores = rows
+    rev, limit = meta['rev'], meta['limit']
+    require(re.fullmatch('[a-f0-9]{40}', rev) and (rev == paired['BASE']) == baseline, 'wrong revision')
+    require(limit == (8192 if baseline else 64) and meta['blood'].startswith('blood 0.0.27 ')
+            and meta['cpu'] and re.fullmatch('[a-f0-9]{64}', meta['binary']), 'wrong environment')
+    paired['check_phase'](dict(ingest, rev=rev, n=1000000, limit=limit), 1000000, 'ingest', limit)
+    require(ingest['logical_props_bytes'] == 27888890, 'wrong ingest fixture')
+    answers = churn['answers']
+    changes = answers['cold_rewrites']
+    require(churn['phase'] == 'cold' and churn['write_bytes'] > 0 and answers['initial'] == [1024]
+            and len(changes) == 128 and all(type(n) is int and n >= 0 for n in changes), 'wrong cold fixture')
+    digest = hashlib.sha256(json.dumps(answers, sort_keys=True).encode()).hexdigest()
+    require(digest == churn['result_sha256'], 'cold answer digest mismatch')
+    m, ef = (8, 32) if baseline else (16, 128)
+    fixture = ['uniform', 4096, 384, 10000, m, ef, 32, 0]
+    require(all(row['config'] == fixture for row in (raw, *scores)), 'wrong vector fixture')
+    require(len(raw['samples']) == 20000 + 4 * len(range(0, 10000, 39)), 'missing vector samples')
+    results = quality['replay'](raw, scores, reference)
+    print(f"| {rev[:12]} | {sum(changes)} | {ingest['write_bytes']} | {churn['write_bytes']} | "
+          f"{ingest['write_bytes'] + churn['write_bytes']} | {results[0]['recall']:.3%} | "
+          f"{results[1]['recall']:.3%} |")
+    return [round((1 - r['recall']) * r['k'] * r['ann']) for r in results[:2]]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('receipt', type=Path)
+    path = parser.parse_args().receipt
+    rows = [json.loads(line, object_pairs_hook=quality['unique']) for line in path.read_text().splitlines()]
+    require(len(rows) == 15 and rows[-1] == dict(complete=True), 'incomplete or extra records')
+    require(rows[0]['blood'] == rows[7]['blood'], 'mixed compiler versions')
+    with tempfile.TemporaryDirectory() as work:
+        oracle = Path(work) / 'reference'
+        sp.run(['c++', '-O3', '-march=native', '-std=c++17', scripts / 'cosine-reference.cpp',
+                '-o', oracle], check=True)
+        reference = quality['reference'](oracle, quality['CASES']['stress'][0])
+    print('| Revision | Sampled copies | Load bytes | Update bytes | Total bytes | Recall@5 | Recall@10 |')
+    print('|---|---:|---:|---:|---:|---:|---:|')
+    before = check(rows[:7], True, reference)
+    after = check(rows[7:14], False, reference)
+    for k, old, new in zip((5, 10), before, after):
+        print(f'\nAt k={k} the number of missed neighbors changed from {old:,} to {new:,}.')
+    print('\nZero witnessed copies gives no finite measured speedup. This experiment is diagnostic.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, StopIteration, sp.CalledProcessError) as error:
+        raise SystemExit(f'stretch-report rejected receipt: {error}')

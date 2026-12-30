@@ -79,6 +79,68 @@ They compare the identities touched by either side since the fork.
 A single-vertex main deletion has no explicit cascade list in the log,
 so that case falls back to comparing detached views.
 
+## Search a proposal before merging
+
+Use the same branch name for the edit, search and comparison. For example,
+given a catalog of notes, topics and `PartOf` edges, this correction creates a
+topic and connects it to root 1. The search joins a proposed note to the new
+topic. Replace the sample vector with one from the application's embedder.
+
+```blood
+db.name_snapshot("original")?
+db.branch("draft", "original")?
+db.edit_branch("draft", vein.Batch {
+    vertices: [
+        vein.Vertex { id: 8, kind: "Topic", name: "recovery" },
+        vein.Vertex { id: 9, kind: "Note",
+            props: r#"{"topic":8,"body":"journal recovery","vec":[1,0]}"# },
+    ],
+    edges: [vein.Edge { src: 8, label: "PartOf", dst: 1 }],
+})?
+let options = vein.SearchOptions {
+    kind: "Note", text_field: "body", vector_field: "vec", dimensions: 2,
+}
+let query = vein.HybridQuery {
+    kind: "Note",
+    neighborhood: .Some(vein.Neighborhood {
+        roots: [1], label: "PartOf", direction: .In, hops: 1,
+        foreign_key: "topic", target_kind: "Topic",
+    }),
+    ranking: vein.SearchQuery { text: "journal", vector: [1.0,0.0], limit: 5 },
+}
+let hits = db.branch_hybrid("draft", options, query, vein.QueryBudget {})?
+let delta = db.branch_delta("draft")?
+let comparison = db.compare_main("draft")?
+if approved && comparison.conflicts.is_empty() { db.merge("draft")? }
+else if !approved { db.drop_reference("draft")? }
+```
+
+`branch_hybrid_sql(name, options, statement, args, budget)` accepts the
+[prepared hybrid SELECT](HYBRID.md), including `EXPLAIN ANALYZE`. The branch
+planner uses the `Records` route. It builds the search corpus and graph from
+the same detached image, including edits and deletions. Every filter runs
+before top-k selection. A catalog search declaration is optional. Exact
+search requires `.Flat` storage and `ef = 0`. Results carry the **base**
+revision, which stays fixed across branch edits. Named snapshots work too.
+
+Repeated searches can reuse a projection with `let cache = vein.BranchSearchCache.new(67108864)`
+and `db.cached_branch_hybrid(mut cache, name, options, query, budget)`.
+The SQL variant is `cached_branch_hybrid_sql`. A cache holds one view.
+It checks the database handle, reference name, search options and the
+underlying KV write sequence. Any intervening write invalidates the view,
+including edits that leave the main revision unchanged, dropping and
+recreating a name, and unrelated main writes. Inspect `cache.stats()`
+or evict with `cache.clear()`.
+
+The first search reconstructs the full view. `max_examined` covers the
+combined vertex and edge count, `max_buffered_rows` bounds eligible IDs
+and the requested limit, and `max_bytes` bounds the estimated view and
+index and separately bounds projected SQL cells. These checks also apply
+to cache hits. Allow additional memory for journal replay, temporary
+adjacency, query scratch and allocator overhead. The cache's own
+`max_bytes` controls retention after the request. Set it to zero for
+immediate eviction.
+
 ## Publish and recover
 
 Merging refuses competing edits to touched rows or edges, a newly attached
@@ -107,6 +169,6 @@ standard checkpoint after the references pinning their base have gone.
 Use a reader supporting these extensions for stores and backups containing
 the new operations.
 
-Run `blood --frozen test graph/branch_tests.blood graph/failure_branch_tests.blood`
+Run `blood --frozen test graph/branch_tests.blood graph/branch_hybrid_tests.blood graph/failure_branch_tests.blood`
 for localized writes, deletion, conflicts, migration, incremental readers,
 archive round trips and interrupted writes.

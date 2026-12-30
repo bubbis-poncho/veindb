@@ -20,7 +20,7 @@ priv struct DiskKey { id: u64, target: u64 }
 
 // Do not hold a source cursor while reading target membership or writing a
 // batch. Keep only the IDs, plus the key just past the last scanned record.
-priv fn disk_key_page(raw: kv.KvDb, mut cursor: DiskCursor)
+priv fn disk_key_page(raw: StorageEngine, mut cursor: DiskCursor)
     -> Vec<DiskKey> needs { std.sys.Fs } fails { Error, kv.Error } {
     let page: Vec<DiskKey> = []
     let next = std.bytes.Bytes.new()
@@ -70,7 +70,7 @@ priv fn disk_finish_row(mut row: DiskRow, mut batch: kv.WriteBatch, mut header: 
     disk_degree_entry(mut batch, row.id, row.degree)
 }
 
-priv fn disk_build_vertices(source: kv.KvDb, mut raw: kv.KvDb, mut header: DiskHeader)
+priv fn disk_build_vertices(source: StorageEngine, mut raw: StorageEngine, mut header: DiskHeader)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let cursor = vertex_cursor()
     loop {
@@ -83,7 +83,7 @@ priv fn disk_build_vertices(source: kv.KvDb, mut raw: kv.KvDb, mut header: DiskH
     }
 }
 
-priv fn disk_build_edges(source: kv.KvDb, mut raw: kv.KvDb, mut header: DiskHeader, prefix: std.bytes.Bytes)
+priv fn disk_build_edges(source: StorageEngine, mut raw: StorageEngine, mut header: DiskHeader, prefix: std.bytes.Bytes)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let cursor = DiskCursor { start: prefix.clone(), end: prefix_end(prefix)?, offset: prefix.len(), edge: true }
     let row = DiskRow { id: 0 }
@@ -121,7 +121,7 @@ pub fn Database.project_disk(mut db: Database, path: str, label: str, dir: Direc
     } }
     let parent = std.path.parent(path) ?? "."
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
-    let raw = kv.KvDb.open_with(path, config())?
+    let raw = open_engine(path, config(), 12, false)?
     errdefer raw.close_quiet()
     disk_build_vertices(db.raw, mut raw, mut header)?
     disk_build_edges(db.raw, mut raw, mut header, prefix)?

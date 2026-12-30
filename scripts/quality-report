@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Replay scripts/quality receipts against freshly generated cosine rankings."""
+import argparse
+from collections import defaultdict
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+# Freeze the fixture contract independently of the measurement driver.
+CASES = {
+    'cluster': [['cluster', 100000, 384, 10000, 16, 128, 128, 39791]],
+    'overlap': [['overlap', 100000, 384, 10000, 16, 128, 128, 39791]],
+    'smoke': [['cluster', 1024, 64, 32, 8, 64, 64, 7]],
+    'tune': [['overlap', 4096, 384, 100, m, c, 128, 7919]
+             for m in (8, 16, 24, 32, 48) for c in (64, 128, 256, 512)],
+    'stress': [['uniform', 4096, 384, 10000, 16, 128, 32, 0]] + [
+        [s, 4096, d, 256, 16, 128, 128, 39791]
+        for d in (384, 768, 1536) for s in ('skew', 'near', 'uniform')],
+}
+SUITES = {'gate': ('cluster', 'overlap'), 'diagnostics': ('tune', 'stress'),
+          'smoke': ('smoke',), 'tune': ('tune',), 'stress': ('stress',)}
+KS = (5, 10, 100)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(pairs) == len(result), 'duplicate JSON key')
+    return result
+
+
+def read_receipt(path, suites):
+    rows = [json.loads(line, object_pairs_hook=unique) for line in path.read_text().splitlines()]
+    require(len(rows) == sum(2 + 4 * len(CASES[s]) for s in suites), 'incomplete or extra records')
+    require(all(isinstance(row, dict) for row in rows), 'expected JSON objects')
+    stream = iter(rows)
+    groups = []
+    for suite in suites:
+        header = next(stream)
+        require(header['suite'] == suite and header['blood'].startswith('blood 0.0.27 '),
+                f'wrong suite or compiler for {suite}')
+        require(header['platform'] and header['cpu'] and re.fullmatch('[a-f0-9]{40}', header['rev'])
+                and re.fullmatch('[a-f0-9]{64}', header['binary_sha256']), 'missing provenance')
+        for key in ('rev', 'binary_sha256', 'blood', 'platform'):
+            require(header[key] == rows[0][key], f'mixed {key}')
+        cases = []
+        for config in CASES[suite]:
+            raw = next(stream)
+            summaries = [next(stream) for _ in KS]
+            require(all(json.dumps(row['config']) == json.dumps(config) for row in [raw, *summaries]),
+                    f'wrong fixture for {suite}')
+            require(all(type(raw[key]) is int and raw[key] > 0 for key in ('build_ns', 'child_peak_kib')),
+                    'invalid build time or memory')
+            probes = config[3]
+            expected = 2 * probes + 4 * len(range(0, probes, max(1, probes // 256)))
+            require(isinstance(raw['samples'], list) and len(raw['samples']) == expected,
+                    f'{config} needs {expected} samples')
+            cases.append((raw, summaries))
+        end = next(stream)
+        require(end['complete'] is True and type(end['qualified']) is bool, f'incomplete {suite}')
+        groups.append((suite, cases, end['qualified']))
+    return rows[0], groups
+
+
+def reference(oracle, config):
+    shape, n, dims, probes, _, _, _, seed = config
+    data = sp.check_output([oracle, shape, str(n), str(dims), str(probes), str(seed)])
+    rankings = [list(map(int, row.split())) for row in data.splitlines()]
+    require(len(rankings) == probes and all(len(r) == len(set(r)) == 100 and min(r) >= 0
+            and max(r) < n for r in rankings), 'invalid oracle output')
+    return hashlib.sha256(data).hexdigest(), rankings
+
+
+def p95(values):
+    return sorted(values)[(95 * len(values) - 1) // 100]
+
+
+def replay(raw, summaries, expected):
+    digest, rankings = expected
+    config = raw['config']
+    require(raw['reference_sha256'] == digest, f'{config} oracle digest differs')
+    _, n, _, probes, _, _, ef, _ = config
+    stride = max(1, probes // 256)
+    times = defaultdict(dict)
+    matches = defaultdict(int)
+    # Check order too. With a fixed beam, the k=5 answer must prefix k=10.
+    observations = iter(raw['samples'])
+    for i, truth in enumerate(rankings):
+        prior = {}
+        rank = {doc: pos for pos, doc in enumerate(truth)}
+        for k in KS:
+            if k == 100 and i % stride:
+                continue
+            beam = max(k, ef)
+            for width in ((0, beam) if i % stride == 0 else (beam,)):
+                label = f'{config} probe {i} ef {width} k {k}'
+                a, b, c, duration, work, answer = next(observations).split(maxsplit=5)
+                require((int(a), int(b), int(c)) == (i, width, k), f'{label} sample missing or misplaced')
+                require(int(duration) > 0 and k <= int(work) <= 12 * n, f'{label} invalid time or work')
+                ids = json.loads(answer)
+                require(isinstance(ids, list) and len(ids) == k and
+                        all(type(j) is int and 0 <= j < n for j in ids) and len(set(ids)) == k,
+                        f'{label} invalid IDs')
+                if width == 0:
+                    require(int(work) == n and ids == truth[:k], f'{label} exhaustive mismatch')
+                else:
+                    prefix = prior.get(width, [])
+                    require(ids[:len(prefix)] == prefix, f'{label} inconsistent top k')
+                    prior[width] = ids
+                    ranks = [rank.get(j, 100) for j in ids]
+                    require(ranks == sorted(ranks), f'{label} unordered ANN answer')
+                    matches[k] += sum(r < k for r in ranks)
+                times[width, k][i] = int(duration)
+    require(next(observations, None) is None, 'extra samples')
+    results = []
+    for k, summary in zip(KS, summaries):
+        exact, ann = times[0, k], times[max(k, ef), k]
+        exact_ns, ann_ns = p95(exact.values()), p95(ann.values())
+        paired_ns = p95([ann[i] for i in exact])
+        measured = dict(k=k, recall=matches[k] / (k * len(ann)), speedup=exact_ns / ann_ns,
+                        exact_p95_ns=exact_ns, ann_p95_ns=ann_ns, paired_speedup=exact_ns / paired_ns)
+        for key, value in measured.items():
+            # The first driver omitted the paired comparison. Recompute it in both versions.
+            if key == 'paired_speedup' and key not in summary:
+                continue
+            require(type(summary[key]) in (int, float) and summary[key] == value,
+                    f'{config} k={k} incorrect {key}')
+        results.append(dict(**measured, exact=len(exact), ann=len(ann)))
+    return results
+
+
+def verify(groups, oracle):
+    rows = []
+    last = None
+    qualified = True
+    for suite, cases, recorded in groups:
+        passed = suite in ('cluster', 'overlap')
+        for raw, summaries in cases:
+            config = raw['config']
+            fixture = config[:4] + config[-1:]
+            if fixture != last:
+                expected = reference(oracle, config)
+                last = fixture
+            for result in replay(raw, summaries, expected):
+                if result['k'] <= 10:
+                    passed &= result['recall'] >= .99 and result['speedup'] >= 5
+                rows.append((config, result))
+        require(recorded == passed, f'{suite} qualification flag disagrees with measurements')
+        qualified &= passed
+    return rows, qualified
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('receipt', type=Path)
+    parser.add_argument('--suite', choices=SUITES, default='gate',
+                        help='gate requires cluster followed by overlap, diagnostics requires tune then stress')
+    args = parser.parse_args()
+    header, groups = read_receipt(args.receipt, SUITES[args.suite])
+    with tempfile.TemporaryDirectory() as work:
+        oracle = Path(work) / 'reference'
+        sp.run(['c++', '-O3', '-march=native', '-std=c++17', ROOT / 'scripts/cosine-reference.cpp',
+                '-o', oracle], check=True)
+        rows, passed = verify(groups, oracle)
+    print(f"Raw ANN replay for `{header['rev']}` with binary `{header['binary_sha256']}`\n")
+    print('| Fixture | k | Exact n | ANN n | Recall | Exact p95 ns | ANN p95 ns | Speedup | Paired speedup |')
+    print('|---|---:|---:|---:|---:|---:|---:|---:|---:|')
+    for config, r in rows:
+        print('| ' + ' '.join(map(str, config)) + ' | {k} | {exact} | {ann} | {recall:.6%} | '
+              '{exact_p95_ns} | {ann_p95_ns} | {speedup:.3f}× | {paired_speedup:.3f}× |'.format(**r))
+    if args.suite == 'gate':
+        if not passed:
+            raise SystemExit('Raw ANN gate failed')
+        print('\nBoth raw ANN fixtures qualified at k=5 and k=10.')
+    else:
+        print('\nDiagnostic replay only. This suite cannot qualify the raw ANN gate.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, sp.CalledProcessError) as error:
+        raise SystemExit(f'quality-report rejected receipt: {error}')

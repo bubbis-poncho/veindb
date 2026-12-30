@@ -7,8 +7,10 @@ pub struct SearchOptions {
     pub vector_field: str = "",
     pub dimensions: u64 = 0,
     pub storage: VectorStorage = .Flat,
+    pub hnsw: HnswOptions = HnswOptions {},
 }
 
+@derive(std.Json)
 pub struct SearchQuery {
     pub text: str = "",
     pub mode: TextMatch = .Words,
@@ -21,7 +23,7 @@ pub struct SearchQuery {
     pub strict_cosine: bool = false,
 }
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct SearchHit {
     pub id: u64,
     pub score: f64,
@@ -47,6 +49,7 @@ pub struct SearchIndex {
     priv by_id: Map<u64, u64> = Map.new(),
     priv inverted: Inverted = Inverted {},
     priv graph: VectorGraph = VectorGraph {},
+    priv calibration: Calibration = Calibration {},
 }
 
 pub fn SearchIndex.revision(index: SearchIndex) -> u64 { index.generation }
@@ -75,6 +78,7 @@ priv fn add_search_document(mut index: SearchIndex, id: u64, bytes: [u8]) fails 
                 let .Vector(vector) = typed_value(raw, .Vector)? else { fail Error.InvalidRecord }
                 if vector.len() != index.options.dimensions { fail Error.InvalidRecord }
                 doc.vector = .Some(index.graph.nodes.len())
+                index.graph.options = index.options.hnsw
                 append_vector(mut index.graph, index.options.storage, slot, id, vector)?
             }
         }
@@ -87,15 +91,30 @@ priv fn add_search_document(mut index: SearchIndex, id: u64, bytes: [u8]) fails 
 
 pub fn Database.search_index(mut db: Database, options: SearchOptions) -> SearchIndex
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.search_index_bounded(options, QueryBudget { max_examined: std.u64.MAX, max_bytes: std.u64.MAX })?
+}
+
+/// Charge one examination per visited vertex and limit estimated index bytes.
+/// Temporary decoding space and allocator overhead are outside this estimate.
+pub fn Database.search_index_bounded(mut db: Database, options: SearchOptions, budget: QueryBudget)
+    -> SearchIndex needs { std.sys.Fs } fails { Error, kv.Error } {
     if options.kind.is_empty() || (options.text_field.is_empty() && options.vector_field.is_empty()) ||
        options.vector_field.is_empty() != (options.dimensions == 0) { fail Error.InvalidRecord }
+    check_hnsw(options.hnsw)?
     let index = SearchIndex { instance: db.instance, generation: db.revision()?, options: options.clone() }
+    if search_weight(index) > budget.max_bytes { fail Error.TooLarge }
+    let left = budget.max_examined
     let fault: Option<Error> = .None
     let _ = db.raw.scan_prefix_each_while(b"V", { k, bytes =>
-        if k.len() != 9 { fault = .Some(.Corrupt) }
+        if left == 0 { fault = .Some(.TooLarge) }
+        else if k.len() != 9 { fault = .Some(.Corrupt) }
         else {
+            left -= 1
             let id = std.bytes.load_u64_be(k, 1)
             if (try add_search_document(mut index, id, bytes)) is .Err(e) { fault = .Some(e) }
+        }
+        if budget.max_bytes != std.u64.MAX && search_weight(index) > budget.max_bytes {
+            fault = .Some(.TooLarge)
         }
         fault.is_none()
     })?
@@ -127,13 +146,22 @@ priv fn check_search_limits(query: SearchQuery) fails { Error } {
 
 /// Counts one search. ID probes and exhaustive node visits are separate
 /// from cosine evaluations, which also include approximate graph routing.
-@derive(Copy)
+@derive(std.Json)
 pub struct SearchWork {
     pub id_probes: u64 = 0,
     pub scanned_nodes: u64 = 0,
     pub lexical_matches: u64 = 0,
     pub cosines: u64 = 0,
     pub qualified: u64 = 0,
+    pub visited: u64 = 0,
+    pub candidates: u64 = 0,
+    pub reranked: u64 = 0,
+    pub effective_ef: u64 = 0,
+    pub strategy: SearchStrategy = .Exhaustive,
+    pub fallback: SearchFallback = .None,
+    pub audited: bool = false,
+    pub recall: f64 = 0.0,
+    pub expansions: u64 = 0,
 }
 
 /// Run against the snapshot, including after its owner has changed or closed.
@@ -199,13 +227,16 @@ pub fn SearchIndex.search_analyze(index: SearchIndex, query: SearchQuery, mut wo
         }
     } else if query.ef > 0 && allowed.is_empty() {
         // Preserve routing through retired nodes, but never dereference their old slots.
-        let ef = std.num.min(query.ef, index.graph.nodes.len()) + index.graph.retired
+        let ef = std.num.min(query.ef, index.graph.nodes.len() - index.graph.retired) + index.graph.retired
+        work.strategy = .Graph
+        work.effective_ef = ef
         let nearest = find_neighbors(index.graph, unit, ef, mut work)
         for i in index.graph.nodes.len() - index.graph.recent..index.graph.nodes.len() {
             if index.graph.nodes[i].retired { continue }
             work.cosines += 1
             nearest.push(Neighbor { idx: i, score: cosine(index.graph.nodes[i], unit) })
         }
+        work.candidates = nearest.len()
         for n in nearest {
             if index.graph.nodes[n.idx].retired { continue }
             if n.score < query.min_cosine || (query.strict_cosine && n.score == query.min_cosine) { continue }

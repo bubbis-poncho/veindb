@@ -1,0 +1,161 @@
+namespace vein
+
+// Keep the raw KV owner private so every path (including close, rollback,
+// and recovery) resolves its immutable handles through the same pool.
+pub linear struct StorageEngine {
+    priv db: kv.KvDb,
+    priv recent_vertex: Option<Vertex> = .None,
+    priv pool: std.sync.Shared<std.sync.Mutex<HandlePool>>,
+}
+
+priv fn open_engine(path: str, cfg: kv.Config, budget: u64, mapped: bool) -> StorageEngine
+    needs { std.sys.Fs } fails { kv.Error } {
+    let pool = std.sync.Shared.new_mutex<HandlePool>(HandlePool { stats: StorageStats { descriptor_budget: budget } })
+    errdefer pool.release_mutex()
+    let db = provide { StorageFs(pool.share()) } {
+        if mapped { kv.KvDb.open_mapped(path, cfg)? } else { kv.KvDb.open_with(path, cfg)? }
+    }
+    StorageEngine { db, pool }
+}
+
+pub fn StorageEngine.close(move engine: StorageEngine) needs { std.sys.Fs } fails { kv.Error } {
+    let StorageEngine { db, pool, .. } = move engine
+    defer pool.release_mutex()
+    provide { StorageFs(pool.share()) } { db.close()? }
+}
+
+pub fn StorageEngine.close_quiet(move engine: StorageEngine) needs { std.sys.Fs } {
+    let StorageEngine { db, pool, .. } = move engine
+    defer pool.release_mutex()
+    provide { StorageFs(pool.share()) } { db.close_quiet() }
+}
+
+pub fn StorageEngine.stats(e: StorageEngine) -> kv.Stats { e.db.stats() }
+pub fn StorageEngine.is_poisoned(e: StorageEngine) -> bool { e.db.is_poisoned() }
+pub fn StorageEngine.active_wal_path(e: StorageEngine) -> str { e.db.active_wal_path() }
+pub fn StorageEngine.snapshot(mut e: StorageEngine) -> kv.Snapshot { e.db.snapshot() }
+pub fn StorageEngine.release_snapshot(mut e: StorageEngine, move snap: kv.Snapshot) -> Result<(), kv.Snapshot> {
+    e.db.release_snapshot(move snap)
+}
+
+pub fn StorageEngine.scan_at(e: StorageEngine, from: Option<[u8]>, to: Option<[u8]>, snap: kv.Snapshot) -> Vec<kv.Entry>
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.scan_at(from, to, snap)? }
+}
+
+pub fn StorageEngine.scan_prefix(e: StorageEngine, prefix: [u8]) -> Vec<kv.Entry>
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.scan_prefix(prefix)? }
+}
+
+pub fn StorageEngine.scan_prefix_each(e: StorageEngine, prefix: [u8], each: |[u8], [u8]| -> ()) -> kv.ScanStats
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.scan_prefix_each(prefix, each)? }
+}
+
+pub fn StorageEngine.scan_prefix_each_while(e: StorageEngine, prefix: [u8], each: |[u8], [u8]| -> bool) -> kv.ScanStats
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.scan_prefix_each_while(prefix, each)? }
+}
+
+pub fn StorageEngine.scan_each_while(e: StorageEngine, from: Option<[u8]>, to: Option<[u8]>, each: |[u8], [u8]| -> bool) -> kv.ScanStats
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.scan_each_while(from, to, each)? }
+}
+
+pub fn StorageEngine.scan_stats(e: StorageEngine) -> kv.ScanStats
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.scan_stats()? }
+}
+
+pub fn StorageEngine.count(e: StorageEngine) -> u64
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.count()? }
+}
+
+pub fn StorageEngine.fsck(e: StorageEngine)
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.fsck()? }
+}
+
+pub fn StorageEngine.put(mut e: StorageEngine, key: [u8], val: [u8])
+    needs { std.sys.Fs } fails { kv.Error } {
+    e.recent_vertex = .None
+    provide { StorageFs(e.pool.share()) } { e.db.put(key, val)? }
+}
+
+pub fn StorageEngine.delete(mut e: StorageEngine, key: [u8])
+    needs { std.sys.Fs } fails { kv.Error } {
+    e.recent_vertex = .None
+    provide { StorageFs(e.pool.share()) } { e.db.delete(key)? }
+}
+
+pub fn StorageEngine.contains(mut e: StorageEngine, key: [u8]) -> bool
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.contains(key)? }
+}
+
+pub fn StorageEngine.get(mut e: StorageEngine, key: [u8]) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.get(key)? }
+}
+
+pub fn StorageEngine.get_at(mut e: StorageEngine, key: [u8], snap: kv.Snapshot) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.get_at(key, snap)? }
+}
+
+pub fn StorageEngine.get_into(mut e: StorageEngine, key: [u8], mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.get_into(key, mut out)? }
+}
+
+pub fn StorageEngine.flush(mut e: StorageEngine)
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.flush()? }
+}
+
+pub fn StorageEngine.compact(mut e: StorageEngine)
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.compact()? }
+}
+
+pub fn StorageEngine.write_batch(mut e: StorageEngine, batch: kv.WriteBatch)
+    needs { std.sys.Fs } fails { kv.Error } {
+    e.recent_vertex = .None
+    provide { StorageFs(e.pool.share()) } { e.db.write_batch(batch)? }
+}
+
+pub fn StorageEngine.write_batch_with(mut e: StorageEngine, batch: kv.WriteBatch, dur: kv.Durability)
+    needs { std.sys.Fs } fails { kv.Error } {
+    e.recent_vertex = .None
+    provide { StorageFs(e.pool.share()) } { e.db.write_batch_with(batch, dur)? }
+}
+
+pub fn StorageEngine.write_group(mut e: StorageEngine, batches: [kv.WriteBatch], dur: kv.Durability)
+    needs { std.sys.Fs } fails { kv.Error } {
+    e.recent_vertex = .None
+    provide { StorageFs(e.pool.share()) } { e.db.write_group(batches, dur)? }
+}
+
+pub fn StorageEngine.compact_step(mut e: StorageEngine) -> bool
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.compact_step()? }
+}
+
+pub fn StorageEngine.blob_gc(mut e: StorageEngine, min_dead_pct: u64) -> u64
+    needs { std.sys.Fs } fails { kv.Error } {
+    provide { StorageFs(e.pool.share()) } { e.db.blob_gc(min_dead_pct)? }
+}
+
+// Seal a completed initial run below the levels used by hot updates.
+// KV rewrites all tables here. Never call this on an established store.
+priv fn seal_initial_run(mut e: StorageEngine) needs { std.sys.Fs } fails { kv.Error } {
+    let stats = e.db.stats()
+    if stats.level_counts[0] < 8 || stats.level_bytes[0] > 268435456 || stats.active_snapshots != 0 { return }
+    // compact_to_level also collects dead blob segments. Bound all
+    // immutable input, including a large value behind a tiny reference.
+    if stats.blob_bytes > 268435456 - stats.level_bytes[0] { return }
+    for i in 1..5 { if stats.level_counts[i] != 0 { return } }
+    provide { StorageFs(e.pool.share()) } { e.db.compact_to_level(2)? }
+}

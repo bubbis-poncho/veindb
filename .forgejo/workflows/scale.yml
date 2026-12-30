@@ -1,0 +1,98 @@
+name: VeinDB scale
+on:
+  push:
+    branches: [ci/scale, ci/baseline, ci/quality, ci/stress, ci/storage, ci/100m, ci/pair1, ci/pair2, ci/pair3, ci/stretch]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veindb-scale-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Paired storage and retrieval benchmarks
+    runs-on: docker-large
+    container:
+      image: poncho/runner-blood:clang16-node22
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Cache the pinned compiler archive
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: .blood/archives
+          key: veindb-blood-linux-x86_64-0.0.27-cf8ed842
+      - name: Verify Blood and fetch the locked dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=0.0.27
+          digest=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+          archive="blood-$version-linux-x86_64.tar.gz"
+          mkdir -p .blood/archives .blood/compiler
+          file=".blood/archives/$archive"
+          if [[ ! -f "$file" ]]; then
+            curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$file"
+          fi
+          printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
+          tar -xzf "$file" -C .blood/compiler
+          echo "$PWD/.blood/compiler" >> "$GITHUB_PATH"
+          export PATH="$PWD/.blood/compiler:$PATH"
+          blood --version | grep -F "blood $version "
+          blood pkg fetch
+      - name: Validate both layouts on identical fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/ci/stretch ]]; then
+            scripts/stretch scale.jsonl
+            exit 0
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/ci/pair* ]]; then
+            scripts/paired scale.jsonl --pair "${GITHUB_REF: -1}"
+            exit 0
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/ci/storage || "$GITHUB_REF" == refs/heads/ci/100m ]]; then
+            blood --frozen build pilot.main --release -o ./vein-pilot
+            suite=qualify
+            if [[ "$GITHUB_REF" == refs/heads/ci/100m ]]; then suite=100m; fi
+            scripts/storage-lab "$suite" scale.jsonl
+            exit 0
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/ci/quality || "$GITHUB_REF" == refs/heads/ci/stress ]]; then
+            blood --frozen build pilot.main --release -o ./vein-pilot
+            if [[ "$GITHUB_REF" == refs/heads/ci/stress ]]; then
+              scripts/quality tune scale.jsonl
+              scripts/quality stress stress.jsonl
+              cat stress.jsonl >> scale.jsonl
+            else
+              status=0
+              scripts/quality cluster scale.jsonl || status=1
+              scripts/quality overlap overlap.jsonl || status=1
+              cat overlap.jsonl >> scale.jsonl
+              scripts/quality-report scale.jsonl
+              exit "$status"
+            fi
+            exit 0
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/ci/baseline ]]; then
+            scripts/scale --baseline-only --rows 100000 1000000 10000000 --output scale.jsonl
+            exit 0
+          fi
+          scripts/scale --rows 100000 1000000 10000000 --output scale.jsonl
+          scripts/scale-report scale.jsonl
+      - name: Preserve raw samples in the run log
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f scale.jsonl ]]; then
+            sha256sum scale.jsonl
+            gzip -cn scale.jsonl | base64 -w 1024 | sed 's/^/scale-data /'
+          fi

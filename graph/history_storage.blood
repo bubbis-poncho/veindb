@@ -1,0 +1,56 @@
+namespace vein
+
+// A suffix seek proves that no current ID in a whole append batch can
+// have an old value or name to displace. Tombstones remain in R.
+priv fn append_range(db: Database, minimum_id: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let lo = vertex_key(minimum_id)
+    let empty = true
+    let _ = db.raw.scan_each_while(.Some(lo.view_of()), .Some(b"W"), { _, _ =>
+        empty = false
+        false
+    })?
+    empty
+}
+
+// Unstamped records originate from a legacy store's first checkpoint.
+priv fn vertex_origin(data: [u8]) -> u64 fails { Error } {
+    if !stamped_vertex(data) { return 1 }
+    if data.len() < 24 { fail .Corrupt }
+    let stamp = std.bytes.load_u64_be(data, 4)
+    if stamp == 0 { fail .Corrupt }
+    stamp
+}
+
+priv fn edge_origin(data: [u8]) -> u64 fails { Error } {
+    if data.is_empty() { fail .Corrupt }
+    if data[0] != 0 { return 1 }
+    if data.len() < 11 { fail .Corrupt }
+    let stamp = std.bytes.load_u64_be(data, 1)
+    if stamp == 0 { fail .Corrupt }
+    stamp
+}
+
+priv fn encode_edge_at(edge: Edge, revision: u64) -> std.bytes.Bytes {
+    let value = std.bytes.Bytes.with_capacity(9 + edge.props.len())
+    value.push_byte(0)
+    value.push_u64_be(revision)
+    value.push_str(edge.props)
+    value
+}
+
+// Archive only displaced values. Advancing the retention floor changes
+// their effective origin, without rewriting every surviving primary row.
+priv fn displace_vertex(mut db: Database, mut batch: kv.WriteBatch, id: u64, floor: u64)
+    -> Option<Vertex> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let key = vertex_key(id)
+    let .Some(data) = db.raw.get(key)? else { return .None }
+    let vertex = decode_vertex(data, id)?
+    let stamp = std.num.max(floor, vertex_origin(data)?)
+    batch.put(revision_key(key, stamp), data)
+    .Some(vertex)
+}
+
+priv fn displace_edge(mut batch: kv.WriteBatch, key: [u8], data: [u8], floor: u64) fails { Error } {
+    let stamp = std.num.max(floor, edge_origin(data)?)
+    batch.put(revision_key(key, stamp), data)
+}

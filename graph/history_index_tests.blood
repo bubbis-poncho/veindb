@@ -89,8 +89,10 @@ test "journal witnesses reject missing, substituted and orphaned history index e
         defer db.close_quiet()
         db.commit(Batch { vertices: [named(1, "a")] })?
         let key = revision_key(vertex_key(1), 2)
+        assert !db.raw.contains(key)?
+        db.commit(Batch { vertices: [named(1, "b")] })?
         let .Some(value) = db.raw.get(key)? else { fail Error.Corrupt }
-        db.raw.put(key, encode_vertex(named(1, "b"))?)?
+        db.raw.put(key, encode_at(named(1, "b"), 2)?)?
         let changed: Option<Counts> = try db.verify()
         let changed_page: Option<Counts> = try scrub_all(mut db)
         assert changed.is_none() && changed_page.is_none()
@@ -125,5 +127,86 @@ test "stores without the version index are refused before a historical query can
             db.close_quiet()
             assert false
         }
+    }
+}
+
+test "live vertices and edges displace exactly once even after a retained checkpoint" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("deferred-history")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let rows = Batch { edges: [imports(1, 2)] }
+        for i in 1..=64 { rows.vertices.push(named(i, "v-$i")) }
+        db.commit(rows)?
+        let initial = db.backup()?
+        assert db.raw.scan_prefix(b"RV")?.is_empty() && db.raw.scan_prefix(b"RO")?.is_empty()
+        db.commit(Batch { vertices: [named(65, "later")] })?
+        db.retain_from(3)?
+        db.flush()?
+        assert db.raw.scan_prefix(b"RV")?.is_empty() && db.raw.scan_prefix(b"RO")?.is_empty()
+        let edits = Batch { edges: [Edge { src: 1, dst: 2, label: "Imports", props: r#"{"updated":true}"# }] }
+        for i in 66..=81 { edits.vertices.push(named(i, "v-$i")) }
+        // Unsorted IDs must still displace the one overlapping row.
+        edits.vertices.push(named(1, "changed"))
+        db.commit(edits)?
+        assert db.raw.scan_prefix(b"RV")?.len() == 1 && db.raw.scan_prefix(b"RO")?.len() == 1
+        assert db.raw.contains(revision_key(vertex_key(1), 3))?
+        assert db.raw.contains(revision_key(edge_key(imports(1, 2), .Out)?, 3))?
+        db.remove(2, .Cascade)?
+        db.commit(Batch { vertices: [named(2, "reused")] })?
+        db.commit(Batch { edges: [imports(1, 2)] })?
+        db.flush()?
+        let delta = db.differential(3)?
+        let copy = Database.restore(tmp.join("copy")?, db.backup()?)?
+        defer copy.close_quiet()
+        let base = Database.restore(tmp.join("base")?, initial)?
+        defer base.close_quiet()
+        base.commit(Batch { vertices: [named(65, "later")] })?
+        let restored = Database.restore_differential(tmp.join("delta")?, base.backup()?, delta)?
+        defer restored.close_quiet()
+        for rev in 3..=7 {
+            let state = db.as_of(rev)?
+            let edge = state.edge(1, "Imports", 2)?
+            assert db.edge_as_of(1, "Imports", 2, rev)? == edge
+            assert copy.edge_as_of(1, "Imports", 2, rev)? == edge
+            assert restored.edge_as_of(1, "Imports", 2, rev)? == edge
+            for id in 1..=2 {
+                assert db.vertex_as_of(id, rev)? == state.vertex(id)
+                assert copy.vertex_as_of(id, rev)? == state.vertex(id)
+                assert restored.vertex_as_of(id, rev)? == state.vertex(id)
+            }
+        }
+        assert scrub_all(mut db)? == db.verify()?
+        assert scrub_all(mut copy)? == db.verify()?
+        assert scrub_all(mut restored)? == db.verify()?
+    }
+}
+
+test "EV04 binds the lookup key and journal to the recorded revision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("stamp")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let v = named(1, "v")
+        db.commit(Batch { vertices: [v.clone()] })?
+        let key = vertex_key(v.id)
+        let .Some(data) = db.raw.get(key)? else { fail Error.Corrupt }
+        assert stamped_vertex(data) && vertex_origin(data)? == 2
+        assert data.len() + 9 == encode_vertex(v)?.len()
+        assert (try decode_vertex(data, 2)).is_err()
+        let bad = data.clone()
+        bad.put_u64_be(4, 3)
+        assert (try decode_vertex(bad, v.id)).is_err()
+        db.raw.put(key, encode_at(v, 1)?)?
+        let substitution: Option<Counts> = try db.verify()
+        let substitution_scrub: Option<Counts> = try scrub_all(mut db)
+        assert substitution.is_none() && substitution_scrub.is_none()
+        db.raw.put(key, data)?
+        db.raw.put(revision_key(key, 2), data)?
+        let duplicate: Option<Counts> = try db.verify()
+        let duplicate_scrub: Option<Counts> = try scrub_all(mut db)
+        assert duplicate.is_none() && duplicate_scrub.is_none()
     }
 }

@@ -1,0 +1,303 @@
+namespace pilot
+
+// scripts/scale overlays this consumer on both pinned engine revisions.
+// Keep the two fixtures separate. Restore and retention build whole images.
+priv fn scale_sample(name: str, started: u64, answer: u64)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let elapsed = std.perf.now_ns() - started
+    std.sys.Stdio.write_out("$name $elapsed $answer\n")?
+}
+
+priv fn scale_note(id: u64, stamp: u64) -> vein.Vertex {
+    vein.Vertex { id, kind: "Note", props: "{\"project\":1,\"stamp\":$stamp}" }
+}
+
+priv fn scale_ingest(path: str, count: u64, indexed: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.create(path)?
+    {
+        errdefer db.close_quiet()
+        if indexed {
+            db.migrate(vein.Catalog { version: 1, indexes: [
+                vein.Index { name: "latest", kind: "Note", fields: ["project", "stamp"], descending: ["stamp"] },
+            ] })?
+        }
+        let bytes: u64 = 0
+        let start = std.perf.now_ns()
+        let id: u64 = 0
+        while id < count {
+            let batch = vein.Batch {}
+            let stop = std.num.min(id + 2000, count)
+            while id < stop {
+                let v = scale_note(id, id)
+                bytes += v.props.len()
+                batch.vertices.push(move v)
+                id += 1
+            }
+            db.commit(batch)?
+            if id % 250000 == 0 { std.sys.Stdio.write_out("progress $id\n")? }
+        }
+        db.flush()?
+        scale_sample("ingest", start, bytes)?
+    }
+    db.close()?
+}
+
+priv fn scale_reads(path: str, count: u64, indexed: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    for i in 0..100 {
+        let start = std.perf.now_ns()
+        let db = vein.Database.open_mapped(path)?
+        {
+            errdefer db.close_quiet()
+            scale_sample("reopen", start, i)?
+            // Concentrate 80 percent of requests on 32 records.
+            let id = if i % 5 == 0 { (i * 7919) % count } else { i % 32 }
+            let t = std.perf.now_ns()
+            let row = db.vertex(id)?
+            scale_sample("first_point", t, id)?
+            if row != .Some(scale_note(id, id)) { fail Failure.WrongResult }
+            let again = std.perf.now_ns()
+            let reread = db.vertex(id)?
+            scale_sample("warm_point", again, id)?
+            if reread != row { fail Failure.WrongResult }
+        }
+        db.close()?
+    }
+    let db = vein.Database.open_mapped(path)?
+    {
+        errdefer db.close_quiet()
+        let start = std.perf.now_ns()
+        let total = db.counts()?
+        scale_sample("count_scan", start, total.vertices)?
+        if total.vertices != count || total.edges != 0 { fail Failure.WrongResult }
+        let q = vein.Query.prepare("SELECT id FROM Note WHERE project=1 AND stamp>=0 ORDER BY stamp DESC LIMIT 20")?
+        let budget = vein.QueryBudget { max_examined: count, max_buffered_rows: count }
+        let repeats: u64 = if indexed { 10 } else { 1 }
+        for i in 0..repeats {
+            let before = std.perf.now_ns()
+            let found = db.query(q, budget)?
+            scale_sample("latest", before, found.stats.examined)?
+            if found.rows.len() != 20 { fail Failure.WrongResult }
+            for j in 0..20 {
+                if found.rows[j][0] != .UInt(count - 1 - j) { fail Failure.WrongResult }
+            }
+        }
+    }
+    db.close()?
+}
+
+priv fn scale_updates(path: str, count: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.open(path)?
+    {
+        errdefer db.close_quiet()
+        let bytes: u64 = 0
+        let all = std.perf.now_ns()
+        for i in 0..100 {
+            let v = scale_note(i % 16, count + i)
+            bytes += v.props.len()
+            let batch = vein.Batch { vertices: [v] }
+            let before = std.perf.now_ns()
+            db.commit(batch)?
+            scale_sample("upsert", before, i)?
+        }
+        for id in 16..32 {
+            let before = std.perf.now_ns()
+            db.remove(id, .Restrict)?
+            scale_sample("delete", before, id)?
+        }
+        db.flush()?
+        scale_sample("updates", all, bytes)?
+        for id in 0..16 {
+            let stamp = if id < 4 { count + 96 + id } else { count + 80 + id }
+            if db.vertex(id)? != .Some(scale_note(id, stamp)) || db.vertex(id + 16)?.is_some() {
+                fail Failure.WrongResult
+            }
+        }
+    }
+    db.close()?
+}
+
+priv fn scale_pin(path: str, count: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.open(path)?
+    {
+        errdefer db.close_quiet()
+        db.name_snapshot("before")?
+        db.branch("proposal", "before")?
+        db.drop_reference("before")?
+        for i in 0..10 {
+            let edit = vein.Batch { vertices: [scale_note(0, count + i)] }
+            let before = std.perf.now_ns()
+            db.edit_branch("proposal", edit)?
+            scale_sample("branch_edit", before, i)?
+        }
+        let old = db.revision()?
+        db.commit(vein.Batch { vertices: [scale_note(0, count)] })?
+        let head = db.revision()?
+        let blocked = try {
+            db.retain_from(head)?
+            false
+        } catch {
+            vein.Error.Conflict => true
+            e => fail e
+        }
+        if !blocked { fail Failure.WrongResult }
+        for i in 0..10 {
+            let before = std.perf.now_ns()
+            let found = db.read("SELECT stamp FROM Note WHERE id=0 AS OF REVISION ?", [.UInt(old)], vein.QueryBudget {})?
+            scale_sample("as_of", before, found.stats.examined)?
+            if found.rows.len() != 1 || found.rows[0][0] != .UInt(0) { fail Failure.WrongResult }
+        }
+        if db.view("proposal")?.vertex(0) != .Some(scale_note(0, count + 9)) { fail Failure.WrongResult }
+        db.flush()?
+    }
+    db.close()?
+}
+
+priv fn scale_retain(path: str, count: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.open(path)?
+    {
+        errdefer db.close_quiet()
+        db.drop_reference("proposal")?
+        let head = db.revision()?
+        let start = std.perf.now_ns()
+        db.retain_from(head)?
+        db.flush()?
+        scale_sample("retain", start, head)?
+        if db.history_start()? != head || db.vertex(0)? != .Some(scale_note(0, count)) {
+            fail Failure.WrongResult
+        }
+    }
+    db.close()?
+}
+
+priv fn scale_restore(path: str, count: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.open(path)?
+    let saved = {
+        errdefer db.close_quiet()
+        db.backup()?
+    }
+    db.close()?
+    let start = std.perf.now_ns()
+    let fresh = vein.Database.restore("$path-copy", saved)?
+    {
+        errdefer fresh.close_quiet()
+        scale_sample("restore", start, saved.len())?
+        if fresh.verify()?.vertices != count || fresh.vertex(0)? != .Some(scale_note(0, count)) {
+            fail Failure.WrongResult
+        }
+    }
+    fresh.close()?
+}
+
+priv fn scale_vector(seed: u64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    let x = seed + 1
+    for _ in 0..384 {
+        x = (x * 48271) % 2147483647
+        v.push((x % 127).to_f64() - 63.0)
+    }
+    v
+}
+
+// Preserve the ordered five IDs for an independent cosine check in Python.
+priv fn scale_hits(index: vein.SearchIndex, label: str, query: vein.SearchQuery)
+    needs { std.sys.Stdio } fails { Failure, vein.Error, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let hits = index.search(query)?
+    let elapsed = std.perf.now_ns() - start
+    if hits.len() != 5 { fail Failure.WrongResult }
+    let code: u64 = 0
+    for hit in hits { code = code * 4096 + hit.id }
+    std.sys.Stdio.write_out("$label $elapsed $code\n")?
+}
+
+priv fn scale_vectors(path: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.create(path)?
+    {
+        errdefer db.close_quiet()
+        for batch in 0..32 {
+            let input = vein.Batch {}
+            for j in 0..128 {
+                let id = batch * 128 + j
+                let vector = std.json.encode(scale_vector(id))
+                input.vertices.push(vein.Vertex { id, kind: "Doc", props: "{\"vec\":$vector}" })
+            }
+            db.commit(input)?
+        }
+        db.flush()?
+        let begin = std.perf.now_ns()
+        let idx = db.search_index(vein.SearchOptions {
+            kind: "Doc", vector_field: "vec", dimensions: 384, storage: .Hnsw,
+        })?
+        scale_sample("hnsw_build", begin, idx.len())?
+        if idx.len() != 4096 { fail Failure.WrongResult }
+        let sparse: Vec<u64> = []
+        let dense: Vec<u64> = []
+        for id in 0..4096 {
+            if id % 64 == 0 { sparse.push(id) }
+            if id % 4 != 0 { dense.push(id) }
+        }
+        for i in 0..100 {
+            let q = vein.SearchQuery { vector: scale_vector(4096 + i % 10), limit: 5 }
+            scale_hits(idx, "exact", q)?
+            q.ef = 32
+            scale_hits(idx, "approx", q)?
+            q.ef = 0
+            q.ids = .Some(sparse.clone())
+            scale_hits(idx, "sparse", q)?
+            q.ids = .Some(dense.clone())
+            scale_hits(idx, "dense", q)?
+        }
+    }
+    db.close()?
+}
+
+priv fn scale_failure(e: kv.Error) -> kv.Error needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("scale kv.Error.$e")
+    e
+}
+
+pub fn scale() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 3 { fail Failure.Usage }
+    let path = args[1]
+    let n = std.num.parse_u64(args[2]) catch { _ => fail Failure.Usage }
+    if n < 100 || n > 10000000 { fail Failure.Usage }
+    let indexed = n <= 100000
+    try {
+        match args[0] {
+            "vectors" => scale_vectors(path)?,
+            "ingest" => scale_ingest(path, n, indexed)?,
+            "reads" => scale_reads(path, n, indexed)?,
+            "updates" => scale_updates(path, n)?,
+            "pin" => scale_pin(path, n)?,
+            "retain" => scale_retain(path, n)?,
+            "restore" => scale_restore(path, n)?,
+            _ => fail Failure.Usage,
+        }
+    } catch {
+        kv.Error.Corrupt => fail scale_failure(.Corrupt)
+        kv.Error.Io => fail scale_failure(.Io)
+        kv.Error.CommitUnknown => fail scale_failure(.CommitUnknown)
+        kv.Error.KeyOutOfOrder => fail scale_failure(.KeyOutOfOrder)
+        kv.Error.KeyTooLarge => fail scale_failure(.KeyTooLarge)
+        kv.Error.InvalidOption => fail scale_failure(.InvalidOption)
+        kv.Error.Locked => fail scale_failure(.Locked)
+        kv.Error.Poisoned => fail scale_failure(.Poisoned)
+        kv.Error.Exhausted => fail scale_failure(.Exhausted)
+        kv.Error.NotFound => fail scale_failure(.NotFound)
+        kv.Error.Usage => fail scale_failure(.Usage)
+        e => fail e
+    }
+    // Keep /proc available until the driver captures this phase's I/O and peak RSS.
+    std.sys.Stdio.write_out("done\n")?
+    let input = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut input)?
+}

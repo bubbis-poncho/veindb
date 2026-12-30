@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Install the wheel offline into an empty directory and run the SDK example."""
+from importlib.util import find_spec
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+root = Path(__file__).resolve().parents[1]
+if len(sys.argv) != 2:
+    raise SystemExit("usage: scripts/wheel-check LIBRARY")
+with tempfile.TemporaryDirectory() as work:
+    wheel = subprocess.check_output([root / "scripts/wheel", sys.argv[1], work], text=True).strip()
+    target = Path(work) / "installed"
+    if find_spec("pip"):
+        subprocess.run([sys.executable, "-m", "pip", "--isolated", "install", "--no-index",
+                        "--no-deps", "--no-compile", "--target", target, wheel], check=True, cwd=work)
+    else:
+        # Minimal CI images omit pip. This wheel has a single platlib root.
+        print("pip unavailable, checking unpacked wheel only", file=sys.stderr)
+        with zipfile.ZipFile(wheel) as archive:
+            archive.extractall(target)
+    # Disable site packages and inherited search paths. Require the bundled
+    # library even when scripts/abi-check configured LD_LIBRARY_PATH.
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    code = "import sys, runpy; sys.path.insert(0,sys.argv[1]); runpy.run_path(sys.argv[2],run_name='__main__')"
+    for example in ("recall.py", "proposal.py"):
+        subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code,
+                        target, root / "bindings/python" / example], cwd=work, env=env, check=True)

@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Exercise replay validation using a real smoke receipt from a built vein-pilot."""
+import copy
+import json
+from pathlib import Path
+import runpy
+import subprocess as sp
+import tempfile
+import unittest
+
+SCRIPTS = Path(__file__).resolve().parent
+REPORT = runpy.run_path(str(SCRIPTS / 'quality-report'))
+
+
+class QualityReport(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.path = Path(tmp.name) / 'smoke.jsonl'
+        sp.run([SCRIPTS / 'quality', 'smoke', cls.path], stdout=sp.DEVNULL, check=True)
+        cls.oracle = Path(tmp.name) / 'oracle'
+        sp.run(['c++', '-O3', '-std=c++17', SCRIPTS / 'cosine-reference.cpp', '-o', cls.oracle], check=True)
+        cls.rows = [json.loads(row) for row in cls.path.read_text().splitlines()]
+
+    def replay(self, rows, suite='smoke'):
+        self.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        _, groups = REPORT['read_receipt'](self.path, REPORT['SUITES'][suite])
+        return REPORT['verify'](groups, self.oracle)
+
+    def test_smoke_is_diagnostic_and_handles_original_driver(self):
+        for old in (True, False):
+            rows = copy.deepcopy(self.rows)
+            if old:
+                for summary in rows[2:-1]:
+                    summary.pop('paired_speedup')
+            result, qualified = self.replay(rows)
+            self.assertFalse(qualified)
+            self.assertEqual(len(result), 3)
+            for _, row in result:
+                self.assertEqual(row['paired_speedup'], row['speedup'])
+
+    def test_incomplete_or_extra(self):
+        for rows in (self.rows[:-1], self.rows + self.rows):
+            with self.assertRaises(ValueError):
+                self.replay(rows)
+        with self.assertRaises(ValueError):
+            self.replay(self.rows, 'gate')
+        rows = copy.deepcopy(self.rows)
+        rows[1]['samples'].pop()
+        with self.assertRaises(ValueError):
+            self.replay(rows)
+
+    def test_rejects_modified_samples(self):
+        for i in (0, 1):
+            rows = copy.deepcopy(self.rows)
+            samples = rows[1]['samples']
+            fields = samples[i].split(maxsplit=5)
+            fields[5] = json.dumps(json.loads(fields[5])[::-1])
+            samples[i] = ' '.join(fields)
+            with self.assertRaises(ValueError):
+                self.replay(rows)
+        rows = copy.deepcopy(self.rows)
+        rows[1]['samples'][1] = rows[1]['samples'][0]
+        with self.assertRaises(ValueError):
+            self.replay(rows)
+
+    def test_rejects_modified_summary_or_digest(self):
+        for position, field, value in ((1, 'reference_sha256', '0' * 64), (2, 'recall', 0.123),
+                                       (2, 'ann_p95_ns', 0), (3, 'speedup', -1), (4, 'paired_speedup', 0),
+                                       (-1, 'complete', False), (-1, 'qualified', True)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                rows = copy.deepcopy(self.rows)
+                rows[position][field] = value
+                self.replay(rows)
+
+
+if __name__ == '__main__':
+    unittest.main()

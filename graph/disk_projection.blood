@@ -17,7 +17,7 @@ priv struct DiskHeader {
 
 /// Detached, immutable adjacency for one relation and direction. An open
 /// projection has its own linear owner, independent of the source database.
-pub linear struct DiskProjection { priv raw: kv.KvDb, priv header: DiskHeader }
+pub linear struct DiskProjection { priv raw: StorageEngine, priv header: DiskHeader }
 
 pub fn DiskProjection.label(p: DiskProjection) -> str { p.header.label.clone() }
 pub fn DiskProjection.direction(p: DiskProjection) -> Direction { if p.header.incoming { .In } else { .Out } }
@@ -66,7 +66,7 @@ priv fn disk_marker(header: DiskHeader) -> std.bytes.Bytes {
     data
 }
 
-priv fn disk_read_header(mut raw: kv.KvDb) -> DiskHeader needs { std.sys.Fs } fails { Error, kv.Error } {
+priv fn disk_read_header(mut raw: StorageEngine) -> DiskHeader needs { std.sys.Fs } fails { Error, kv.Error } {
     let .Some(data) = raw.get(b"!")? else { fail Error.WrongFormat }
     if data.len() < 12 || !std.bytes.eq(data.view_of()[..4], b"EP01") { fail Error.WrongFormat }
     let end = data.len() - 8
@@ -85,7 +85,7 @@ priv fn disk_read_header(mut raw: kv.KvDb) -> DiskHeader needs { std.sys.Fs } fa
 pub fn DiskProjection.open(path: str) -> DiskProjection
     needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
     if !std.sys.Fs.exists(std.path.join(path, "CURRENT"))? { fail Error.MissingStore }
-    let raw = kv.KvDb.open_with(path, config())?
+    let raw = open_engine(path, config(), 32, false)?
     errdefer raw.close_quiet()
     let header = disk_read_header(mut raw)?
     DiskProjection { raw: move raw, header }

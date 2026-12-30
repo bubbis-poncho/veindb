@@ -41,14 +41,14 @@ priv fn record_change(mut db: Database, mut batch: kv.WriteBatch, move event: Ch
         let Image { catalog, vertices, edges } = move prior
         let first = Change { revision: 1, batch: Batch { vertices, edges }, schema: .Some(catalog) }
         stage_revision(mut batch, first)?
-        batch.put(b"!", b"vein/3")
+        batch.put(b"!", b"vein/4")
         last = 1
     }
     if last == std.u64.MAX { fail Error.TooLarge }
     event.revision = last + 1
     let token = std.bytes.Bytes.new()
     token.push_u64_be(event.revision)
-    if last == 0 { batch.put(b"!", b"vein/3") }
+    if last == 0 { batch.put(b"!", b"vein/4") }
     batch.put(b"S", token)
     stage_revision(mut batch, event)?
 }

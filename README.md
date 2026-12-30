@@ -145,6 +145,15 @@ run=$(mktemp -d)
 ./vein-pilot read "$run/sample/graph" 'EXPLAIN ANALYZE SELECT name FROM RepoFile WHERE id=1'
 ```
 
+### Preview a change before merging
+
+The [Python wheel](bindings/python/README.md) includes the native library.
+[Try a proposal](bindings/python/proposal.py) to edit facts and relationships,
+search the proposed state, inspect the diff and observe the merged rows.
+The same [session operations](bindings/WORKFLOWS.md) are available from C,
+C++17, Go and Rust. [Optional agent memory](docs/MEMORY.md) keeps the source
+and revision of each claim, including facts superseded by a later correction.
+
 ### Build the Shared Library (`libvein.so`) for C, C++, Python, Go & Rust
 
 ```sh
@@ -249,11 +258,12 @@ blood --frozen run web_explorer.main -- --db "$(mktemp -d)/atlas" --port 8080
 
 | Topic | Guide |
 |---|---|
-| Binary codec (`EV03`), typed scalars & schemas | [docs/CODEC.md](docs/CODEC.md) · [docs/catalog.md](docs/catalog.md) |
+| Binary codec (`EV04`, `EV03`), typed scalars & schemas | [docs/CODEC.md](docs/CODEC.md) · [docs/catalog.md](docs/catalog.md) |
 | MVCC, savepoints & 64 optimistic concurrent txns | [docs/transaction.md](docs/transaction.md) · [docs/WRITE-V2.md](docs/WRITE-V2.md) |
 | SQL, historical SQL (`AS OF`), Cypher `MATCH` & spill | [docs/query.md](docs/query.md) · [docs/relational.md](docs/relational.md) · [docs/pattern.md](docs/pattern.md) · [docs/SPILL.md](docs/SPILL.md) |
 | Live adjacency pages, reusable walks & disk projections | [docs/WALK-V2.md](docs/WALK-V2.md) · [docs/dynamic.md](docs/dynamic.md) · [docs/DISK.md](docs/DISK.md) |
 | BM25 postings, HNSW/adaptive vectors, R-tree & Hybrid SQL | [docs/POSTINGS.md](docs/POSTINGS.md) · [docs/SEARCH.md](docs/SEARCH.md) · [docs/FILTERS.md](docs/FILTERS.md) · [docs/HYBRID.md](docs/HYBRID.md) |
+| Storage budgets, scale benchmarks and optional agent memory | [docs/STORAGE.md](docs/STORAGE.md) · [docs/SCALE.md](docs/SCALE.md) · [docs/MEMORY.md](docs/MEMORY.md) |
 | Branches, bitemporal SQL, differential backups & retention | [docs/history.md](docs/history.md) · [docs/BRANCHES.md](docs/BRANCHES.md) · [docs/BITEMPORAL.md](docs/BITEMPORAL.md) |
 | Columnar analytics, `SUBSCRIBE`, `RowWatch` & self-tuning | [docs/COLUMNAR.md](docs/COLUMNAR.md) · [docs/LIVE_BOUND.md](docs/LIVE_BOUND.md) · [docs/WATCH.md](docs/WATCH.md) · [docs/advisor.md](docs/advisor.md) |
 | Fault simulation, WAL salvage, scrubbing & bounded copies | [docs/FAULTS.md](docs/FAULTS.md) · [docs/SALVAGE.md](docs/SALVAGE.md) · [docs/SCRUB.md](docs/SCRUB.md) · [docs/copy.md](docs/copy.md) |
@@ -266,9 +276,9 @@ blood --frozen run web_explorer.main -- --db "$(mktemp -d)/atlas" --port 8080
 VeinDB is experimental and built on pre-alpha Blood `0.0.28`. Know the sharp edges before using it:
 
 - **Single-process store ownership:** One application owns each directory on a trusted local filesystem. No network server, replication, or clustering (by design).
-- **Pre-1.0 disk format** — New stores use `vein/3` for indexed history and branch overlays. Rebuild `vein/2` data in a fresh directory. Preserve the original store with its matching binary until you verify the new one. See [history](docs/history.md).
+- **Pre-1.0 disk format** — New stores use `vein/4` for revision-stamped primary records and indexed history. Rebuild `vein/2` and `vein/3` data in a fresh directory. Preserve the original store with its matching binary until you verify the new one. See [history](docs/history.md).
 - **No encryption at rest yet:** `xxh64` protects against accidental corruption, not adversarial tampering. See [SECURITY.md](SECURITY.md).
-- **Bounded SQL & C ABI surface:** SQL covers 1 inner equi-`JOIN`, 1 `GROUP BY` key, rank windows, and uncorrelated `IN` subqueries. `libvein.so` currently targets Linux (`pthreads` for ABI v2 sessions) and exposes CRUD, transactions, optimistic concurrency, cursors, snapshots, and `SELECT`/`MATCH`/`EXPLAIN`; branches, hybrid SQL, and `SUBSCRIBE` are Blood-native today.
+- **Bounded SQL & C ABI surface:** SQL covers 1 inner equi-`JOIN`, 1 `GROUP BY` key, rank windows, and uncorrelated `IN` subqueries. `libvein.so` currently targets Linux (`pthreads` for ABI v2 sessions) and exposes CRUD, transactions, optimistic concurrency, cursors, snapshots, and [branch, hybrid, temporal, memory and subscription operations](bindings/WORKFLOWS.md).
 - **Hardware qualification:** [Fault tests](docs/FAULTS.md) cover simulated power cuts and process termination. Physical power-loss testing remains open.
 
 ---

@@ -136,11 +136,66 @@ test "EV02 fragments and primary rows survive a mixed-format reopen, scrub, roll
         assert owner.backup()? == prior
         assert owner.raw.get(vertex_key(8))? == .Some(encode_ev02(row)?)
         owner.commit(Batch { vertices: [row.clone()] })?
-        assert owner.raw.get(vertex_key(8))? == .Some(encode_vertex(row)?)
+        assert owner.raw.get(vertex_key(8))? == .Some(encode_at(row, 2)?)
         assert owner.verify()?.vertices == 2
         let restored = Database.restore(tmp.join("restored")?, prior)?
         defer restored.close_quiet()
         assert restored.vertex(8)? == .Some(row.clone()) && restored.backup()? == prior
-        assert restored.raw.get(vertex_key(8))? == .Some(encode_vertex(row)?)
+        assert restored.raw.get(vertex_key(8))? == .Some(encode_at(row, 1)?)
+    }
+}
+
+test "EV04 saves nine header bytes on canonical small vertices and widens at byte boundaries" {
+    let v = Vertex { kind: "Note", id: 9999999, props: r#"{"project":1,"stamp":9999999}"# }
+    let bytes = encode_at(v, 123)?
+    assert bytes.len() + 9 == encode_vertex(v)?.len()
+    assert decode_vertex(bytes, v.id)? == v && column_kind(bytes, v.id, "Note")?
+    assert vertex_field_json(bytes, v.id, "stamp")? == .Some("9999999")
+    assert vertex_origin(bytes)? == 123 && vertex_layout(bytes, v.id)?.kind == 15
+    let row = Vertex { kind: "K", id: std.u64.MAX }
+    let empty = encode_at(row, std.u64.MAX)?
+    assert empty.len() == 24 && decode_vertex(empty, row.id)? == row
+    for _i in 0..239 { row.name.push("x") }
+    let full = encode_at(row, 2)?
+    assert full.len() == 263 && full[12] == 129 && decode_vertex(full, row.id)? == row
+    row.name.push("x")
+    let wide = encode_at(row, 2)?
+    assert wide[12] == 0 && decode_vertex(wide, row.id)? == row
+    row.name = ""
+    for _i in 0..126 { row.kind.push("y") }
+    assert encode_at(row, 2)?[12] == 255
+    row.kind.push("y")
+    let large_kind = encode_at(row, 2)?
+    assert large_kind[12] == 0 && decode_vertex(large_kind, row.id)? == row
+    row.kind = "K"
+    row.props = r#" { "x" : 1 } "#
+    let formatted = encode_at(row, 2)?
+    assert formatted[12] == 0 && decode_vertex(formatted, row.id)? == row
+}
+
+test "EV04 validates compact header bounds even with a recomputed checksum" {
+    let v = Vertex { kind: "K", id: 12, props: r#"{"x":true}"# }
+    let data = encode_at(v, 4)?
+    let end = data.len() - 8
+    for at in 12..=18 {
+        let bytes = data.clone()
+        bytes[at] = if at == 12 { 128 } else { 255 }
+        bytes.put_u64_be(end, std.hash.xxh64(bytes.view_of()[..end], v.id))
+        // The kind byte is decoded only on a full read.
+        if at == 15 { assert (try decode_vertex(bytes, v.id)).is_err() }
+        else { assert (try vertex_field_json(bytes, v.id, "x")).is_err() }
+    }
+    for i in 0..data.len() {
+        assert (try decode_vertex(data.view_of()[..i], v.id)).is_err()
+    }
+}
+
+test "direct JSON reconstruction preserves unusual keys and signed magnitudes" {
+    let v = Vertex { kind: "K", id: 1,
+        props: r#"{"A_10":-0,"":0,"quote\"slash\\":-9223372036854775808,"雪":18446744073709551615,"line\nend":9}"# }
+    for rev in [0u64, 42u64] {
+        let bytes = encode_at(v, rev)?
+        let l = vertex_layout(bytes, v.id)?
+        assert l.props == l.end && decode_vertex(bytes, v.id)? == v
     }
 }

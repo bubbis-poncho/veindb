@@ -1,14 +1,25 @@
 ok: built vein_abi -> $WORK/libvein.so
 C ABI v1 checks passed
-C ABI small store RSS 3880 KiB before and 4016 KiB with 64 open point transactions
+C ABI small store RSS 4692 KiB before and 4828 KiB with 64 open point transactions
 C ABI v2 checks passed
+C workflow checks passed
 C++ ABI v1 checks passed
 C++ ABI v2 checks passed
+Processing ./veindb-0.1.0-py3-none-linux_x86_64.whl
+Installing collected packages: veindb
+Successfully installed veindb-0.1.0
+WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv
+2  Meet in Oslo  (invitation)
+3  Meet in Berlin  (correction)
+Preview [[1, 'Berlin', 'Sam', 0.6117053963110733]]
+Proposed edits {'vertices': [{'id': 1, 'kind': 'Note', 'name': 'Berlin', 'props': '{"body": "Workshop in Berlin", "owner": 12, "vector": [1, 0]}'}], 'edges': [{'src': 12, 'dst': 10, 'label': 'MemberOf', 'props': '{}'}], 'unlinks': [{'src': 11, 'dst': 10, 'label': 'MemberOf', 'props': '{}'}]}
+Published {'delta': [{'id': 1, 'before': ['Oslo'], 'after': ['Berlin']}], 'revision': 3}
+Branch search, conflict, retention, memory and five live modes passed
 Python ABI v1 checks passed
 Python ABI v2 transactions, cursor replay and concurrent snapshots passed
 Optimistic transactions passed four disjoint threaded commits, one write-skew conflict and close rollback
-ok  	github.com/bubbis-poncho/veindb/bindings/go	0.010s
+ok  	github.com/bubbis-poncho/veindb/bindings/go	0.048s
    Compiling veindb v0.1.0 ($WORK/rust)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.52s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.93s
 Rust ABI v1 checks passed
 Rust ABI v2 checks passed

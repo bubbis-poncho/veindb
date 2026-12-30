@@ -59,6 +59,7 @@ priv fn encode_ev02(v: Vertex) -> Vec<u8> fails { Error } {
 
 @derive(Copy)
 priv struct VertexLayout {
+    kind: u64 = 24,
     name: u64,
     directory: u64,
     count: u64,
@@ -68,10 +69,24 @@ priv struct VertexLayout {
 }
 
 priv fn vertex_layout(bytes: [u8], id: u64) -> VertexLayout fails { Error } {
-    if bytes.len() < 32 || !binary_vertex(bytes) { fail Error.Corrupt }
+    if bytes.len() < 24 || !binary_vertex(bytes) { fail Error.Corrupt }
     let end = bytes.len() - 8
-    if std.bytes.load_u64_be(bytes, 4) != id ||
-       std.bytes.load_u64_be(bytes, end) != std.hash.xxh64(bytes[0..end], 0) { fail Error.Corrupt }
+    let stamp = stamped_vertex(bytes)
+    let word = std.bytes.load_u64_be(bytes, 4)
+    if (if stamp { word == 0 } else { word != id }) ||
+       std.bytes.load_u64_be(bytes, end) != std.hash.xxh64(bytes[0..end], if stamp { id } else { 0 }) {
+        fail Error.Corrupt
+    }
+    if stamp && bytes[12] >= 128 {
+        let k = bytes[12].to_u64() - 128
+        let count = bytes[14].to_u64()
+        let directory = 15 + k + bytes[13].to_u64()
+        if k == 0 || end > 255 || directory + 4 * count > end || (count == 0 && directory != end) {
+            fail Error.Corrupt
+        }
+        return VertexLayout { kind: 15, name: 15 + k, directory, count, props: end, end, width: 1 }
+    }
+    if bytes.len() < 32 { fail Error.Corrupt }
     let k = std.bytes.load_u16_be(bytes, 12).to_u64()
     let n = std.bytes.load_u16_be(bytes, 14).to_u64()
     let size = std.bytes.load_u32_be(bytes, 16).to_u64()
@@ -94,7 +109,7 @@ priv fn vertex_layout(bytes: [u8], id: u64) -> VertexLayout fails { Error } {
 
 priv fn unpack_vertex(bytes: [u8], id: u64) -> Vertex fails { Error } {
     let v = vertex_layout(bytes, id)?
-    let kind = std.text.from_utf8_slice(bytes[24..v.name]) catch { _ => fail Error.Corrupt }
+    let kind = std.text.from_utf8_slice(bytes[v.kind..v.name]) catch { _ => fail Error.Corrupt }
     let name = std.text.from_utf8_slice(bytes[v.name..v.directory]) catch { _ => fail Error.Corrupt }
     let props = if v.width == 0 {
         std.text.from_utf8_slice(bytes[v.props..v.end]) catch { _ => fail Error.Corrupt }

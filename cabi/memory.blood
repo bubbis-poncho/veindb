@@ -1,0 +1,12 @@
+namespace vein_abi
+
+priv fn memory_call(mut db: vein.Database, write: bool, input: [u8]) -> str
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    if input.len() > 1048576 { fail vein.Error.TooLarge }
+    if write {
+        let memory = std.json.decode<vein.Memory>(text(input)?) catch { _ => fail vein.Error.InvalidRecord }
+        return std.json.encode(db.remember(memory)?)
+    }
+    let query = std.json.decode<vein.MemoryQuery>(text(input)?) catch { _ => fail vein.Error.InvalidRecord }
+    std.json.encode(db.recall(query)?)
+}

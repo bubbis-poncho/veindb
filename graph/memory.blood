@@ -1,0 +1,271 @@
+namespace vein
+
+/// An immutable claim. The stream ID is a separate, database-wide vertex
+/// identity reserved for the head of this collection of memories.
+@derive(std.Json)
+pub struct Memory {
+    pub stream: u64,
+    pub id: u64,
+    pub key: str,
+    pub body: str,
+    pub source: str,
+    pub valid_from: u64,
+    pub valid_to: u64 = std.u64.MAX,
+    pub vector: Vec<f64> = [],
+    pub context: u64 = 0,
+    pub supersedes: Vec<u64> = [],
+    pub long_term: bool = false,
+}
+
+@derive(std.Json)
+pub struct MemoryQuery {
+    pub stream: u64,
+    pub at: u64,
+    pub revision: u64 = 0,
+    pub text: str = "",
+    pub vector: Vec<f64> = [],
+    pub text_weight: f64 = 0.5,
+    pub context: u64 = 0,
+    pub decay: u64 = 0,
+    pub limit: u64 = 10,
+    pub max_examined: u64 = 4096,
+    pub max_bytes: u64 = 16777216,
+}
+
+@derive(std.Json)
+pub struct MemoryHit {
+    pub id: u64,
+    pub key: str,
+    pub body: str,
+    pub source: str,
+    pub revision: u64,
+    pub valid_from: u64,
+    pub valid_to: u64,
+    pub long_term: bool,
+    pub context: u64,
+    pub supersedes: Vec<u64>,
+    pub disputed: bool,
+    pub lexical: f64,
+    pub cosine: f64,
+    pub recency: f64,
+    pub score: f64,
+}
+
+@derive(std.Json)
+pub struct MemoryReport {
+    pub revision: u64,
+    pub examined: u64 = 0,
+    pub bytes: u64 = 0,
+    pub hits: Vec<MemoryHit> = [],
+}
+
+priv const MEMORY_ROWS: u64 = 65536
+priv const MEMORY_BYTES: u64 = 67108864
+
+@derive(Copy, std.Json)
+priv struct MemoryStream {
+    newest: u64 = 0,
+    dimensions: u64 = 0,
+    count: u64 = 0,
+    bytes: u64 = 0,
+}
+
+// Include expired and superseded claims in exactly the same accounting as
+// recall. The updated counters and immutable claim publish in one commit.
+priv fn append_memory_head(mut head: MemoryStream, id: u64, bytes: u64) fails { Error } {
+    if head.count >= MEMORY_ROWS || bytes > MEMORY_BYTES - head.bytes { fail Error.TooLarge }
+    head.count += 1
+    head.bytes += bytes
+    head.newest = id
+}
+
+@derive(std.Json)
+priv struct MemoryRecord { value: Memory, previous: u64, revision: u64 }
+
+priv fn memory_head(row: Option<Vertex>) -> MemoryStream fails { Error } {
+    let .Some(v) = row else { return MemoryStream {} }
+    if v.kind != "VeinMemoryStream" { fail Error.Conflict }
+    let head = std.json.decode<MemoryStream>(v.props) catch { _ => fail Error.Corrupt }
+    if head.newest == 0 || head.count == 0 || head.count > MEMORY_ROWS ||
+        head.bytes == 0 || head.bytes > MEMORY_BYTES { fail Error.Corrupt }
+    head
+}
+
+priv fn memory_record(v: Vertex) -> MemoryRecord fails { Error } {
+    if v.kind != "VeinMemory" { fail Error.Conflict }
+    let record = std.json.decode<MemoryRecord>(v.props) catch { _ => fail Error.Corrupt }
+    if record.value.id != v.id || record.revision == 0 { fail Error.Corrupt }
+    record
+}
+
+/// Commit one episode or consolidation with all its provenance edges.
+/// Existing facts stay addressable for historical reads and source tracing.
+pub fn Database.remember(mut db: Database, memory: Memory) -> u64
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.clash = .None
+    if memory.stream == 0 || memory.id == 0 || memory.stream == memory.id ||
+        memory.context == memory.id || memory.key.trim().is_empty() || memory.body.trim().is_empty() ||
+        memory.source.trim().is_empty() || memory.valid_from >= memory.valid_to {
+        fail Error.InvalidRecord
+    }
+    if memory.vector.len() > 16384 || memory.supersedes.len() > 1024 { fail Error.TooLarge }
+    if db.vertex(memory.id)?.is_some() { fail Error.Duplicate }
+    let head = memory_head(db.vertex(memory.stream)?)?
+    if !memory.vector.is_empty() {
+        let _ = unit_vector(memory.vector)?
+        if head.dimensions != 0 && head.dimensions != memory.vector.len() { fail Error.InvalidRecord }
+        head.dimensions = memory.vector.len()
+    }
+    let changes = Batch {}
+    if memory.context != 0 {
+        if db.vertex(memory.context)?.is_none() { fail Error.MissingVertex }
+        changes.edges.push(Edge { src: memory.id, label: "MemoryContext", dst: memory.context })
+    }
+    let targets: Set<u64> = Set.new()
+    for id in memory.supersedes {
+        if !targets.insert(id) { fail Error.Duplicate }
+        let .Some(v) = db.vertex(id)? else { fail Error.MissingVertex }
+        let prior = memory_record(v)?
+        if prior.value.stream != memory.stream || prior.value.key != memory.key { fail Error.Conflict }
+        changes.edges.push(Edge { src: memory.id, label: "Supersedes", dst: id })
+    }
+    let current = db.revision()?
+    if current == std.u64.MAX { fail Error.TooLarge }
+    let record = MemoryRecord { value: memory.clone(), previous: head.newest, revision: current + 1 }
+    let props = std.json.encode(record)
+    if props.len() > 1048576 { fail Error.TooLarge }
+    append_memory_head(mut head, memory.id, props.len())?
+    changes.vertices.push(Vertex { id: memory.id, kind: "VeinMemory", props })
+    changes.vertices.push(Vertex { id: memory.stream, kind: "VeinMemoryStream", props: std.json.encode(head) })
+    db.commit(changes)?
+    record.revision
+}
+
+// Restrict postings to requested terms. Corpus size and document lengths
+// still describe every eligible memory, preserving normal BM25 weights.
+priv fn memory_words(records: Vec<MemoryRecord>, text: str) -> Map<u64, f64> fails { Error } {
+    if text.is_empty() { return Map.new() }
+    let folded = folded_text(text)?
+    let wanted = term_counts(folded)
+    let inv = Inverted {}
+    let docs: Vec<SearchDoc> = []
+    for row in records {
+        let terms = term_counts(folded_text(row.value.body)?)
+        let doc = SearchDoc { id: row.value.id }
+        for word in terms.keys_view() {
+            let count = terms.lookup(word) ?? 0
+            doc.tokens += count
+            if wanted.contains(word) { add_term(mut inv, word, docs.len(), count) }
+        }
+        inv.tokens += doc.tokens
+        inv.docs += 1
+        docs.push(move doc)
+    }
+    bm25(inv, docs, folded, Set.new(), false)
+}
+
+@derive(Copy)
+priv struct MemoryRank {
+    slot: u64,
+    lexical: f64,
+    cosine: f64,
+    recency: f64,
+    score: f64,
+}
+
+priv fn memory_rank(rows: Vec<MemoryRecord>, q: MemoryQuery, unit: Vec<f64>, mut report: MemoryReport)
+    fails { Error } {
+    let words = memory_words(rows, q.text)?
+    let first: Map<str, u64> = Map.new()
+    let disputed: Set<str> = Set.new()
+    let ranked: Vec<MemoryRank> = []
+    for i in 0..rows.len() {
+        let m: view Memory = rows[i].value
+        if first.lookup(m.key) is .Some(j) {
+            if rows[j].value.body != m.body { let _ = disputed.insert(m.key.clone()) }
+        } else { first.insert(m.key.clone(), i) }
+        let lexical = words.lookup(i) ?? 0.0
+        let score = lexical / (1.0 + lexical)
+        let has_vector = !unit.is_empty() && !m.vector.is_empty()
+        if lexical == 0.0 && !has_vector { continue }
+        let similarity: f64 = 0.0
+        if has_vector {
+            if m.vector.len() != unit.len() { fail Error.Corrupt }
+            let node = VectorNode { slot: i, full: unit_vector(m.vector)? }
+            similarity = cosine(node, unit)
+        }
+        if !unit.is_empty() {
+            let weight = if q.text.is_empty() { 0.0 } else { q.text_weight }
+            let semantic = if has_vector { (similarity + 1.0) / 2.0 } else { 0.0 }
+            if (weight == 0.0 && !has_vector) || (weight == 1.0 && lexical == 0.0) { continue }
+            score = weight * score + (1.0 - weight) * semantic
+        }
+        let recency = if q.decay == 0 || m.long_term { 1.0 }
+            else { 1.0 / (1.0 + (q.at - m.valid_from).to_f64() / q.decay.to_f64()) }
+        ranked.push(MemoryRank { slot: i, lexical, cosine: similarity, recency, score: score * recency })
+    }
+    ranked.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater }
+        else { number_order(rows[a.slot].value.id, rows[b.slot].value.id) }
+    }
+    for hit in ranked {
+        if report.hits.len() == q.limit { break }
+        let m: view Memory = rows[hit.slot].value
+        report.hits.push(MemoryHit {
+            id: m.id, key: m.key.clone(), body: m.body.clone(), source: m.source.clone(),
+            revision: rows[hit.slot].revision, valid_from: m.valid_from, valid_to: m.valid_to,
+            context: m.context, supersedes: m.supersedes.clone(), long_term: m.long_term,
+            disputed: disputed.contains(m.key), lexical: hit.lexical, cosine: hit.cosine,
+            recency: hit.recency, score: hit.score,
+        })
+    }
+}
+
+/// A stream at a retained revision is a finite newest-first chain. All
+/// visible replacements apply before filtering by graph, text or vector.
+pub fn Database.recall(mut db: Database, query: MemoryQuery) -> MemoryReport
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if query.stream == 0 || (query.vector.is_empty() && query.text.trim().is_empty()) {
+        fail Error.InvalidRecord
+    }
+    if query.limit == 0 || query.max_examined == 0 || query.max_bytes == 0 ||
+        query.max_examined > MEMORY_ROWS || query.max_bytes > MEMORY_BYTES ||
+        !query.text_weight.is_finite() || query.text_weight < 0.0 || query.text_weight > 1.0 {
+        fail Error.InvalidLimit
+    }
+    if query.text.len() > 65536 || query.vector.len() > 16384 { fail Error.TooLarge }
+    let unit: Vec<f64> = if query.vector.is_empty() { [] } else { unit_vector(query.vector)? }
+    let revision = if query.revision == 0 { db.revision()? } else { query.revision }
+    let head = memory_head(db.vertex_as_of(query.stream, revision)?)?
+    if head.count > query.max_examined || head.bytes > query.max_bytes { fail Error.TooLarge }
+    if !unit.is_empty() && head.dimensions != 0 && head.dimensions != unit.len() {
+        fail Error.InvalidRecord
+    }
+    let report = MemoryReport { revision }
+    let rows: Vec<MemoryRecord> = []
+    let replaced: Set<u64> = Set.new()
+    let id = head.newest
+    let ceiling = revision
+    while id != 0 {
+        if report.examined == query.max_examined { fail Error.TooLarge }
+        let .Some(v) = db.vertex_as_of(id, revision)? else { fail Error.Corrupt }
+        if v.props.len() > query.max_bytes - report.bytes { fail Error.TooLarge }
+        report.examined += 1
+        report.bytes += v.props.len()
+        let record = memory_record(v)?
+        if record.value.stream != query.stream || record.revision > ceiling { fail Error.Corrupt }
+        ceiling = record.revision - 1
+        id = record.previous
+        if query.at < record.value.valid_from || query.at >= record.value.valid_to { continue }
+        for old in record.value.supersedes { let _ = replaced.insert(old) }
+        if replaced.contains(record.value.id) { continue }
+        if query.context != 0 &&
+            db.edge_as_of(record.value.id, "MemoryContext", query.context, revision)?.is_none() {
+            continue
+        }
+        rows.push(move record)
+    }
+    if report.examined != head.count || report.bytes != head.bytes { fail Error.Corrupt }
+    memory_rank(rows, query, unit, mut report)?
+    report
+}

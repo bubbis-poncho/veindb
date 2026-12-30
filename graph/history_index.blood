@@ -17,8 +17,8 @@ priv fn deletion_key(id: u64) -> std.bytes.Bytes {
     key
 }
 
-// Materialize each value independently so even a large checkpoint needs
-// only one record read. Empty values are tombstones, never legal payloads.
+// Only schema versions, tombstones and deletion fences always need R keys.
+// Live values are already independently seekable under V and O.
 priv fn revision_entries(event: Change, keys_only: bool) -> Vec<kv.Entry> fails { Error } {
     let entries: Vec<kv.Entry> = []
     let rev = event.revision
@@ -26,19 +26,9 @@ priv fn revision_entries(event: Change, keys_only: bool) -> Vec<kv.Entry> fails 
         let value: Vec<u8> = if keys_only { [] } else { std.bytes.of_str(std.json.encode(c)) }
         entries.push(kv.Entry { key: revision_key(b"C", rev), value })
     }
-    for v in event.batch.vertices {
-        let value: Vec<u8> = if keys_only { [] } else { encode_vertex(v)? }
-        entries.push(kv.Entry { key: revision_key(vertex_key(v.id), rev), value })
-    }
     for id in event.deleted_ids() {
         entries.push(kv.Entry { key: revision_key(vertex_key(id), rev), value: [] })
-        // A vertex may be recreated. Preserve the deletion boundary so
-        // earlier edges cannot reappear when an endpoint comes back.
         entries.push(kv.Entry { key: revision_key(deletion_key(id), rev), value: [] })
-    }
-    for e in event.batch.edges {
-        let value: Vec<u8> = if keys_only { [] } else { std.bytes.of_str(e.props) }
-        entries.push(kv.Entry { key: revision_key(edge_key(e, .Out)?, rev), value })
     }
     for e in event.batch.unlinks {
         entries.push(kv.Entry { key: revision_key(edge_key(e, .Out)?, rev), value: [] })
@@ -51,13 +41,42 @@ priv fn stage_revision(mut batch: kv.WriteBatch, event: Change) fails { Error } 
     for item in revision_entries(event, false)? { batch.put(item.key, item.value) }
 }
 
-priv fn verify_revision(mut db: Database, event: Change, mut page: ScrubPage, budget: ScrubBudget)
+priv fn witness(mut db: Database, key: [u8], rev: u64, floor: u64,
+    mut page: ScrubPage, budget: ScrubBudget) -> Vec<u8>
     needs { std.sys.Fs } fails { Error, kv.Error } {
-    for entry in revision_entries(event, false)? {
+    scrub_probe(mut page, budget)?
+    if db.raw.get(key)? is .Some(data) {
+        let origin = if key[0] == 'V' { vertex_origin(data)? } else { edge_origin(data)? }
+        let visible = std.num.max(origin, floor)
+        if visible == rev { return data }
+        if visible < rev { fail Error.Corrupt }
+    }
+    scrub_probe(mut page, budget)?
+    let .Some(data) = db.raw.get(revision_key(key, rev))? else { fail Error.Corrupt }
+    let origin = if key[0] == 'V' { vertex_origin(data)? } else { edge_origin(data)? }
+    if std.num.max(origin, floor) != rev { fail Error.Corrupt }
+    data
+}
+
+priv fn verify_revision(mut db: Database, event: Change, floor: u64, mut page: ScrubPage, budget: ScrubBudget)
+    -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    let entries = revision_entries(event, false)?
+    for entry in entries {
         scrub_probe(mut page, budget)?
         let .Some(stored) = db.raw.get(entry.key)? else { fail Error.Corrupt }
         if stored != entry.value { fail Error.Corrupt }
     }
+    for v in event.batch.vertices {
+        let bytes = witness(mut db, vertex_key(v.id), event.revision, floor, mut page, budget)?
+        if decode_vertex(bytes, v.id)? != v { fail Error.Corrupt }
+        verify_vertex_encoding(bytes, v)?
+    }
+    for e in event.batch.edges {
+        let key = edge_key(e, .Out)?
+        let bytes = witness(mut db, key, event.revision, floor, mut page, budget)?
+        if decode_edge(key, bytes)? != e { fail Error.Corrupt }
+    }
+    entries.len() + event.batch.vertices.len() + event.batch.edges.len()
 }
 
 priv fn check_revision(mut db: Database, revision: u64) needs { std.sys.Fs } fails { Error, kv.Error } {
@@ -85,6 +104,11 @@ priv fn version_at(db: Database, identity: [u8], revision: u64) -> Option<kv.Ent
 pub fn Database.vertex_as_of(mut db: Database, id: u64, revision: u64) -> Option<Vertex>
     needs { std.sys.Fs } fails { Error, kv.Error } {
     check_revision(mut db, revision)?
+    if db.raw.get(vertex_key(id))? is .Some(data) {
+        if vertex_origin(data)? <= revision { return .Some(decode_vertex(data, id)?) }
+        // Validate the stamp even when it would divert this read into R.
+        let _ = vertex_layout(data, id)?
+    }
     let .Some(item) = version_at(db, vertex_key(id), revision)? else { return .None }
     if item.value.is_empty() { return .None }
     .Some(decode_vertex(item.value, id)?)
@@ -107,6 +131,9 @@ pub fn Database.edge_as_of(mut db: Database, src: u64, label: str, dst: u64, rev
     check_revision(mut db, revision)?
     let edge = Edge { src, dst, label: label.clone() }
     let key = edge_key(edge, .Out)?
+    if db.raw.get(key)? is .Some(data) {
+        if edge_origin(data)? <= revision { return .Some(decode_edge(key, data)?) }
+    }
     let .Some(item) = version_at(db, key, revision)? else { return .None }
     if item.value.is_empty() { return .None }
     let stamp = std.bytes.load_u64_be(item.key, item.key.len() - 8)

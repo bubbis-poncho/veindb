@@ -1,0 +1,8 @@
+limit=64 inherited_soft=20000 inherited_hard=20000 reserved=16
+reopens=1000 mapped=500 ordinary=500 peak_owned=30 leaked=0
+limit=128 inherited_soft=20000 inherited_hard=20000 reserved=16
+reopens=1000 mapped=500 ordinary=500 peak_owned=30 leaked=0
+limit=256 inherited_soft=20000 inherited_hard=20000 reserved=16
+reopens=1000 mapped=500 ordinary=500 peak_owned=30 leaked=0
+limit=1024 inherited_soft=20000 inherited_hard=20000 reserved=16
+reopens=1000 mapped=500 ordinary=500 peak_owned=30 leaked=0

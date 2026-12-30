@@ -2,7 +2,7 @@
 
 ## Pre-Alpha Trust Boundary
 
-VeinDB is built on pre-alpha [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). New stores use the `vein/3` logical format. The reader rejects `vein/2` stores because they lack indexed history. The underlying `kv` table format changes independently. Preserve older directories and rebuild from source data in a fresh directory.
+VeinDB is built on pre-alpha [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). New stores use the `vein/4` logical format. The reader rejects `vein/2` and `vein/3` stores because they lack revision-stamped primary records. The underlying `kv` table format changes independently. Preserve older directories and rebuild from source data in a fresh directory.
 
 Please understand the current security boundaries before deploying VeinDB:
 

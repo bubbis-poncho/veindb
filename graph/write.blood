@@ -21,10 +21,11 @@ priv fn endpoint(mut db: Database, known: Set<u64>, id: u64)
 }
 
 priv fn stage_edge(mut db: Database, mut batch: kv.WriteBatch, mut touched: Set<Vec<u8>>,
-    known: Set<u64>, edge: Edge, remove: bool)
+    known: Set<u64>, edge: Edge, remove: bool, revision: u64, floor: u64)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let out = edge_key(edge, .Out)?
     let back = edge_key(edge, .In)?
+    if db.raw.get(out)? is .Some(prior) { displace_edge(mut batch, out, prior, floor)? }
     if remove {
         batch.delete(out)
         batch.delete(back)
@@ -32,7 +33,7 @@ priv fn stage_edge(mut db: Database, mut batch: kv.WriteBatch, mut touched: Set<
         endpoint(mut db, known, edge.src)?
         endpoint(mut db, known, edge.dst)?
         if !valid_props(edge.props) { fail Error.InvalidRecord }
-        batch.put(out, edge.props)
+        if revision != 0 { batch.put(out, encode_edge_at(edge, revision)) }
         batch.put(back, b"")
     }
     if !touched.insert(std.bytes.Bytes.into_vec(move out)) { fail Error.Duplicate }
@@ -56,7 +57,12 @@ priv fn publish(mut db: Database, changes: Batch, fresh: bool, c: Catalog, merge
         check_catalog(c)?
         if c.version > 0 { batch.put(b"C", std.json.encode(c)) }
     }
-    stage_changes(mut db, mut batch, changes, [], c, fresh)?
+    let head = db.revision()?
+    if head == std.u64.MAX { fail Error.TooLarge }
+    let revision: u64 = if !saved.events.is_empty() { 0 }
+        else if !fresh && head == 0 { 2 } else { head + 1 }
+    let floor = if changes.edges.is_empty() && changes.unlinks.is_empty() { 1 } else { db.history_start()? }
+    stage_changes(mut db, mut batch, changes, [], c, fresh, revision, floor)?
     if !merged.is_empty() { erase_reference(mut db, mut batch, merged)? }
     if !saved.events.is_empty() {
         stage_archive(mut batch, saved)?
@@ -71,41 +77,44 @@ priv fn publish(mut db: Database, changes: Batch, fresh: bool, c: Catalog, merge
 
 // Stage the final records, derived keys and links. Callers add the journal.
 priv fn stage_changes(mut db: Database, mut batch: kv.WriteBatch, changes: Batch, gone: Vec<Vertex>,
-    c: Catalog, fresh: bool) needs { std.sys.Fs } fails { Error, kv.Error } {
+    c: Catalog, fresh: bool, revision: u64, floor: u64)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
     let known: Set<u64> = Set.new()
     let touched: Set<Vec<u8>> = Set.new()
+    let minimum = std.u64.MAX
     for v in changes.vertices {
+        minimum = std.num.min(minimum, v.id)
         if !valid_vertex(v) {
             fail Error.InvalidRecord
         }
         if !known.insert(v.id) { fail Error.Duplicate }
-        batch.put(vertex_key(v.id), encode_vertex(v)?)
+        if revision != 0 { batch.put(vertex_key(v.id), encode_at(v, revision)?) }
     }
     // A deleted row releases its keys to the rest of the batch. It cannot pass
     // as an endpoint below: branch_ids has refused edges that name it.
     for v in gone { let _ = known.insert(v.id) }
-    stage_indexes(mut db, mut batch, c, changes.vertices, gone, known, fresh)?
-    stage_names(mut db, mut batch, changes.vertices, gone, known, fresh)?
+    stage_derived(mut db, mut batch, c, changes.vertices, gone, known, fresh, minimum)?
     for e in changes.edges {
-        stage_edge(mut db, mut batch, mut touched, known, e, false)?
+        stage_edge(mut db, mut batch, mut touched, known, e, false, revision, floor)?
     }
     for e in changes.unlinks {
-        stage_edge(mut db, mut batch, mut touched, known, e, true)?
+        stage_edge(mut db, mut batch, mut touched, known, e, true, revision, floor)?
     }
 }
 
 pub fn Database.edge(mut db: Database, src: u64, label: str, dst: u64) -> Option<Edge>
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let row = Edge { src, dst, label: label.clone() }
-    let .Some(value) = db.raw.get(edge_key(row, .Out)?)? else { return .None }
-    row.props = std.text.from_utf8(value) catch { _ => fail Error.Corrupt }
-    .Some(row)
+    let key = edge_key(row, .Out)?
+    let .Some(value) = db.raw.get(key)? else { return .None }
+    .Some(decode_edge(key, value)?)
 }
 
 /// Replace a file and its complete outgoing edge set for one label in one commit.
 /// Other labels and edges pointing into this vertex are preserved.
 pub fn Database.replace_outgoing(mut db: Database, vertex: Vertex, label: str, edges: Vec<Edge>)
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.clash = .None
     let prefix = relation(label, .Out)?
     prefix.push_u64_be(vertex.id)
     let keep: Set<u64> = Set.new()
@@ -128,8 +137,9 @@ pub enum Delete { Restrict, Cascade }
 /// label. Only incident keys enter the batch. A self-loop is removed once.
 pub fn Database.remove(mut db: Database, id: u64, mode: Delete)
     needs { std.sys.Fs } fails { Error, kv.Error } {
-    let .Some(v) = db.vertex(id)? else { fail Error.MissingVertex }
     let batch = kv.WriteBatch.new()
+    let floor = db.history_start()?
+    let .Some(v) = displace_vertex(mut db, mut batch, id, floor)? else { fail Error.MissingVertex }
     let catalog = db.catalog()?
     let removed: Map<str, Corpus> = Map.new()
     for ix in catalog.indexes {
@@ -139,7 +149,7 @@ pub fn Database.remove(mut db: Database, id: u64, mode: Delete)
     batch.delete(vertex_key(id))
     if !v.name.is_empty() { batch.delete(name_key(v.kind, v.name)?) }
     let fault: Option<Error> = .None
-    let _ = db.raw.scan_prefix_each_while(b"O", { k, _ =>
+    let _ = db.raw.scan_prefix_each_while(b"O", { k, data =>
         let size = k.len()
         if size < 20 || std.bytes.load_u16_be(k, 1).to_u64() + 19 != size {
             fault = .Some(.Corrupt)
@@ -154,6 +164,7 @@ pub fn Database.remove(mut db: Database, id: u64, mode: Delete)
                     back.push_bytes(k[1..size - 16])
                     back.push_u64_be(dst)
                     back.push_u64_be(src)
+                    if (try displace_edge(mut batch, k, data, floor)).is_err() { fault = .Some(.Corrupt) }
                     batch.delete(k)
                     batch.delete(back)
                 }
@@ -177,17 +188,22 @@ pub fn Database.commit_with(mut db: Database, changes: Batch, deletes: Vec<u64>,
     let order = deletes.clone()
     order.sort()
     let ids = branch_ids(order, changes)?
+    let head = db.revision()?
+    if head == std.u64.MAX { fail Error.TooLarge }
+    // The first write to a legacy store also publishes its checkpoint as 1.
+    let revision: u64 = if head == 0 { 2 } else { head + 1 }
+    let floor = db.history_start()?
+    let batch = kv.WriteBatch.new()
     let gone: Vec<Vertex> = []
     for id in order {
-        let .Some(v) = db.vertex(id)? else { fail Error.MissingVertex }
+        let .Some(v) = displace_vertex(mut db, mut batch, id, floor)? else { fail Error.MissingVertex }
+        batch.delete(vertex_key(id))
         gone.push(v)
     }
     let final = changes.clone()
     stage_cascade(mut db, mut final, ids, mode)?
     let catalog = db.catalog()?
-    let batch = kv.WriteBatch.new()
-    for id in order { batch.delete(vertex_key(id)) }
-    stage_changes(mut db, mut batch, final, gone, catalog, false)?
+    stage_changes(mut db, mut batch, final, gone, catalog, false, revision, floor)?
     record_change(mut db, mut batch, Change { batch: final, merge_deletes: .Some(order) })?
     publish_batch(mut db, batch)?
 }

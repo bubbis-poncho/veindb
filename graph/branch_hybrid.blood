@@ -1,0 +1,199 @@
+namespace vein
+
+// A branch can advance without publishing a revision. The KV write sequence
+// covers reference edits, name reuse and writes on main. Never use a branch
+// projection to satisfy a live search, even if the revisions happen to match.
+priv struct BranchProjection {
+    name: str,
+    sequence: u64,
+    image: Historical,
+    index: SearchIndex,
+    bytes: u64,
+}
+
+/// A single view retained for repeated searches. Changing owners, references,
+/// search options, or the KV sequence invalidates the entire entry.
+pub struct BranchSearchCache {
+    pub max_bytes: u64 = 67108864,
+    priv entries: Vec<BranchProjection> = [],
+    priv stats: SearchCacheStats = SearchCacheStats {},
+}
+
+pub fn BranchSearchCache.new(max_bytes: u64) -> BranchSearchCache { BranchSearchCache { max_bytes } }
+
+pub fn BranchSearchCache.stats(cache: BranchSearchCache) -> SearchCacheStats { cache.stats }
+
+pub fn BranchSearchCache.clear(mut cache: BranchSearchCache) {
+    if cache.entries.is_empty() { return }
+    cache.entries.clear()
+    cache.stats.evictions += 1
+    cache.stats.retained_bytes = 0
+}
+
+priv fn branch_projection(mut db: Database, name: str, options: SearchOptions, budget: QueryBudget)
+    -> BranchProjection needs { std.sys.Fs } fails { Error, kv.Error } {
+    if options.storage != .Flat || options.kind.is_empty() ||
+        (options.text_field.is_empty() && options.vector_field.is_empty()) ||
+        options.vector_field.is_empty() != (options.dimensions == 0) { fail Error.InvalidRecord }
+    let image = db.view(name)?
+    if image.rows.len() > budget.max_examined || image.links.len() > budget.max_examined - image.rows.len() {
+        fail Error.TooLarge
+    }
+    let index = SearchIndex { instance: db.instance, generation: image.revision, options: options.clone() }
+    let bytes = std.json.encode(image.catalog).len()
+    for id in image.rows.keys_view() {
+        let .Some(v) = image.rows.get_view(id) else { fail Error.Corrupt }
+        bytes += 96 + v.kind.len() + v.name.len() + v.props.len()
+        if bytes > budget.max_bytes { fail Error.TooLarge }
+        if v.kind == options.kind { add_search_document(mut index, id, encode_vertex(v)?)? }
+        if search_weight(index) > budget.max_bytes - bytes { fail Error.TooLarge }
+    }
+    bytes += search_weight(index)
+    image.links.for_each { key, edge => bytes += 96 + key.len() + edge.label.len() + edge.props.len() }
+    if bytes > budget.max_bytes { fail Error.TooLarge }
+    BranchProjection { name: name.clone(), sequence: db.raw.stats().next_seq, image, index, bytes }
+}
+
+priv fn prepare_branch_search(mut db: Database, mut cache: BranchSearchCache, name: str,
+    options: SearchOptions, budget: QueryBudget) needs { std.sys.Fs } fails { Error, kv.Error } {
+    if cache.entries.get_view(0) is .Some(entry) {
+        if entry.name == name && entry.sequence == db.raw.stats().next_seq &&
+            entry.index.instance == db.instance && entry.index.options == options {
+            if entry.bytes > budget.max_bytes ||
+                entry.image.rows.len() + entry.image.links.len() > budget.max_examined { fail Error.TooLarge }
+            cache.stats.hits += 1
+            return
+        }
+        cache.clear()
+    }
+    let entry = branch_projection(mut db, name, options, budget)?
+    cache.stats.builds += 1
+    cache.stats.retained_bytes = entry.bytes
+    cache.entries.push(move entry)
+}
+
+// Only membership matters for a hybrid join. Traverse before applying target
+// predicates so a path through an unrelated vertex kind remains reachable.
+priv fn branch_related(h: Historical, query: HybridQuery, mut work: HybridWork)
+    -> Set<u64> fails { Error } {
+    let ids: Set<u64> = Set.new()
+    let .Some(n) = query.neighborhood else { return ids }
+    let seen: Set<u64> = Set.new()
+    let walk = Walk {}
+    for id in n.roots {
+        if !h.rows.contains(id) { fail Error.MissingVertex }
+        enqueue_neighbor(mut walk, mut seen, id, 0, h.rows.len())
+    }
+    if n.hops > 0 {
+        let adjacent: Map<u64, Vec<u64>> = Map.new()
+        h.links.for_each { _, edge =>
+            if edge.label == n.label {
+                let src = if n.direction == .Out { edge.src } else { edge.dst }
+                let dst = if n.direction == .Out { edge.dst } else { edge.src }
+                let links = adjacent.remove(src) ?? []
+                links.push(dst)
+                adjacent.insert(src, move links)
+            }
+        }
+        let at: u64 = 0
+        while at < walk.rows.len() {
+            let row = walk.rows[at]
+            if row.depth == n.hops { break }
+            if adjacent.get_view(row.id) is .Some(next) {
+                for dst in next { enqueue_neighbor(mut walk, mut seen, dst, row.depth + 1, h.rows.len()) }
+            }
+            at += 1
+        }
+    }
+    if walk.truncated { fail Error.Corrupt }
+    work.graph_visited = walk.rows.len()
+    for row in walk.rows {
+        let .Some(v) = h.rows.get_view(row.id) else { fail Error.Corrupt }
+        if !n.target_kind.is_empty() && n.target_kind != v.kind { continue }
+        let matches = true
+        for p in n.predicates {
+            if !satisfies(sql_field(v, p.field)?, p) { matches = false }
+        }
+        if matches { let _ = ids.insert(v.id) }
+    }
+    work.related_ids = ids.len()
+    ids
+}
+
+priv fn search_proposal(entry: BranchProjection, query: HybridQuery, plan: HybridPlan,
+    budget: QueryBudget) -> HybridResult fails { Error } {
+    let work = HybridWork { scalar_examined: entry.image.rows.len(), input_ids: entry.index.docs.len() }
+    let related = branch_related(entry.image, query, mut work)?
+    let selected: Set<u64> = Set.new()
+    if query.ranking.ids is .Some(ids) {
+        for id in ids {
+            if entry.index.by_id.contains(id) { let _ = selected.insert(id) }
+        }
+    }
+    let eligible: Vec<u64> = []
+    for doc in entry.index.docs {
+        if query.ranking.ids.is_some() && !selected.contains(doc.id) { continue }
+        let .Some(v) = entry.image.rows.get_view(doc.id) else { fail Error.Corrupt }
+        work.document_checks += 1
+        if !qualify_id(v, query, related)? { continue }
+        if eligible.len() == budget.max_buffered_rows { fail Error.TooLarge }
+        eligible.push(doc.id)
+    }
+    let ranking = hybrid_ranking(query)
+    let scores: Map<u64, f64> = Map.new()
+    if !ranking.text.is_empty() && !eligible.is_empty() {
+        scores = restricted_lexical(entry.index, ranking, eligible)?
+    }
+    work.lexical_matches = scores.len()
+    let hits = hybrid_rank(entry.index, ranking, plan, eligible, scores, mut work)
+    let result = HybridResult { start: .Records, candidates: eligible.len(), revision: plan.revision, rows: [], work }
+    for hit in hits {
+        let .Some(document) = entry.image.vertex(hit.id) else { fail Error.Corrupt }
+        let target: Option<Vertex> = .None
+        if query.neighborhood is .Some(n) {
+            let .UInt(id) = sql_field(document, n.foreign_key)? else { fail Error.Corrupt }
+            target = entry.image.vertex(id)
+            if target.is_none() { fail Error.Corrupt }
+        }
+        result.rows.push(Ranked { hit, document, related: target })
+    }
+    result
+}
+
+pub fn Database.cached_branch_hybrid(mut db: Database, mut cache: BranchSearchCache, name: str,
+    options: SearchOptions, query: HybridQuery, budget: QueryBudget)
+    -> HybridResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    prepare_branch_search(mut db, mut cache, name, options, budget)?
+    defer { if cache.stats.retained_bytes > cache.max_bytes { cache.clear() } }
+    let plan = hybrid_template(cache.entries[0].index, query, budget)?
+    search_proposal(cache.entries[0], query, plan, budget)?
+}
+
+/// Exact text, vector and graph search over one named snapshot or branch.
+pub fn Database.branch_hybrid(mut db: Database, name: str, options: SearchOptions, query: HybridQuery,
+    budget: QueryBudget) -> HybridResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    let cache = BranchSearchCache {}
+    db.cached_branch_hybrid(mut cache, name, options, query, budget)?
+}
+
+pub fn Database.cached_branch_hybrid_sql(mut db: Database, mut cache: BranchSearchCache, name: str,
+    options: SearchOptions, stmt: HybridSql, args: HybridArgs, budget: QueryBudget)
+    -> HybridRows needs { std.sys.Fs } fails { Error, kv.Error } {
+    if stmt.text_field != options.text_field || stmt.vector_field != options.vector_field {
+        fail Error.InvalidRecord
+    }
+    let query = hybrid_bind(stmt, args)?
+    prepare_branch_search(mut db, mut cache, name, options, budget)?
+    defer { if cache.stats.retained_bytes > cache.max_bytes { cache.clear() } }
+    let plan = hybrid_template(cache.entries[0].index, query, budget)?
+    plan.estimate = cache.entries[0].index.docs.len()
+    if stmt.explain && !stmt.analyze { return hybrid_explanation(plan, HybridWork {}, false, .Records, 0, 0) }
+    let result = search_proposal(cache.entries[0], query, plan, budget)?
+    hybrid_project(stmt, plan, result, budget)?
+}
+
+pub fn Database.branch_hybrid_sql(mut db: Database, name: str, options: SearchOptions, stmt: HybridSql,
+    args: HybridArgs, budget: QueryBudget) -> HybridRows needs { std.sys.Fs } fails { Error, kv.Error } {
+    let cache = BranchSearchCache {}
+    db.cached_branch_hybrid_sql(mut cache, name, options, stmt, args, budget)?
+}

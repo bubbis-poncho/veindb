@@ -43,3 +43,73 @@ test "packed HNSW recall against exhaustive uncompressed top five" {
         assert matches >= 90
     }
 }
+
+priv fn verify_recall_phase(mut db: Database, mut cache: SearchCache, stored: bool)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let source = db.search_index(SearchOptions { kind: "Sample", vector_field: "v", dimensions: 8 })?
+    let matches: u64 = 0
+    for seed in 512..532 {
+        let q = SearchQuery { vector: fixture_vector(seed), limit: 10 }
+        let expected = source.search(q)?
+        q.ef = 64
+        let actual = db.cached_search(mut cache, q)?
+        if actual.len() != 10 || expected.len() != 10 { fail Error.Corrupt }
+        for hit in actual {
+            if !source.by_id.contains(hit.id) { fail Error.Corrupt }
+            for target in expected {
+                if hit.id == target.id { matches += 1 }
+            }
+        }
+    }
+    let stats = cache.entries[0].hnsw_stats()
+    if stats.reachable != stats.indexed || stats.indexed == 0 || stats.links == 0 ||
+       stats.estimated_bytes != cache.stats().retained_bytes || matches < 198 { fail Error.Corrupt }
+    let count: u64 = 0
+    for frequency in stats.base_degrees { count += frequency }
+    if count != stats.indexed || stats.base_degrees[0] != 0 { fail Error.Corrupt }
+    if stored {
+        if stats.recent != 0 || stats.retired != 0 { fail Error.Corrupt }
+    } else if stats.recent != 3 || stats.retired != 3 { fail Error.Corrupt }
+}
+
+test "raw HNSW top-ten quality and connectivity survive replacements, deletion and cache reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-recall-refresh")?
+        defer tmp.close_quiet()
+        let path = tmp.join("source")?
+        let policy = SearchCachePolicy { topology_dir: tmp.path().clone(), max_pending: 8 }
+        let cache = SearchCache.new("samples", .Hnsw, policy)
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            let batch = Batch {}
+            for id in 0..256 {
+                let v = std.json.encode(fixture_vector(id))
+                batch.vertices.push(Vertex { id, kind: "Sample", props: "{\"v\":$v}" })
+            }
+            db.commit(batch)?
+            let options = SearchOptions { kind: "Sample", vector_field: "v", dimensions: 8 }
+            db.migrate(Catalog { version: 1, indexes: [Index.search("samples", options)] })?
+            verify_recall_phase(mut db, mut cache, true)?
+            db.remove(17, .Restrict)?
+            let edits = Batch {}
+            for id in [1u64, 21u64, 256u64] {
+                let v = std.json.encode(fixture_vector(1000 + id))
+                edits.vertices.push(Vertex { id, kind: "Sample", props: "{\"v\":$v}" })
+            }
+            db.commit(edits)?
+            verify_recall_phase(mut db, mut cache, false)?
+            assert cache.stats().refreshes == 1
+            cache.clear()
+            // The sidecar still describes the first generation. Rebuild once
+            // from authoritative fragments before testing a matching reopen.
+            verify_recall_phase(mut db, mut cache, true)?
+            assert cache.stats().topology_builds == 2
+        }
+        db.close()?
+        let fresh = Database.open(path)?
+        defer fresh.close_quiet()
+        verify_recall_phase(mut fresh, mut cache, true)?
+        assert cache.stats().topology_hits == 1
+    }
+}

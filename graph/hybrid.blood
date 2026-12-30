@@ -125,12 +125,9 @@ pub struct HybridWork {
     pub qualified: u64 = 0,
 }
 
-// The compiler and runner use the same validated plan. Probing scalar indexes
-// is bounded. Planning does not traverse the graph or score any documents.
-priv fn hybrid_plan(mut db: Database, index: SearchIndex, query: HybridQuery, budget: QueryBudget)
-    -> HybridPlan needs { std.sys.Fs } fails { Error, kv.Error } {
-    let revision = db.revision()?
-    if db.instance != index.instance || revision != index.generation { fail Error.Conflict }
+// A detached view and the live planner validate identical query shapes.
+priv fn hybrid_template(index: SearchIndex, query: HybridQuery, budget: QueryBudget)
+    -> HybridPlan fails { Error } {
     let ranking = query.ranking
     if index.words_only && ranking.mode != .Words { fail Error.InvalidRecord }
     let text = !ranking.text.is_empty()
@@ -156,13 +153,26 @@ priv fn hybrid_plan(mut db: Database, index: SearchIndex, query: HybridQuery, bu
         direct = n.foreign_key == "id"
     }
     let source = Query { kind: query.kind.clone(), predicates: query.predicates.clone(), columns: ["id"] }
-    let path = db.explain(source)?
-    let plan = HybridPlan {
-        source, path, start: .Records, estimate: std.u64.MAX, revision, direct,
+    HybridPlan {
+        source, path: AccessPath { plan: .Scan }, start: .Records, estimate: std.u64.MAX,
+        revision: index.generation, direct,
         lexical: if text { text_cost(index, ranking)? } else { 0 },
         vectors: index.graph.nodes.len() - index.graph.retired,
         unit: if vector { unit_vector(ranking.vector)? } else { [] },
     }
+}
+
+// The compiler and runner use the same validated plan. Probing scalar indexes
+// is bounded. Planning does not traverse the graph or score any documents.
+priv fn hybrid_plan(mut db: Database, index: SearchIndex, query: HybridQuery, budget: QueryBudget)
+    -> HybridPlan needs { std.sys.Fs } fails { Error, kv.Error } {
+    let revision = db.revision()?
+    if db.instance != index.instance || revision != index.generation { fail Error.Conflict }
+    let plan = hybrid_template(index, query, budget)?
+    plan.path = db.explain(plan.source)?
+    let ranking = query.ranking
+    let text = !ranking.text.is_empty()
+    let vector = !ranking.vector.is_empty()
     if ranking.ids is .Some(ids) && ids.is_empty() {
         plan.start = .Ids
         plan.estimate = 0
@@ -208,7 +218,7 @@ priv fn hybrid_plan(mut db: Database, index: SearchIndex, query: HybridQuery, bu
     // A zero-hop direct join is bounded by the root count. For other direct
     // joins the exact neighborhood size becomes available during execution.
     if query.neighborhood is .Some(n) {
-        if direct && n.hops == 0 && n.roots.len() < plan.estimate {
+        if plan.direct && n.hops == 0 && n.roots.len() < plan.estimate {
             plan.start = .Graph
             plan.estimate = n.roots.len()
             plan.capped = false
@@ -322,9 +332,7 @@ priv fn hybrid_rank(index: SearchIndex, ranking: SearchQuery, plan: HybridPlan, 
     hits
 }
 
-priv fn run_hybrid(mut db: Database, index: SearchIndex, query: HybridQuery, plan: HybridPlan,
-    budget: QueryBudget, mut work: HybridWork) -> HybridResult needs { std.sys.Fs } fails { Error, kv.Error } {
-    let result = HybridResult { start: plan.start, candidates: index.docs.len(), rows: [], revision: plan.revision }
+priv fn hybrid_ranking(query: HybridQuery) -> SearchQuery {
     let ranking = query.ranking.clone()
     // A stricter inclusive lower bound supersedes a weaker strict bound.
     // Equal bounds retain the strict comparison.
@@ -332,6 +340,13 @@ priv fn run_hybrid(mut db: Database, index: SearchIndex, query: HybridQuery, pla
         ranking.min_cosine = query.min_cosine
         ranking.strict_cosine = false
     }
+    ranking
+}
+
+priv fn run_hybrid(mut db: Database, index: SearchIndex, query: HybridQuery, plan: HybridPlan,
+    budget: QueryBudget, mut work: HybridWork) -> HybridResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    let result = HybridResult { start: plan.start, candidates: index.docs.len(), rows: [], revision: plan.revision }
+    let ranking = hybrid_ranking(query)
     let hits: Vec<SearchHit> = []
     if !query.predicates.is_empty() || query.neighborhood.is_some() || ranking.ids.is_some() {
         let scores: Map<u64, f64> = Map.new()

@@ -17,6 +17,14 @@ type Session struct {
 	id C.uint64_t
 }
 
+func (s *Store) ConnectWith(options []byte) (*Session, error) {
+	id := C.vein_v2_open_with(ptr(s.path), size(s.path), ptr(options), size(options))
+	if err := status(id); err != nil {
+		return nil, err
+	}
+	return &Session{id: C.uint64_t(id)}, nil
+}
+
 func (s *Store) Connect() (*Session, error) {
 	id := C.vein_v2_open(ptr(s.path), size(s.path))
 	if err := status(id); err != nil {
@@ -119,4 +127,74 @@ func (s *Session) OptimisticCommit(token uint64) error {
 }
 func (s *Session) OptimisticRollback(token uint64) error {
 	return s.optimisticCommand(C.VEIN_TX_ROLLBACK, token, nil)
+}
+
+// Workflow operations return UTF-8 JSON, including scalar revision replies.
+// Keep watch tokens with their owning writer and call Unwatch when finished.
+func (s *Session) Head() ([]byte, error) {
+	return s.read(C.VEIN_HEAD, 0, nil, nil)
+}
+func (s *Session) NameSnapshot(name string) ([]byte, error) {
+	return s.read(C.VEIN_NAME_SNAPSHOT, 0, []byte(name), nil)
+}
+func (s *Session) Branch(name, from string) ([]byte, error) {
+	return s.read(C.VEIN_BRANCH, 0, []byte(name), []byte(from))
+}
+func (s *Session) EditBranch(name string, delta []byte, cascade bool) ([]byte, error) {
+	var mode uint64
+	if cascade {
+		mode = 1
+	}
+	return s.read(C.VEIN_EDIT_BRANCH, mode, []byte(name), delta)
+}
+func (s *Session) Diff(name string) ([]byte, error) {
+	return s.read(C.VEIN_DIFF, 0, []byte(name), nil)
+}
+func (s *Session) Compare(name string) ([]byte, error) {
+	return s.read(C.VEIN_COMPARE, 0, []byte(name), nil)
+}
+func (s *Session) Merge(name string) ([]byte, error) {
+	return s.read(C.VEIN_MERGE, 0, []byte(name), nil)
+}
+func (s *Session) Discard(name string) ([]byte, error) {
+	return s.read(C.VEIN_DISCARD, 0, []byte(name), nil)
+}
+func (s *Session) Hybrid(request, values []byte) ([]byte, error) {
+	return s.read(C.VEIN_HYBRID, 0, request, values)
+}
+func (s *Session) Changes(after, count uint64) ([]byte, error) {
+	return s.read(C.VEIN_CHANGES, after, strconv.AppendUint(nil, count, 10), nil)
+}
+func (s *Session) Watch(request, args []byte) ([]byte, error) {
+	return s.read(C.VEIN_WATCH, 0, request, args)
+}
+func (s *Session) Poll(token, count uint64) ([]byte, error) {
+	return s.read(C.VEIN_POLL, token, strconv.AppendUint(nil, count, 10), nil)
+}
+func (s *Session) Unwatch(token uint64) ([]byte, error) {
+	return s.read(C.VEIN_UNWATCH, token, nil, nil)
+}
+func (s *Session) Remember(memory []byte) ([]byte, error) {
+	return s.read(C.VEIN_REMEMBER, 0, memory, nil)
+}
+func (s *Session) Recall(query []byte) ([]byte, error) {
+	return s.read(C.VEIN_RECALL, 0, query, nil)
+}
+func (s *Session) RetainFrom(revision uint64) ([]byte, error) {
+	return s.read(C.VEIN_RETAIN, revision, nil, nil)
+}
+func (s *Session) StorageStats() ([]byte, error) {
+	return s.read(C.VEIN_STORAGE_STATS, 0, nil, nil)
+}
+func (s *Session) Maintain() ([]byte, error) {
+	return s.read(C.VEIN_MAINTAIN, 0, nil, nil)
+}
+func (s *Session) AppendGroups(request []byte) ([]byte, error) {
+	return s.read(C.VEIN_APPEND_GROUPS, 0, request, nil)
+}
+func (s *Session) VectorSearch(request []byte) ([]byte, error) {
+	return s.read(C.VEIN_VECTOR_SEARCH, 0, request, nil)
+}
+func (s *Session) AsOf(id, revision uint64) ([]byte, error) {
+	return s.read(C.VEIN_AS_OF, revision, strconv.AppendUint(nil, id, 10), nil)
 }

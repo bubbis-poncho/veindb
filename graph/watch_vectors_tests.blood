@@ -63,3 +63,31 @@ test "live vector budgets charge future IDs and fail atomically on excess scores
         assert stale.is_none() && w.hits()[0].id == 1 && w.revision() == 3
     }
 }
+
+test "direct vector watches use sparse probes and skip unchanged vector dependencies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("direct-vectors")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(search_fixture())?
+        let options = search_config(.Packed)
+        let q = SearchQuery { vector: [1.0,0.0], limit: 2 }
+        let limited: Option<VectorWatch> = try db.watch_vector_field(options, q, QueryBudget { max_examined: 2 })
+        assert limited.is_none()
+        let direct = db.watch_vector_field(options, q, QueryBudget {})?
+        let idx = db.search_index(options)?
+        let prior = db.watch_vectors(idx, q, QueryBudget {})?
+        for i in 0..2 {
+            assert direct.hits()[i].id == prior.hits()[i].id && direct.hits()[i].score == prior.hits()[i].score
+        }
+        q.ids = .Some([2,4])
+        let watch = db.watch_vector_field(options, q, QueryBudget { max_examined: 2 })?
+        db.commit(Batch { vertices: [Vertex { id: 2, kind: "Doc", props: r#"{"vec":[1,0],"note":"new"}"# }] })?
+        let unchanged = db.poll_vectors(mut watch, 1)?
+        assert unchanged.cosines == 0 && unchanged.changed.is_empty() && watch.revision() == db.revision()?
+        db.commit(Batch { vertices: [Vertex { id: 2, kind: "Doc", props: r#"{"vec":[-1,0]}"# }] })?
+        let changed = db.poll_vectors(mut watch, 1)?
+        assert changed.cosines == 1 && watch.hits()[0].id == 4
+    }
+}

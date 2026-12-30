@@ -39,9 +39,9 @@ priv fn capacity(path: str) needs { std.sys.Fs, std.sys.Stdio }
             pages += 1
         }
         let totals = cursor.counts()
-        // Each live row has one version, plus the initial catalog version,
+        // Each live row contains its version, plus the initial catalog version,
         // 513 journal events, the store header and the sequence number.
-        if totals.vertices != count || totals.edges != 0 || cursor.keys() != 2 * count + 516 {
+        if totals.vertices != count || totals.edges != 0 || cursor.keys() != count + 516 {
             fail Failure.WrongResult
         }
         std.sys.Stdio.write_out("scrub_pages=$pages scrub_keys=${cursor.keys()} max_page_bytes=$peak\n")?

@@ -136,7 +136,7 @@ priv fn column_kind(bytes: [u8], id: u64, kind: str) -> bool fails { Error } {
         return decode_vertex(bytes, id)?.kind == kind
     }
     let layout = vertex_layout(bytes, id)?
-    std.bytes.eq(bytes[24..layout.name], kind)
+    std.bytes.eq(bytes[layout.kind..layout.name], kind)
 }
 
 priv fn consume_int(mut stats: ColumnStats, mut page: ColumnBatch, query: ColumnQuery,

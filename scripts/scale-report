@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Check the evidence from scripts/scale and print a compact Markdown table."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import runpy
+
+scale = runpy.run_path(str(Path(__file__).with_name("scale")))
+REVISIONS = (scale["BASE"], scale["HEAD"])
+SAMPLES = {
+    "vectors": dict(hnsw_build=1, exact=100, approx=100, dense=100, sparse=100),
+    "ingest": dict(ingest=1),
+    "reads": dict(reopen=100, first_point=100, warm_point=100, count_scan=1, latest=10),
+    "updates": dict(upsert=100, delete=16, updates=1),
+    "pin": dict(branch_edit=10, as_of=10),
+    "retain": dict(retain=1),
+    "restore": dict(restore=1),
+}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def verify(records):
+    meta, first, second, *data, last = records
+    require(last == {"complete": True}, "incomplete run")
+    require((first["rev"], second["rev"]) == REVISIONS, "unexpected layout pair")
+    require(meta["seed"] == 7919 and meta["blood"].startswith("blood 0.0.27 "), "wrong fixture or compiler")
+    require(meta["rows"] and all(100 <= n <= 10000000 for n in meta["rows"]), "invalid fixture counts")
+    require(meta["nofile_initial"][1] == meta["nofile_effective"][1], "file descriptor hard limit changed")
+    expected = list(scale["top_five"]())
+    rows = iter(data)
+    pairs = {}
+
+    def check(rev, fixture, n, phase):
+        item = next(rows, None)
+        label = f"{rev[:7]} {fixture} {n} {phase}"
+        require(item and (item["rev"], item["rows"], item["phase"]) == (rev, n, phase), label)
+        require(item.get("fixture", "notes") == fixture, label)
+        require(item["peak_rss_kib"] > 0 and item["store_bytes"] > 0 and item["write_bytes"] >= 0, label)
+        answers, samples = item["answers"], item["samples_ns"]
+        if phase == "ingest":
+            require([p["rows"] for p in item["progress"]] == list(range(250000, n + 1, 250000)), label)
+            require(all(p["open_fds"] > 0 and p["free_bytes"] > 0 for p in item["progress"]), label)
+        counts = SAMPLES[phase].copy()
+        if phase == "reads":
+            if n > 100000:
+                counts["latest"] = 1
+            require(answers["count_scan"] == [n], label)
+            require(answers["first_point"] == answers["warm_point"] ==
+                    [(i * 7919) % n if i % 5 == 0 else i % 32 for i in range(100)], label)
+            examined = 20 if n <= 100000 and rev == scale["HEAD"] else n
+            require(answers["latest"] == [examined] * counts["latest"], label)
+        if phase == "vectors":
+            require(item["dimensions"] == 384 and answers["hnsw_build"] == [4096], label)
+            require(item["recall_at_5"] == scale["recall"](item, expected), label)
+        if phase == "updates":
+            require(answers["upsert"] == list(range(100)) and answers["delete"] == list(range(16, 32)), label)
+        if phase == "pin":
+            require(answers["branch_edit"] == list(range(10)), label)
+        if phase == "restore":
+            require(answers["restore"][0] > 0, label)
+        if phase in ("ingest", "updates"):
+            ops = n if phase == "ingest" else 116
+            require(answers[phase] == [item["logical_props_bytes"]], label)
+            require(item["ops_per_second"] == round(ops * 1e9 / samples[phase][0], 2), label)
+            require(item["written_per_props_byte"] == round(item["write_bytes"] / answers[phase][0], 4), label)
+        require(set(answers) == set(samples) == set(counts) == set(item["timings"]), label)
+        for key, size in counts.items():
+            durations = samples[key]
+            require(len(answers[key]) == len(durations) == size and min(durations) > 0, f"{label} {key}")
+            require(item["timings"][key] == dict(n=size, **scale["distribution"](durations)), f"{label} {key}")
+        comparable = {k: v for k, v in answers.items() if k not in ("latest", "as_of", "restore", "approx")}
+        digest = hashlib.sha256(json.dumps(comparable, sort_keys=True).encode()).hexdigest()
+        require(item["result_sha256"] == digest, f"{label} checksum")
+        pair = pairs.setdefault((fixture, n, phase), [])
+        if pair:
+            require(pair[-1]["result_sha256"] == digest, f"{label} results differ across layouts")
+        pair.append(item)
+        return item
+
+    for rev in REVISIONS:
+        check(rev, "notes", 4096, "vectors")
+    for rev in REVISIONS:
+        check(rev, "history", 4096, "ingest")
+        pin = check(rev, "history", 4096, "pin")
+        retained = check(rev, "history", 4096, "retain")
+        require(retained["reclaimed_bytes"] == pin["store_bytes"] - retained["store_bytes"], "retention delta")
+        check(rev, "history", 4096, "restore")
+    for n in meta["rows"]:
+        for rev in REVISIONS:
+            for phase in ("ingest", "reads", "updates"):
+                require(check(rev, "notes", n, phase)["indexed"] == (n <= 100000), "wrong index mode")
+    require(next(rows, None) is None, "unexpected extra observations")
+    return pairs
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("samples", type=Path)
+    args = parser.parse_args()
+    pairs = verify([json.loads(line) for line in args.samples.read_text().splitlines()])
+    print("| Fixture | Rows | Metric | vein/2 | vein/3 |")
+    print("|---|---:|---|---:|---:|")
+    for (name, n, phase), pair in pairs.items():
+        fixture = "vectors" if phase == "vectors" else name
+        if pair[0]["progress"]:
+            fds = [max(p["open_fds"] for p in r["progress"]) for r in pair]
+            print(f"| {fixture} | {n:,} | {phase} maximum sampled open descriptors | {fds[0]} | {fds[1]} |")
+        for key in ("ops_per_second", "written_per_props_byte", "store_bytes", "recall_at_5", "reclaimed_bytes",
+                    "peak_rss_kib", "write_bytes"):
+            if key in pair[0] and (key != "store_bytes" or phase == "ingest"):
+                print(f"| {fixture} | {n:,} | {phase} {key} | {pair[0][key]:,} | {pair[1][key]:,} |")
+        for key, times in pair[0]["timings"].items():
+            quantiles = ["p50_ns", "p95_ns", "p99_ns"] if times["n"] > 1 else ["p50_ns"]
+            values = [" / ".join(f"{r['timings'][key][q]:,}" for q in quantiles) for r in pair]
+            label = "p50 / p95 / p99" if len(quantiles) > 1 else "single"
+            print(f"| {fixture} | {n:,} | {key} {label} ns | {values[0]} | {values[1]} |")
+
+
+if __name__ == "__main__":
+    main()

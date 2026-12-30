@@ -1,7 +1,13 @@
 namespace vein
 
+// The primary key already supplies the ID. Bind it to the checksum and
+// reuse its eight bytes in the header for the retained revision.
+priv fn stamped_vertex(bytes: [u8]) -> bool {
+    bytes.len() >= 4 && std.bytes.eq(bytes[..4], b"EV04")
+}
+
 priv fn native_vertex(bytes: [u8]) -> bool {
-    bytes.len() >= 4 && std.bytes.eq(bytes[..4], b"EV03")
+    stamped_vertex(bytes) || (bytes.len() >= 4 && std.bytes.eq(bytes[..4], b"EV03"))
 }
 
 priv fn binary_vertex(bytes: [u8]) -> bool {
@@ -10,7 +16,8 @@ priv fn binary_vertex(bytes: [u8]) -> bool {
 
 priv fn verify_vertex_encoding(bytes: [u8], v: Vertex) fails { Error } {
     if !binary_vertex(bytes) { return }
-    let canonical = if native_vertex(bytes) { encode_vertex(v)? } else { encode_ev02(v)? }
+    let canonical = if stamped_vertex(bytes) { encode_at(v, vertex_origin(bytes)?)? }
+        else if native_vertex(bytes) { encode_vertex(v)? } else { encode_ev02(v)? }
     if !std.bytes.eq(bytes, canonical) { fail Error.Corrupt }
 }
 
@@ -53,6 +60,10 @@ priv fn compact_load(data: [u8], pos: u64, width: u64) -> u64 {
 // EV03 stores the segments in source order. The sorted directory holds
 // one compact offset per key. Noncanonical gaps never include value bodies.
 priv fn encode_vertex(v: Vertex) -> Vec<u8> fails { Error } {
+    encode_at(v, 0)?
+}
+
+priv fn encode_at(v: Vertex, revision: u64) -> Vec<u8> fails { Error } {
     if v.kind.is_empty() || v.kind.len() > 1024 || v.name.len() > 8192 { fail .InvalidRecord }
     let props: view str = v.props
     if props.len() > std.u32.MAX.to_u64() { fail .TooLarge }
@@ -91,17 +102,30 @@ priv fn encode_vertex(v: Vertex) -> Vec<u8> fails { Error } {
         gaps.push_str(props[pos..])
     }
     let n = fields.len()
+    // Valid wide kind lengths never use the high bit. Small EV04 records
+    // use it to imply a one-byte directory and canonical JSON punctuation.
+    let small = revision != 0 && !custom && v.kind.len() <= 127 && content - 9 + 3 * n <= 255
+    if small {
+        base -= 9
+        content -= 9
+    }
     let width: u64 = if content + 3 * n <= 255 { 1 } else if content + 6 * n <= 65535 { 2 } else { 4 }
     let flags: u64 = if width == 1 { 0 } else if width == 2 { 1073741824 } else { 2147483648 }
     let total = content + 3 * width * n + gaps.len() + 8
     if n > 1073741823 || total > std.u32.MAX.to_u64() { fail .TooLarge }
     let out = std.bytes.Bytes.with_capacity(total)
-    out.push_str("EV03")
-    out.push_u64_be(v.id)
-    out.push_u16_be(v.kind.len().to_u16())
-    out.push_u16_be(v.name.len().to_u16())
-    out.push_u32_be(gaps.len().to_u32())
-    out.push_u32_be((flags + n).to_u32())
+    out.push_str(if revision == 0 { "EV03" } else { "EV04" })
+    out.push_u64_be(if revision == 0 { v.id } else { revision })
+    if small {
+        out.push_byte((128 + v.kind.len()).to_u8())
+        out.push_byte(v.name.len().to_u8())
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_u16_be(v.kind.len().to_u16())
+        out.push_u16_be(v.name.len().to_u16())
+        out.push_u32_be(gaps.len().to_u32())
+        out.push_u32_be((flags + n).to_u32())
+    }
     out.push_str(v.kind)
     out.push_str(v.name)
     let at = base + width * n
@@ -121,7 +145,7 @@ priv fn encode_vertex(v: Vertex) -> Vec<u8> fails { Error } {
         out.push_bytes(field.body)
     }
     out.push_bytes(gaps)
-    let sum = std.hash.xxh64(out, 0)
+    let sum = std.hash.xxh64(out, if revision == 0 { 0 } else { v.id })
     out.push_u64_be(sum)
     out.into_vec()
 }
@@ -168,7 +192,24 @@ priv fn native_object(bytes: [u8], layout: VertexLayout) -> str fails { Error } 
         let span = native_span(bytes, layout, pos)?
         if layout.props == layout.end {
             let key = std.text.from_utf8_slice(bytes[span.key..span.tag]) catch { _ => fail Error.Corrupt }
-            out.push(native_gap(key, i))
+            // Emit simple keys directly into the result. Unusual spelling
+            // and escaping still go through the standard JSON encoder.
+            out.push(if i == 0 { "{" } else { "," })
+            let simple = for j in 0..key.len() {
+                let b = key.byte(j)
+                if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+                    (b >= '0' && b <= '9') || b == '_') {
+                    break false
+                }
+            } else { true }
+            if simple {
+                out.push("\"")
+                out.push(key)
+                out.push("\":")
+            } else {
+                out.push(std.json.encode(key))
+                out.push(":")
+            }
         } else {
             if gap + 4 > layout.end { fail .Corrupt }
             let size = std.bytes.load_u32_be(bytes, gap).to_u64()
@@ -177,7 +218,14 @@ priv fn native_object(bytes: [u8], layout: VertexLayout) -> str fails { Error } 
             out.push(std.text.from_utf8_slice(bytes[gap..gap + size]) catch { _ => fail Error.Corrupt })
             gap += size
         }
-        out.push(scalar_json(bytes, span)?)
+        let tag = bytes[span.tag]
+        if tag == 3 || tag == 4 {
+            let n = scalar_magnitude(bytes[span.tag + 1..span.end], tag == 4)?
+            if tag == 4 { out.push("-") }
+            std.text.push_u64(mut out, n)
+        } else {
+            out.push(scalar_json(bytes, span)?)
+        }
         pos = span.end
     }
     if pos != layout.props { fail .Corrupt }

@@ -42,7 +42,7 @@ priv fn decode_archive(data: [u8]) -> Archive fails { Error } {
 priv fn stage_archive(mut batch: kv.WriteBatch, saved: Archive) fails { Error } {
     let start = saved.events[0].revision
     let end = saved.events[saved.events.len() - 1].revision
-    batch.put(b"!", b"vein/3")
+    batch.put(b"!", b"vein/4")
     let token = std.bytes.Bytes.new()
     token.push_u64_be(end)
     batch.put(b"S", token)
@@ -51,7 +51,37 @@ priv fn stage_archive(mut batch: kv.WriteBatch, saved: Archive) fails { Error } 
         token.push_u64_be(start)
         batch.put(b"F", token)
     }
-    for event in saved.events { stage_revision(mut batch, event)? }
+    // Visit newest first. Only the last surviving version belongs in
+    // the primary table. A later cascade displaces even an edge with no
+    // explicit unlink in the archive.
+    let vertices: Set<u64> = Set.new()
+    let edges: Set<Vec<u8>> = Set.new()
+    let deleted: Set<u64> = Set.new()
+    let pos = saved.events.len()
+    while pos > 0 {
+        pos -= 1
+        let event: view Change = saved.events[pos]
+        stage_revision(mut batch, event)?
+        let rev = event.revision
+        for id in event.deleted_ids() {
+            let _ = vertices.insert(id)
+            let _ = deleted.insert(id)
+        }
+        for v in event.batch.vertices {
+            let key = vertex_key(v.id)
+            let bytes = encode_at(v, rev)?
+            if vertices.insert(v.id) { batch.put(key, bytes) }
+            else { batch.put(revision_key(key, rev), bytes) }
+        }
+        for e in event.batch.unlinks { let _ = edges.insert(overlay_edge_key(e)?) }
+        for e in event.batch.edges {
+            let key = overlay_edge_key(e)?
+            let bytes = encode_edge_at(e, rev)
+            if edges.insert(key.clone()) && !deleted.contains(e.src) && !deleted.contains(e.dst) {
+                batch.put(key, bytes)
+            } else { batch.put(revision_key(key, rev), bytes) }
+        }
+    }
     for mark in saved.marks {
         let catalog = Catalog {}
         if mark.schema is .Some(c) { catalog = c.clone() }

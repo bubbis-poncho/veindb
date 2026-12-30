@@ -265,3 +265,25 @@ test "a power cut leaves a combined commit entirely absent or entirely present" 
     // Both outcomes must occur, or the cuts missed the commit.
     assert absent > 0 && present > 0
 }
+
+test "a combined commit can be the first write to a version one store" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("legacy")?
+        defer tmp.close_quiet()
+        let path = tmp.join("source")?
+        let raw = kv.KvDb.open(path)?
+        let row = Vertex { id: 8, kind: "File" }
+        {
+            errdefer raw.close_quiet()
+            raw.put(b"!", b"vein/1")?
+            raw.put(vertex_key(8), std.json.encode(row))?
+        }
+        raw.close()?
+        let db = Database.open(path)?
+        defer db.close_quiet()
+        db.commit_with(Batch { vertices: [named(9,"new")] }, [8], .Restrict)?
+        assert db.revision()? == 2 && scrub_all(mut db)? == Counts { vertices: 1, edges: 0 }
+        assert db.vertex_as_of(8, 1)? == .Some(row.clone()) && db.vertex_as_of(8, 2)?.is_none()
+        assert db.as_of(1)?.vertex(8) == .Some(row.clone())
+    }
+}

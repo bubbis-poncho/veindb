@@ -1,0 +1,45 @@
+namespace pilot
+
+// Linux only. scripts/descriptor-check gives this process a fixed limit
+// and keeps an application's inherited descriptors open throughout.
+priv fn descriptors(path: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let baseline = std.sys.Fs.list("/proc/self/fd")?.len()
+    let opts = vein.DatabaseOptions { memtable_bytes: 4096, target_file_bytes: 4096 }
+    let db = vein.Database.create_with(path, opts)?
+    let payload = ""
+    for _ in 0..1024 { payload.push("ab") }
+    {
+        errdefer db.close_quiet()
+        for id in 1..81 {
+            let item = vein.Vertex { id, kind: "Log", props: "{\"payload\":\"$payload\"}" }
+            db.commit(vein.Batch { vertices: [item] })?
+            db.flush()?
+        }
+        db.maintain()?
+        let stats = db.storage_stats()
+        if stats.blob_files <= 64 || stats.evictions == 0 || stats.peak_descriptors > opts.descriptor_budget ||
+            stats.budget_exhaustions != 0 || stats.auto_compact_faults != 0 { fail Failure.WrongResult }
+    }
+    db.close()?
+    if std.sys.Fs.list("/proc/self/fd")?.len() != baseline { fail Failure.WrongResult }
+    let peak: u64 = 0
+    for i in 0..1000 {
+        opts.mapped = i % 2 == 1
+        let reader = vein.Database.open_with(path, opts)?
+        {
+            errdefer reader.close_quiet()
+            let id = (i * 43) % 80 + 1
+            let .Some(item) = reader.vertex(id)? else { fail Failure.WrongResult }
+            if item.id != id || item.props != "{\"payload\":\"$payload\"}" { fail Failure.WrongResult }
+            let stats = reader.storage_stats()
+            let live = std.sys.Fs.list("/proc/self/fd")?.len()
+            if live != baseline + stats.open_descriptors || stats.peak_descriptors > opts.descriptor_budget ||
+                stats.budget_exhaustions != 0 { fail Failure.WrongResult }
+            peak = std.num.max(peak, stats.peak_descriptors)
+        }
+        reader.close()?
+        if std.sys.Fs.list("/proc/self/fd")?.len() != baseline { fail Failure.WrongResult }
+    }
+    std.sys.Stdio.write_out("reopens=1000 mapped=500 ordinary=500 peak_owned=$peak leaked=0\n")?
+}

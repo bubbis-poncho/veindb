@@ -52,14 +52,13 @@ priv fn VectorWatch.capacity(w: VectorWatch) -> u64 {
     std.num.min(w.budget.max_buffered_rows, (w.budget.max_bytes - 8 * w.allowed.len()) / 16)
 }
 
-pub fn Database.watch_vectors(mut db: Database, index: SearchIndex, query: SearchQuery, budget: QueryBudget)
-    -> VectorWatch needs { std.sys.Fs } fails { Error, kv.Error } {
-    if db.instance != index.instance || db.revision()? != index.generation { fail Error.Conflict }
+priv fn vector_watch(db: Database, revision: u64, options: SearchOptions, query: SearchQuery,
+    budget: QueryBudget) -> VectorWatch fails { Error } {
     check_search_limits(query)?
     if query.ef != 0 || !query.text.is_empty() || query.vector.is_empty() ||
-        query.vector.len() != index.options.dimensions || index.words_only { fail Error.InvalidRecord }
+        query.vector.len() != options.dimensions { fail Error.InvalidRecord }
     let w = VectorWatch {
-        owner: db.instance, revision: index.generation, options: index.options.clone(), budget,
+        owner: db.instance, revision, options: options.clone(), budget,
         unit: unit_vector(query.vector)?, threshold: query.min_cosine, strict: query.strict_cosine,
         limit: query.limit, restricted: query.ids.is_some(),
     }
@@ -70,6 +69,14 @@ pub fn Database.watch_vectors(mut db: Database, index: SearchIndex, query: Searc
             if w.allowed.len() > budget.max_bytes / 8 { fail Error.TooLarge }
         }
     }
+    w
+}
+
+pub fn Database.watch_vectors(mut db: Database, index: SearchIndex, query: SearchQuery, budget: QueryBudget)
+    -> VectorWatch needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != index.instance || db.revision()? != index.generation { fail Error.Conflict }
+    if index.words_only { fail Error.InvalidRecord }
+    let w = vector_watch(db, index.generation, index.options, query, budget)?
     let heap = WatchHeap {}
     let ids = if w.restricted { w.allowed.items_view() } else { index.by_id.keys_view() }
     if ids.len() > budget.max_examined { fail Error.TooLarge }
@@ -100,6 +107,67 @@ priv fn changed_vector(w: VectorWatch, v: Vertex, mut out: VectorUpdate) -> Opti
     w.qualify(node)
 }
 
+priv fn seed_score(mut w: VectorWatch, v: Vertex) fails { Error } {
+    let work = VectorUpdate {}
+    let .Some(score) = changed_vector(w, v, mut work)? else { return }
+    if w.scores.len() >= w.capacity() { fail Error.TooLarge }
+    w.scores.insert(v.id, score)
+}
+
+/// Seed directly from stored records without building an intermediate index.
+/// A fixed allowlist probes just the distinct IDs. Otherwise charge every
+/// visited vertex and retain only scores for qualifying records.
+pub fn Database.watch_vector_field(mut db: Database, options: SearchOptions, query: SearchQuery,
+    budget: QueryBudget) -> VectorWatch needs { std.sys.Fs } fails { Error, kv.Error } {
+    if options.kind.is_empty() || options.vector_field.is_empty() { fail Error.InvalidRecord }
+    let revision = db.revision()?
+    let w = vector_watch(db, revision, options, query, budget)?
+    if w.restricted {
+        let ids = w.allowed.items_view().to_vec()
+        for id in ids {
+            if db.vertex(id)? is .Some(v) { seed_score(mut w, v)? }
+        }
+    } else {
+        let left = budget.max_examined
+        let fault: Option<Error> = .None
+        let _ = db.raw.scan_prefix_each_while(b"V", { k, data =>
+            if left == 0 { fault = .Some(.TooLarge) }
+            else if k.len() != 9 { fault = .Some(.Corrupt) }
+            else {
+                left -= 1
+                match try decode_vertex(data, std.bytes.load_u64_be(k, 1)) {
+                    .Err(e) => { fault = .Some(e) }
+                    .Ok(v) => { if (try seed_score(mut w, v)) is .Err(e) { fault = .Some(e) } }
+                }
+            }
+            fault.is_none()
+        })?
+        if fault is .Some(e) { fail e }
+    }
+    let heap = WatchHeap {}
+    for id in w.scores.keys_view() {
+        watch_heap_insert(mut heap, id, { a, b => score_before(w.scores, a, b) })
+    }
+    w.visible = visible_vectors(mut heap, w.scores, w.limit)
+    w.heap = move heap
+    w
+}
+
+// For a previously qualifying vector, compare the precise dependency at
+// the last delivered revision. Metadata-only writes need no normalization,
+// scoring or heap update, even after several commits have coalesced.
+priv fn refreshed_score(mut db: Database, w: VectorWatch, v: Vertex, mut out: VectorUpdate)
+    -> Option<f64> needs { std.sys.Fs } fails { Error, kv.Error } {
+    if v.kind == w.options.kind && w.scores.lookup(v.id) is .Some(prior) {
+        let .Some(old) = db.vertex_as_of(v.id, w.revision)? else { fail Error.Corrupt }
+        let key = w.options.vector_field
+        if property_json(old.props, key)? == property_json(v.props, key)? {
+            return .Some(prior)
+        }
+    }
+    changed_vector(w, v, mut out)?
+}
+
 pub fn Database.poll_vectors(mut db: Database, mut w: VectorWatch, commits: u64)
     -> VectorUpdate needs { std.sys.Fs } fails { Error, kv.Error } {
     let end = watch_end(mut db, w.owner, w.revision, commits)?
@@ -119,7 +187,7 @@ pub fn Database.poll_vectors(mut db: Database, mut w: VectorWatch, commits: u64)
         for v in events[0].batch.vertices {
             if left == 0 { fail Error.TooLarge }
             left -= 1
-            if !pending.contains(v.id) { pending.insert(v.id, changed_vector(w, v, mut out)?) }
+            if !pending.contains(v.id) { pending.insert(v.id, refreshed_score(mut db, w, v, mut out)?) }
         }
     }
     let count = w.scores.len()

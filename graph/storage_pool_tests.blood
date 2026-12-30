@@ -1,0 +1,202 @@
+namespace vein
+
+test "pool lifecycle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pool")?
+        defer tmp.close_quiet()
+        let pool = std.sync.Shared.new_mutex<HandlePool>(HandlePool { stats: StorageStats { descriptor_budget: 8 } })
+        defer pool.release_mutex()
+        let path = tmp.join("a.sst")?
+        std.sys.Fs.write(path, [1,2,3])?
+        provide { StorageFs(pool.share()) } {
+            let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.stat_fd(fd)?.len == 3
+            let bytes = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_at(fd,0,3,mut bytes)? == 3
+        }
+        assert pool.strong_count() == 1
+        assert std.sync.Shared.with_mutex<HandlePool,u64>(pool) { mut p => p.stats.open_descriptors } == 0
+    }
+}
+
+test "descriptor-budgeted owners evict read handles and preserve snapshots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("descriptor")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let opts = DatabaseOptions { descriptor_budget: 12, memtable_bytes: 4096, target_file_bytes: 4096 }
+        let db = Database.create_with(path, opts)?
+        {
+            errdefer db.close_quiet()
+            for id in 1..81 {
+                db.commit(Batch { vertices: [attachment_row(id, "doc-$id")] })?
+                db.flush()?
+            }
+            {
+                let pin = db.snapshot()
+                defer end_read(mut db, move pin)
+                db.commit(Batch { vertices: [attachment_row(1, "changed")] })?
+                db.maintain()?
+                assert db.vertex_at(pin, 1)? == .Some(attachment_row(1, "doc-1"))
+            }
+            for i in 1..81 {
+                let id = (i * 43) % 80 + 1
+                let name = if id == 1 { "changed" } else { "doc-$id" }
+                assert db.vertex(id)? == .Some(attachment_row(id, name))
+            }
+            let stats = db.storage_stats()
+            assert stats.blob_files > opts.descriptor_budget
+            assert stats.evictions > 0 && stats.reopens > 0
+            assert stats.open_descriptors <= stats.peak_descriptors
+            assert stats.peak_descriptors <= opts.descriptor_budget
+            assert stats.budget_exhaustions == 0
+            assert stats.wal_write_bytes > 0 && stats.table_write_bytes > 0 && stats.blob_write_bytes > 0
+        }
+        db.close()?
+        for mapped in [false,true] {
+            opts.mapped = mapped
+            let reopened = Database.open_with(path, opts)?
+            {
+                errdefer reopened.close_quiet()
+                assert reopened.vertex(1)? == .Some(attachment_row(1, "changed"))
+                assert reopened.verify()?.vertices == 80
+                let stats = reopened.storage_stats()
+                assert stats.peak_descriptors <= opts.descriptor_budget
+                assert stats.budget_exhaustions == 0
+            }
+            reopened.close()?
+        }
+    }
+}
+
+test "evicted files cannot be replaced under a logical reader" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("immutable")?
+        defer tmp.close_quiet()
+        let first = tmp.join("a.sst")?
+        let second = tmp.join("b.b2b")?
+        std.sys.Fs.write(first, [1])?
+        std.sys.Fs.write(second, [2])?
+        // One usable slot, two reserved transient descriptors.
+        let pool = std.sync.Shared.new_mutex<HandlePool>(HandlePool { stats: StorageStats { descriptor_budget: 3 } })
+        defer pool.release_mutex()
+        provide { StorageFs(pool.share()) } {
+            let fd = std.sys.Fs.open(first, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.stat_fd(fd)?.len == 1
+            let other = std.sys.Fs.open(second, .ReadNonBlockNoFollow)?
+            std.sys.Fs.close(move other)?
+            std.sys.Fs.write(first, [3])?
+            let bytes = std.bytes.Bytes.new()
+            let bad: Option<u64> = try std.sys.Fs.read_at(fd, 0, 1, mut bytes)
+            assert bad.is_none() && bytes.len() == 0
+        }
+        let stats = std.sync.Shared.with_mutex<HandlePool, StorageStats>(pool) { mut p => p.stats.clone() }
+        assert stats.open_descriptors == 0 && stats.evictions == 1
+    }
+}
+
+test "descriptor exhaustion is controlled and release restores access" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("budget")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let refused = try {
+            let unexpected = Database.create_with(path, DatabaseOptions { descriptor_budget: 7 })?
+            unexpected.close_quiet()
+            false
+        } catch { Error.InvalidLimit => true, e => fail e }
+        assert refused
+        assert !std.sys.Fs.exists(path)?
+        let db = Database.create_with(path, DatabaseOptions { descriptor_budget: 8 })?
+        {
+            errdefer db.close_quiet()
+            let stats = db.storage_stats()
+            assert stats.open_descriptors == 2
+            let writer = tmp.join("writer")?
+            std.sys.Fs.write(writer, [0])?
+            provide { StorageFs(db.raw.pool.share()) } {
+                let fds = Vec.new_linear<std.os.Fd>()
+                defer { for fd in move fds { std.sys.Fs.close_quiet(move fd) } }
+                for _ in 0..4 { fds.push_linear(std.sys.Fs.open(writer, .ReadWriteNoFollow)?) }
+                match try std.sys.Fs.open(writer, .ReadWriteNoFollow) {
+                    .Ok(fd) => { std.sys.Fs.close_quiet(move fd); assert false }
+                    .Err(_) => ()
+                }
+            }
+            assert db.storage_stats().budget_exhaustions == 1
+            db.commit(Batch { vertices: [attachment_row(1, "saved")] })?
+            db.flush()?
+        }
+        db.close()?
+        let fresh = Database.open(path)?
+        defer fresh.close_quiet()
+        assert fresh.vertex(1)? == .Some(attachment_row(1, "saved"))
+    }
+}
+
+test "point read reuse never crosses publication paths or snapshot boundaries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("point")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        let row = Vertex { kind: "Doc", id: 1 }
+        let _ = db.append_groups([[row.clone()]])?
+        assert db.vertex(1)? == .Some(row.clone())
+        let pin = db.snapshot()
+        defer end_read(mut db, move pin)
+        let updated = Vertex { kind: "Doc", id: 1, props: "{\"z\":23}" }
+        db.commit(Batch { vertices: [updated.clone()] })?
+        assert db.vertex(1)? == .Some(updated.clone())
+        assert db.vertex_at(pin,1)? == .Some(row.clone())
+        db.remove(1,.Restrict)?
+        assert db.vertex(1)?.is_none()
+        let _ = db.append_groups([[row.clone()]])?
+        assert db.vertex(1)? == .Some(row.clone())
+        db.raw.delete(vertex_key(1))?
+        assert db.vertex(1)?.is_none()
+    }
+}
+
+test "initial compaction separates cold primary data from subsequent small flushes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cold-run")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("main")?)?
+        defer db.close_quiet()
+        for id in 1..9 {
+            db.commit(Batch { vertices: [Vertex { kind: "Row", id }] })?
+            db.flush()?
+        }
+        let sealed = db.storage_stats()
+        assert sealed.level_counts[0] == 0 && sealed.level_counts[2] > 0
+        for id in 9..17 {
+            db.commit(Batch { vertices: [Vertex { kind: "Row", id }] })?
+            db.flush()?
+        }
+        let after = db.storage_stats()
+        assert after.level_counts[0] == 8 && after.level_bytes[2] == sealed.level_bytes[2]
+        assert db.verify()?.vertices == 16
+    }
+}
+
+test "storage diagnostics separate flush tables, rewritten tables and logical history" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("io-counters")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        for i in 0..8 {
+            db.commit(Batch { vertices: [Vertex { kind: "Note", id: 1, props: "{\"i\":$i}" }] })?
+            db.flush()?
+            let s = db.storage_stats()
+            assert s.flush_table_bytes > 0
+            if i < 7 { assert s.rewritten_table_bytes == 0 }
+            else { assert s.rewritten_table_bytes > 0 }
+        }
+        let inventory = db.storage_inventory()?
+        assert inventory.current > 0 && inventory.history > inventory.current && inventory.journal > 0
+    }
+}

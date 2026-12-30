@@ -1,0 +1,43 @@
+namespace vein
+
+/// Append one to 1,024 ordered groups of unnamed vertices above all live IDs.
+/// Each group gets a distinct journal revision. All groups share a stable WAL
+/// frame. An empty group, a reused ID or an indexed schema rejects the frame.
+/// Use commit for updates, links, named vertices and schema enforcement.
+pub fn Database.append_groups(mut db: Database, groups: Vec<Vec<Vertex>>) -> u64
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if groups.is_empty() || groups.len() > 1024 { fail Error.InvalidLimit }
+    let catalog = db.catalog()?
+    if !catalog.columns.is_empty() || !catalog.indexes.is_empty() { fail Error.Conflict }
+    let rev = db.revision()?
+    if rev == 0 { fail Error.WrongFormat }
+    if rev > std.u64.MAX - groups.len() { fail Error.TooLarge }
+    let frames: Vec<kv.WriteBatch> = []
+    let size: u64 = 0
+    let previous: Option<u64> = .None
+    for rows in groups {
+        if rows.is_empty() { fail Error.InvalidRecord }
+        let batch = kv.WriteBatch.new()
+        rev += 1
+        for row in rows {
+            if row.props.len() > 8388608 { fail Error.TooLarge }
+            if !row.name.is_empty() || !valid_vertex(row) { fail Error.InvalidRecord }
+            if previous is .Some(id) {
+                if row.id <= id { fail Error.Conflict }
+            } else if !append_range(db, row.id)? { fail Error.Conflict }
+            previous = .Some(row.id)
+            batch.put(vertex_key(row.id), encode_at(row, rev)?)
+            if batch.byte_len() > 8388608 - size { fail Error.TooLarge }
+        }
+        let event = Change { revision: rev, batch: Batch { vertices: rows.clone() } }
+        stage_revision(mut batch, event)?
+        let token = std.bytes.Bytes.new()
+        token.push_u64_be(rev)
+        batch.put(b"S", token)
+        if batch.byte_len() > 8388608 - size { fail Error.TooLarge }
+        size += batch.byte_len()
+        frames.push(move batch)
+    }
+    db.raw.write_group(frames.view_of(), .Stable)?
+    rev
+}

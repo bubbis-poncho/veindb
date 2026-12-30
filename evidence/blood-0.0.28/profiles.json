@@ -1,29 +1,29 @@
 {
   "platform": "Linux x86_64",
   "toolchain": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
-  "source_sha256": "d202f3f17b46464813d01a57e2c86e660378953f229ceda4aeee5222af98dc9a",
+  "source_sha256": "87565677d390aedd9c7be02b22cc99da0f088e3774c0d36336addc7d3c04bbc6",
   "mode": "release",
   "profiles": {
     "minimal": {
       "entry": "profiles.minimal.main",
-      "sha256": "77cabe0bb3d7b5f3d27de194b1635b8248310b9ad5d2750328f8712f6bef3f8d",
-      "bytes": 1398400,
+      "sha256": "b1e12fd9f78618fa688ffcf0c521cc5490335ac27c61bd2c19b22eefa63fff35",
+      "bytes": 1644048,
       "exclusive_limit_bytes": 2097152,
       "under_limit": true,
       "smoke_passed": true
     },
     "standard": {
       "entry": "profiles.standard.main",
-      "sha256": "7b47727fdb273d57215ddbc8f8d5316d120f68df206ec5d4817c9bd285a02105",
-      "bytes": 1543104,
+      "sha256": "1effbf92202606a0f7b61b6225e0cc33a3ae14d6870252b336645771a70d11a7",
+      "bytes": 1793744,
       "exclusive_limit_bytes": 8388608,
       "under_limit": true,
       "smoke_passed": true
     },
     "full": {
       "entry": "profiles.full.main",
-      "sha256": "9c894659c6d805d87a0be726e1da1ce9bf2dd32753316af3a2840129f6e8cb9f",
-      "bytes": 1927792,
+      "sha256": "4ec49b4d53385c6cda906c4a3174dbb190d299b2e3431913f1e9e2bfbb34a5b5",
+      "bytes": 2210304,
       "exclusive_limit_bytes": 20971520,
       "under_limit": true,
       "smoke_passed": true

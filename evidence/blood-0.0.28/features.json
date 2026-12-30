@@ -1,70 +1,70 @@
 {
   "platform": "Linux x86_64",
   "toolchain": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
-  "source_sha256": "d202f3f17b46464813d01a57e2c86e660378953f229ceda4aeee5222af98dc9a",
+  "source_sha256": "87565677d390aedd9c7be02b22cc99da0f088e3774c0d36336addc7d3c04bbc6",
   "mode": "release",
   "features": {
     "minimal": {
       "entry": "profiles.minimal.main",
-      "sha256": "77cabe0bb3d7b5f3d27de194b1635b8248310b9ad5d2750328f8712f6bef3f8d",
-      "bytes": 1398400,
+      "sha256": "b1e12fd9f78618fa688ffcf0c521cc5490335ac27c61bd2c19b22eefa63fff35",
+      "bytes": 1644048,
       "delta_from_minimal_bytes": 0,
       "smoke_passed": true
     },
     "sql": {
       "entry": "profiles.sql.main",
-      "sha256": "24758de1839e8ea3e4b2e0bdf891fc08627fcabbd123c9162550155ecc3e76f1",
-      "bytes": 1462144,
-      "delta_from_minimal_bytes": 63744,
+      "sha256": "95d74dcc00ecac5fd901dc19ef58e6d684551d90c6d5e4bd12d73e2eab57f2a9",
+      "bytes": 1722256,
+      "delta_from_minimal_bytes": 78208,
       "smoke_passed": true
     },
     "graph": {
       "entry": "profiles.graph.main",
-      "sha256": "6a2124719816c21e714cdb4c54359004ef78a428f4fd38d746fca513f82f9283",
-      "bytes": 1436224,
-      "delta_from_minimal_bytes": 37824,
+      "sha256": "0746fd74ead903bb5e5330b1c5895265aa5d5639db82b22877140107e121f21d",
+      "bytes": 1682704,
+      "delta_from_minimal_bytes": 38656,
       "smoke_passed": true
     },
     "full_text": {
       "entry": "profiles.full_text.main",
-      "sha256": "7c8e50101d245ea6c57a59fa9b376d59ef6235356d32ed09f6a9f7924f477a58",
-      "bytes": 1427520,
-      "delta_from_minimal_bytes": 29120,
+      "sha256": "821e634f42ec4e9974317390b4b310dcbf38f087675cf673f1f64cf43c53ed4b",
+      "bytes": 1683280,
+      "delta_from_minimal_bytes": 39232,
       "smoke_passed": true
     },
     "vector": {
       "entry": "profiles.vector.main",
-      "sha256": "aba900f11ad3539fb27c2edb69b276038d4010eaef78bcf3447e149144607642",
-      "bytes": 1432832,
-      "delta_from_minimal_bytes": 34432,
+      "sha256": "d0ffd4b4d181e84e5647d2a08c8c660dff42953db5d8359ad4690972d3dcf711",
+      "bytes": 1709904,
+      "delta_from_minimal_bytes": 65856,
       "smoke_passed": true
     },
     "geospatial": {
       "entry": "profiles.geospatial.main",
-      "sha256": "09c9de8aaa9c0e8011375da425773fb96131277eea2f0428f540dfe40837fdb7",
-      "bytes": 1432640,
-      "delta_from_minimal_bytes": 34240,
+      "sha256": "6c5682db2bce62473597bc3d7b6c9645eb7eaf1ee3f994dc768ce88765d4634d",
+      "bytes": 1677264,
+      "delta_from_minimal_bytes": 33216,
       "smoke_passed": true
     },
     "history": {
       "entry": "profiles.history.main",
-      "sha256": "d29229e1400e309575313f56cc4ea59d7929eaf81f0effd58d58f63540720649",
-      "bytes": 1452608,
-      "delta_from_minimal_bytes": 54208,
+      "sha256": "51cb7e0ef22d10571e33db105c59b4959cf792d1ba20c5fc7b29dff52c1de1e3",
+      "bytes": 1708240,
+      "delta_from_minimal_bytes": 64192,
       "smoke_passed": true
     },
     "columnar": {
       "entry": "profiles.columnar.main",
-      "sha256": "979688bdca39ec7034098682962af106dd74ce236dd1eb1cf18a9158b4232d8f",
-      "bytes": 1418496,
-      "delta_from_minimal_bytes": 20096,
+      "sha256": "6c0238b24cd0921b0fefa8ef7735bb0a27a4c23c56be7557ccacd1366b27710b",
+      "bytes": 1653840,
+      "delta_from_minimal_bytes": 9792,
       "smoke_passed": true
     },
     "reactive": {
       "entry": "profiles.reactive.main",
-      "sha256": "97537c72a3970de459c2f652d1d65eb2045f4e400bfd87722ed054883712c4b8",
-      "bytes": 1428480,
-      "delta_from_minimal_bytes": 30080,
+      "sha256": "2eb0e17cc3a5db47658abc9f3fb38bbbf7c27a27af1e32dfc02d65faa7f1bb68",
+      "bytes": 1673424,
+      "delta_from_minimal_bytes": 29376,
       "smoke_passed": true
     }
   }

@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Measure raw search quality. A separately compiled oracle grades every probe."""
+import argparse
+from collections import defaultdict
+import hashlib
+import json
+import math
+from pathlib import Path
+import platform
+import os
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+PILOT = ROOT / 'vein-pilot'
+
+
+def run(out, oracle, tmp, shape, n, dims, probes, m, construction, ef, seed, pilot=PILOT):
+    config = [shape, n, dims, probes, m, construction, ef, seed]
+    with tempfile.TemporaryDirectory(dir=tmp) as store:
+        expected = tmp / f'{shape}-{n}-{dims}-{probes}-{seed}'
+        if not expected.exists():
+            with expected.open('w') as stream:
+                sp.run([oracle, shape, str(n), str(dims), str(probes), str(seed)], stdout=stream, check=True)
+        reference = [[int(x) for x in line.split()] for line in expected.read_text().splitlines()]
+        assert len(reference) == probes
+        path = Path(store) / 'samples'
+        cmd = [pilot, 'quality', Path(store)/'db', *map(str, config)]
+        # Linux wait4 isolates this pilot from the compiler, the oracle and earlier cases.
+        with path.open('w') as samples, sp.Popen(cmd, stdout=samples) as proc:
+            _, status, usage = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            if proc.returncode:
+                raise sp.CalledProcessError(proc.returncode, cmd)
+        timings = defaultdict(list)
+        intersections = defaultdict(int)
+        seen = set()
+        lines = path.read_text().splitlines()
+        build, ns = lines[0].split()
+        assert build == 'build'
+        save = dict(config=config, build_ns=int(ns), reference_sha256=hashlib.sha256(expected.read_bytes()).hexdigest(),
+                    child_peak_kib=usage.ru_maxrss, memory_scope="pilot")
+        if lines[1].startswith('topology '):
+            topology = json.loads(lines.pop(1).split(' ',1)[1])
+            assert topology['indexed'] == topology['reachable'] == n
+            save['topology'] = topology
+        print(json.dumps(dict(**save, samples=lines[1:])), file=out, flush=True)
+        for line in lines[1:]:
+            a, b, c, t, work, result = line.split(maxsplit=5)
+            i, beam, k = int(a), int(b), int(c)
+            ids = json.loads(result)
+            assert len(ids) == len(set(ids)) == k and all(0 <= j < n for j in ids)
+            case = (i, beam, k)
+            assert case not in seen and int(t) > 0 and int(work) > 0
+            seen.add(case)
+            timings[beam,k].append(int(t))
+            if beam == 0:
+                if ids != reference[i][:k]:
+                    raise RuntimeError(f'exhaustive mismatch {shape} {case} {ids[:5]} vs {reference[i][:5]}')
+            else:
+                intersections[k] += len(set(ids).intersection(reference[i][:k]))
+        expected_cases = {(i, max(ef,k), k) for i in range(probes) for k in (5,10)}
+        for i in range(0, probes, max(1,probes//256)):
+            expected_cases.update([(i,0,k) for k in (5,10,100)] + [(i,max(ef,100),100)])
+        assert seen == expected_cases
+        ok = True
+        for k in (5,10,100):
+            beam = max(k,ef)
+            exact, raw = timings[0,k], timings[beam,k]
+            recall = intersections[k] / (k*len(raw))
+            def p95(values):
+                return sorted(values)[math.ceil(.95*len(values))-1]
+            speed = p95(exact) / p95(raw)
+            if k <= 10 and (recall < .99 or speed < 5): ok = False
+            paired = raw[::max(1,probes//256)] if k != 100 else raw
+            row = dict(config=config,k=k,recall=recall,speedup=speed,exact_p95_ns=p95(exact),
+                       ann_p95_ns=p95(raw),paired_speedup=p95(exact)/p95(paired))
+            print(json.dumps(row),flush=True)
+            print(json.dumps(row),file=out,flush=True)
+        return ok
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('suite',choices=['smoke','tune','cluster','overlap','stress'])
+    parser.add_argument('output',type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as work, args.output.open('x') as out:
+        tmp = Path(work)
+        oracle = tmp / 'reference'
+        sp.run(['c++','-O3','-march=native','-std=c++17',ROOT/'scripts/cosine-reference.cpp','-o',oracle],check=True)
+        def output(*cmd):
+            return sp.check_output(cmd,cwd=ROOT,text=True).strip()
+        print(json.dumps(dict(rev=output('git','rev-parse','HEAD'),suite=args.suite,blood=output('blood','--version'),
+              platform=platform.platform(),cpu=output('lscpu'),binary_sha256=hashlib.sha256(PILOT.read_bytes()).hexdigest())),file=out,flush=True)
+        cases = [('cluster',1024,64,32,8,64,64,7)]
+        if args.suite == 'tune':
+            cases = [('overlap',4096,384,100,m,c,128,7919) for m in (8,16,24,32,48) for c in (64,128,256,512)]
+        if args.suite == 'stress':
+            cases = [('uniform',4096,384,10000,16,128,32,0)] + [(s,4096,d,256,16,128,128,39791)
+                    for d in (384,768,1536) for s in ('skew','near','uniform')]
+        if args.suite in ('cluster','overlap'):
+            cases = [(args.suite,100000,384,10000,16,128,128,39791)]
+        results = [run(out,oracle,tmp,*case) for case in cases]
+        required = args.suite in ('cluster','overlap')
+        print(json.dumps(dict(complete=True,qualified=required and all(results))),file=out)
+        if required and not all(results): raise SystemExit('raw retrieval gate failed')
+
+
+if __name__ == '__main__':
+    main()
