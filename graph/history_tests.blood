@@ -13,9 +13,12 @@ test "checkpoint bytes match the canonical journal codec after schema and deleti
         db.migrate(Catalog { version: 1 })?
         db.remove(2, .Restrict)?
         let revision = db.revision()?
-        let snapshot = db.as_of(revision)?
+        let retained = Batch { edges: [imports(0, 1)] }
+        for id in 0..256 {
+            if id != 2 { retained.vertices.push(named(id, "file-$id")) }
+        }
         let expected = encode_change(Change {
-            revision, batch: snapshot.snapshot_batch()?, schema: .Some(snapshot.catalog),
+            revision, batch: retained, schema: .Some(Catalog { version: 1 }),
         })
         db.retain_from(revision)?
         assert db.raw.get(journal_key(revision))? == .Some(expected)

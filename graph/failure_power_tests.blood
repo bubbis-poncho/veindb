@@ -55,9 +55,18 @@ priv fn power_case(target: CrashTarget, at: u64, before: bool, seed: u64) -> (u6
                     if result is .Some(revision) { assert revision == 5 }
                     acknowledged = result.is_some()
                 }
-                .Merge => acknowledged = (try db.merge("proposal")).is_ok()
-                .Discard => acknowledged = (try db.drop_reference("proposal")).is_ok()
-                .Retain => acknowledged = (try db.retain_from(2)).is_ok()
+                .Merge => {
+                    let result: Option<()> = try db.merge("proposal")
+                    acknowledged = result.is_some()
+                }
+                .Discard => {
+                    let result: Option<()> = try db.drop_reference("proposal")
+                    acknowledged = result.is_some()
+                }
+                .Retain => {
+                    let result: Option<()> = try db.retain_from(2)
+                    acknowledged = result.is_some()
+                }
                 .Flush => acknowledged = (try db.flush()).is_ok()
                 .Compact => acknowledged = (try db.raw.compact()).is_ok()
                 .Restore => {
