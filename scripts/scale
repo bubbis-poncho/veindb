@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Pair the two 0.0.27 storage revisions on disposable Linux fixtures."""
+import argparse
+import collections
+import hashlib
+import json
+import math
+import os
+import operator
+from pathlib import Path
+import platform
+import shutil
+import subprocess as sp
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = "4de366612b61d31aa0f7e0852e2b3ebcb93714a2"
+HEAD = "cd43e21e19f33967ae1a79919dfb30ea0a276497"
+
+
+def capture(*args, cwd=ROOT):
+    return sp.check_output(args, cwd=cwd, text=True).strip()
+
+
+def build(path, rev):
+    path.mkdir()
+    with tempfile.TemporaryFile() as archive:
+        sp.run(["git", "archive", rev, "workspace.blood", "package.lock", "graph", "pilot",
+                "profiles", "examples", "cabi"], cwd=ROOT, stdout=archive, check=True)
+        archive.seek(0)
+        sp.run(["tar", "-xf", "-"], stdin=archive, cwd=path, check=True)
+    source = (ROOT / "pilot/scale.blood").read_text()
+    if rev == BASE:
+        # The baseline supports ascending keys only.
+        direction = ', descending: ["stamp"]'
+        if source.count(direction) != 1:
+            raise RuntimeError("expected one directional index")
+        source = source.replace(direction, "")
+    (path / "pilot/scale.blood").write_text(source)
+    binary = path / "scale"
+    sp.run(["blood", "--frozen", "build", "pilot.scale", "--release", "-o", str(binary)],
+           cwd=path, check=True)
+    return binary
+
+
+def metrics(pid):
+    proc = Path("/proc") / str(pid)
+    def value(file, key):
+        for line in (proc / file).read_text().splitlines():
+            if line.startswith(key + ":"):
+                return int(line.split()[1])
+        raise RuntimeError(f"missing Linux counter {key}")
+    return dict(peak_rss_kib=value("status", "VmHWM"), write_bytes=value("io", "write_bytes"),
+                cancelled_write_bytes=value("io", "cancelled_write_bytes"))
+
+
+def distribution(values):
+    ordered = sorted(values)
+    return {f"p{p}_ns": ordered[math.ceil(p * len(values) / 100) - 1] for p in (50, 95, 99)}
+
+
+def phase(binary, store, name, count):
+    raw = collections.defaultdict(list)
+    answers = collections.defaultdict(list)
+    start = time.monotonic_ns()
+    with sp.Popen([binary, name, store, str(count)], stdin=sp.PIPE, stdout=sp.PIPE, text=True) as proc:
+        try:
+            for line in proc.stdout:
+                if line.strip() == "done":
+                    break
+                key, ns, answer = line.split()
+                raw[key].append(int(ns))
+                answers[key].append(int(answer))
+            else:
+                raise RuntimeError(f"{name} exited {proc.wait()} without completion")
+            info = metrics(proc.pid)
+        finally:
+            proc.stdin.close()
+        if proc.wait(timeout=30):
+            raise RuntimeError(f"{name} failed to finish")
+    info["process_ns"] = time.monotonic_ns() - start
+    info["store_bytes"] = int(capture("du", "-sb", store).split()[0])
+    if name in ("ingest", "updates"):
+        n = count if name == "ingest" else 116
+        size = answers[name][0]
+        info.update(logical_props_bytes=size, ops_per_second=round(1e9 * n / raw[name][0], 2),
+                    written_per_props_byte=round(info["write_bytes"] / size, 4))
+    # Work counters and archive shapes intentionally differ across layouts.
+    comparable = {k: v for k, v in answers.items() if k not in ("latest", "as_of", "restore", "approx")}
+    encoded = json.dumps(comparable, sort_keys=True).encode()
+    return dict(phase=name, samples_ns=raw, answers=answers,
+                result_sha256=hashlib.sha256(encoded).hexdigest(),
+                timings={k: dict(n=len(v), **distribution(v)) for k, v in raw.items()}, **info)
+
+
+def vector(seed):
+    x = seed + 1
+    v = []
+    for _ in range(384):
+        x = (x * 48271) % 2147483647
+        v.append(x % 127 - 63)
+    return v
+
+
+def top_five():
+    docs = [vector(i) for i in range(4096)]
+    norms = [math.sqrt(sum(x * x for x in v)) for v in docs]
+    for i in range(10):
+        q = vector(4096 + i)
+        # Query norm is constant for all documents. Order equal scores by ID.
+        rank = sorted(range(4096), key=lambda j: -sum(map(operator.mul, docs[j], q)) / norms[j])
+        yield dict(exact=rank[:5], sparse=[j for j in rank if j % 64 == 0][:5],
+                   dense=[j for j in rank if j % 4 != 0][:5])
+
+
+def recall(result, expected):
+    def ids(code):
+        return [(code >> shift) & 4095 for shift in range(48, -1, -12)]
+    hits = 0
+    for i in range(100):
+        targets = expected[i % 10]
+        for key, target in targets.items():
+            if ids(result["answers"][key][i]) != target:
+                raise RuntimeError(f"cosine mismatch {key} probe {i}")
+        hits += len(set(targets["exact"]) & set(ids(result["answers"]["approx"][i])))
+    return hits / 500
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rows", type=int, nargs="+", default=[100000])
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if any(n < 100 or n > 10000000 for n in args.rows):
+        parser.error("row counts must be between 100 and 10000000")
+    version = capture("blood", "--version")
+    if not version.startswith("blood 0.0.27 "):
+        parser.error("requires Blood 0.0.27")
+    with args.output.open("x") as output, tempfile.TemporaryDirectory(prefix="vein-scale-") as tmp:
+        def save(**fields):
+            print(json.dumps(fields, sort_keys=True), file=output, flush=True)
+            print(json.dumps({k: v for k, v in fields.items() if k not in ("samples_ns", "answers")}),
+                  flush=True)
+        root = Path(tmp)
+        cpu = next(l.split(":", 1)[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines()
+                   if l.startswith("model name"))
+        limits = {}
+        for file in ("memory.max", "cpu.max"):
+            path = Path("/sys/fs/cgroup") / file
+            if path.exists():
+                limits[file] = path.read_text().strip()
+        save(blood=version, platform=platform.platform(), cpu=cpu, cpus=len(os.sched_getaffinity(0)),
+             cgroup=limits, filesystem=capture("stat", "-f", "-c", "%T", root),
+             rows=args.rows, seed=7919, source_sha256=hashlib.sha256((ROOT / "pilot/scale.blood").read_bytes()).hexdigest())
+        builds = {}
+        for rev in (BASE, HEAD):
+            binary = build(root / rev, rev)
+            save(rev=rev, binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
+            builds[rev] = binary
+        expected = list(top_five())
+        for rev, binary in builds.items():
+            with tempfile.TemporaryDirectory(dir=root) as work:
+                result = phase(binary, Path(work) / "vectors", "vectors", 4096)
+                score = recall(result, expected)
+                save(rev=rev, rows=4096, dimensions=384, recall_at_5=score, **result)
+        for n in args.rows:
+            checks = {}
+            for rev, binary in builds.items():
+                with tempfile.TemporaryDirectory(dir=root) as work:
+                    store = Path(work) / "notes"
+                    for name in ("ingest", "reads", "updates"):
+                        result = phase(binary, store, name, n)
+                        save(rev=rev, rows=n, indexed=n <= 100000, **result)
+                        if checks.setdefault(name, result["result_sha256"]) != result["result_sha256"]:
+                            raise RuntimeError(f"{name} result mismatch at {n} rows")
+        checks = {}
+        for rev, binary in builds.items():
+            with tempfile.TemporaryDirectory(dir=root) as work:
+                store = Path(work) / "history"
+                previous = None
+                for name in ("ingest", "pin", "retain", "restore"):
+                    result = phase(binary, store, name, 4096)
+                    if name == "retain":
+                        result["reclaimed_bytes"] = previous - result["store_bytes"]
+                    previous = result["store_bytes"]
+                    save(rev=rev, rows=4096, fixture="history", **result)
+                    if checks.setdefault(name, result["result_sha256"]) != result["result_sha256"]:
+                        raise RuntimeError(f"{name} history mismatch")
+        save(complete=True)
+
+
+if __name__ == "__main__":
+    main()

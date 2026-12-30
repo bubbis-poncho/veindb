@@ -1,0 +1,62 @@
+name: VeinDB scale
+on:
+  push:
+    branches: [ci/scale]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veindb-scale-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Paired storage and retrieval benchmarks
+    runs-on: docker-large
+    container:
+      image: poncho/runner-blood:clang16-node22
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Cache the pinned compiler archive
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: .blood/archives
+          key: veindb-blood-linux-x86_64-0.0.27-cf8ed842
+      - name: Verify Blood and fetch the locked dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=0.0.27
+          digest=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+          archive="blood-$version-linux-x86_64.tar.gz"
+          mkdir -p .blood/archives .blood/compiler
+          file=".blood/archives/$archive"
+          if [[ ! -f "$file" ]]; then
+            curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$file"
+          fi
+          printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
+          tar -xzf "$file" -C .blood/compiler
+          echo "$PWD/.blood/compiler" >> "$GITHUB_PATH"
+          export PATH="$PWD/.blood/compiler:$PATH"
+          blood --version | grep -F "blood $version "
+          blood pkg fetch
+      - name: Validate both layouts on identical fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/scale --rows 100000 1000000 10000000 --output scale.jsonl
+      - name: Preserve raw samples in the run log
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f scale.jsonl ]]; then
+            sha256sum scale.jsonl
+            gzip -cn scale.jsonl | base64 -w 1024 | sed 's/^/scale-data /'
+          fi
