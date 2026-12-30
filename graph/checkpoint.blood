@@ -7,9 +7,12 @@ namespace vein
 priv fn checkpoint_rows(mut db: Database, mut h: Historical, event: Change, floor: u64,
     mut batch: kv.WriteBatch) -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
     let count: u64 = 0
+    let ordered = for i in 1..event.batch.vertices.len() {
+        if event.batch.vertices[i - 1].id >= event.batch.vertices[i].id { break false }
+    } else { true }
     let ids: Set<u64> = Set.new()
     for v in event.batch.vertices {
-        if !ids.insert(v.id) { fail Error.Corrupt }
+        if !ordered && !ids.insert(v.id) { fail Error.Corrupt }
         let key = vertex_key(v.id)
         // A live primary can match just one event, even after the
         // floor moves over an earlier stamp. Compare the payload too.
@@ -55,7 +58,9 @@ priv fn encode_head(db: Database, h: Historical, count: u64) -> str
     raw.push("],\"edges\":[")
     seen = 0
     let _ = db.raw.scan_prefix_each_while(b"O", { key, value =>
-        if (try decode_edge(key, value)) is .Ok(edge) {
+        let origin = edge_origin(value) ?? 0
+        if origin == 0 || origin > h.revision { good = false }
+        else if (try decode_edge(key, value)) is .Ok(edge) {
             if h.links.get_view(key.to_vec()) is .Some(expected) {
                 if edge != expected { good = false }
                 if seen != 0 { raw.push(",") }
@@ -82,19 +87,24 @@ priv fn stage_head(mut db: Database, floor: u64, head: u64, mut batch: kv.WriteB
         begin_change(mut h, event)?
         live += checkpoint_rows(mut db, mut h, event, floor, mut batch)?
         finish_change(mut h, event)?
-        prune_event(mut db, event, head, mut batch)?
+        prune_event(mut db, event, head, floor, mut batch)?
     }
     if h.catalog != db.catalog()? { fail Error.Corrupt }
     batch.put(revision_key(b"C", head), std.json.encode(h.catalog))
     put_checkpoint(mut batch, head, encode_head(db, h, live)?)
 }
 
-priv fn prune_event(mut db: Database, event: Change, revision: u64, mut batch: kv.WriteBatch)
+priv fn prune_event(mut db: Database, event: Change, revision: u64, floor: u64, mut batch: kv.WriteBatch)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     if event.revision < revision { batch.delete(journal_key(event.revision)) }
-    for entry in revision_entries(event, true)? { batch.delete(entry.key) }
+    let page = ScrubPage {}
+    let budget = ScrubBudget { max_probes: std.u64.MAX }
+    for entry in checked_entries(mut db, event, mut page, budget)? { batch.delete(entry.key) }
     for e in event.batch.edges {
-        let key = revision_key(edge_key(e, .Out)?, event.revision)
+        let identity = edge_key(e, .Out)?
+        let bytes = witness(mut db, identity, event.revision, floor, mut page, budget)?
+        if decode_edge(identity, bytes)? != e { fail Error.Corrupt }
+        let key = revision_key(identity, event.revision)
         if db.raw.contains(key)? { batch.delete(key) }
     }
 }

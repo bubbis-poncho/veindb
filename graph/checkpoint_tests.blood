@@ -51,7 +51,7 @@ test "head checkpoint matches replay across reordered keys, cascades and survivi
 }
 
 test "head retention refuses corrupt, absent, substituted or unjournaled primaries without advancing" {
-    for mode in 0..5 {
+    for mode in 0..8 {
         provide { std.sys.Host } {
             let tmp = std.r#test.TempDir.with_prefix("checkpoint-damage")?
             defer tmp.close_quiet()
@@ -65,6 +65,9 @@ test "head retention refuses corrupt, absent, substituted or unjournaled primari
             if mode == 2 { db.raw.put(vertex_key(1), encode_at(named(1, "other"), 2)?)? }
             if mode == 3 { db.raw.put(vertex_key(3), encode_at(named(3, "extra"), 2)?)? }
             if mode == 4 { db.raw.delete(edge_key(imports(1,2), .Out)?)? }
+            if mode == 5 { db.raw.put(edge_key(imports(1,2), .Out)?, encode_edge_at(imports(1,2), 4))? }
+            if mode == 6 { db.raw.delete(revision_key(b"C", 1))? }
+            if mode == 7 { db.raw.put(revision_key(vertex_key(2), 2), encode_at(named(2,"wrong"), 2)?)? }
             let refused = try { db.retain_from(3)?; false } catch {
                 Error.Corrupt => true
                 e => fail e

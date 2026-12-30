@@ -19,11 +19,11 @@ priv fn deletion_key(id: u64) -> std.bytes.Bytes {
 
 // Only schema versions, tombstones and deletion fences always need R keys.
 // Live values are already independently seekable under V and O.
-priv fn revision_entries(event: Change, keys_only: bool) -> Vec<kv.Entry> fails { Error } {
+priv fn revision_entries(event: Change) -> Vec<kv.Entry> fails { Error } {
     let entries: Vec<kv.Entry> = []
     let rev = event.revision
     if event.schema is .Some(c) {
-        let value: Vec<u8> = if keys_only { [] } else { std.bytes.of_str(std.json.encode(c)) }
+        let value: Vec<u8> = std.bytes.of_str(std.json.encode(c))
         entries.push(kv.Entry { key: revision_key(b"C", rev), value })
     }
     for id in event.deleted_ids() {
@@ -38,7 +38,7 @@ priv fn revision_entries(event: Change, keys_only: bool) -> Vec<kv.Entry> fails 
 
 priv fn stage_revision(mut batch: kv.WriteBatch, event: Change) fails { Error } {
     batch.put(journal_key(event.revision), encode_change(event))
-    for item in revision_entries(event, false)? { batch.put(item.key, item.value) }
+    for item in revision_entries(event)? { batch.put(item.key, item.value) }
 }
 
 priv fn witness(mut db: Database, key: [u8], rev: u64, floor: u64,
@@ -58,14 +58,20 @@ priv fn witness(mut db: Database, key: [u8], rev: u64, floor: u64,
     data
 }
 
-priv fn verify_revision(mut db: Database, event: Change, floor: u64, mut page: ScrubPage, budget: ScrubBudget)
-    -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
-    let entries = revision_entries(event, false)?
+priv fn checked_entries(mut db: Database, event: Change, mut page: ScrubPage, budget: ScrubBudget)
+    -> Vec<kv.Entry> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let entries = revision_entries(event)?
     for entry in entries {
         scrub_probe(mut page, budget)?
         let .Some(stored) = db.raw.get(entry.key)? else { fail Error.Corrupt }
         if stored != entry.value { fail Error.Corrupt }
     }
+    entries
+}
+
+priv fn verify_revision(mut db: Database, event: Change, floor: u64, mut page: ScrubPage, budget: ScrubBudget)
+    -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    let entries = checked_entries(mut db, event, mut page, budget)?
     for v in event.batch.vertices {
         let bytes = witness(mut db, vertex_key(v.id), event.revision, floor, mut page, budget)?
         if decode_vertex(bytes, v.id)? != v { fail Error.Corrupt }

@@ -94,7 +94,7 @@ priv fn replay_prefix(mut db: Database, revision: u64, prune: bool, mut batch: k
         for event in events {
             h.apply(event)?
             if prune {
-                prune_event(mut db, event, revision, mut batch)?
+                prune_event(mut db, event, revision, floor, mut batch)?
                 for v in event.batch.vertices {
                     let key = revision_key(vertex_key(v.id), event.revision)
                     if db.raw.contains(key)? { batch.delete(key) }
