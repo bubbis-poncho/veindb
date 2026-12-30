@@ -38,8 +38,16 @@ def build(path, rev):
             raise RuntimeError("expected one directional index")
         source = source.replace(direction, "")
     (path / "pilot/scale.blood").write_text(source)
+    # Host can only be provided by a main or a test. Keep unrelated pilot
+    # subcommands out of the measured executable in both disposable trees.
+    (path / "pilot/main.blood").write_text("""namespace pilot
+
+pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } { scale()? }
+}
+""")
     binary = path / "scale"
-    sp.run(["blood", "--frozen", "build", "pilot.scale", "--release", "-o", str(binary)],
+    sp.run(["blood", "--frozen", "build", "pilot.main", "--release", "-o", str(binary)],
            cwd=path, check=True)
     return binary
 

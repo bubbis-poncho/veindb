@@ -135,7 +135,14 @@ priv fn scale_pin(path: str, count: u64)
         let old = db.revision()?
         db.commit(vein.Batch { vertices: [scale_note(0, count)] })?
         let head = db.revision()?
-        if (try db.retain_from(head)).is_ok() { fail Failure.WrongResult }
+        let blocked = try {
+            db.retain_from(head)?
+            false
+        } catch {
+            vein.Error.Conflict => true
+            e => fail e
+        }
+        if !blocked { fail Failure.WrongResult }
         for i in 0..10 {
             let before = std.perf.now_ns()
             let found = db.read("SELECT stamp FROM Note WHERE id=0 AS OF REVISION ?", [.UInt(old)], vein.QueryBudget {})?
@@ -250,27 +257,26 @@ priv fn scale_vectors(path: str)
     db.close()?
 }
 
-pub fn scale() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        if args.len() != 3 { fail Failure.Usage }
-        let path = args[1]
-        let n = std.num.parse_u64(args[2]) catch { _ => fail Failure.Usage }
-        if n < 100 || n > 10000000 { fail Failure.Usage }
-        let indexed = n <= 100000
-        match args[0] {
-            "vectors" => scale_vectors(path)?,
-            "ingest" => scale_ingest(path, n, indexed)?,
-            "reads" => scale_reads(path, n, indexed)?,
-            "updates" => scale_updates(path, n)?,
-            "pin" => scale_pin(path, n)?,
-            "retain" => scale_retain(path, n)?,
-            "restore" => scale_restore(path, n)?,
-            _ => fail Failure.Usage,
-        }
-        // Keep /proc available until the driver captures this phase's I/O and peak RSS.
-        std.sys.Stdio.write_out("done\n")?
-        let input = std.bytes.Bytes.new()
-        let _ = std.sys.Stdio.read_in(mut input)?
+pub fn scale() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 3 { fail Failure.Usage }
+    let path = args[1]
+    let n = std.num.parse_u64(args[2]) catch { _ => fail Failure.Usage }
+    if n < 100 || n > 10000000 { fail Failure.Usage }
+    let indexed = n <= 100000
+    match args[0] {
+        "vectors" => scale_vectors(path)?,
+        "ingest" => scale_ingest(path, n, indexed)?,
+        "reads" => scale_reads(path, n, indexed)?,
+        "updates" => scale_updates(path, n)?,
+        "pin" => scale_pin(path, n)?,
+        "retain" => scale_retain(path, n)?,
+        "restore" => scale_restore(path, n)?,
+        _ => fail Failure.Usage,
     }
+    // Keep /proc available until the driver captures this phase's I/O and peak RSS.
+    std.sys.Stdio.write_out("done\n")?
+    let input = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut input)?
 }
