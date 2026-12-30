@@ -45,6 +45,11 @@ priv fn Historical.snapshot_batch(h: Historical) -> Batch fails { Error } {
     let batch = Batch {}
     h.rows.for_each { _, v => batch.vertices.push(v.clone()) }
     h.links.for_each { _, e => batch.edges.push(e.clone()) }
+    sort_records(mut batch)?
+    batch
+}
+
+priv fn sort_records(mut batch: Batch) fails { Error } {
     batch.vertices.sort_by { a, b =>
         if a.id < b.id { .Less } else if a.id == b.id { .Equal } else { .Greater }
     }
@@ -53,7 +58,6 @@ priv fn Historical.snapshot_batch(h: Historical) -> Batch fails { Error } {
         let kb = edge_key(b, .Out)?
         std.bytes.cmp(ka, kb)
     }?
-    batch
 }
 
 pub fn Database.history_start(mut db: Database) -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
@@ -226,10 +230,18 @@ pub fn Database.diff(mut db: Database, branch: str) -> Batch needs { std.sys.Fs 
 pub fn Database.conflicts(mut db: Database, branch: str) -> Vec<str>
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let mark = reference(mut db, branch)?
-    branch_conflicts(mut db, mark)?
+    inspect_branch(mut db, mark)?.conflicts
 }
 
-priv fn branch_conflicts(mut db: Database, mark: Reference) -> Vec<str>
+// Keep the checked post-merge image so publication does not replay the
+// entire journal and validate the same patch a second time.
+priv struct BranchInspection {
+    pub conflicts: Vec<str>,
+    pub main: Historical = Historical { revision: 0 },
+    pub patch: Option<Reference> = .None,
+}
+
+priv fn inspect_branch(mut db: Database, mark: Reference) -> BranchInspection
     needs { std.sys.Fs } fails { Error, kv.Error } {
     if !mark.writable { fail Error.InvalidRecord }
     let pinned = db.catalog_as_of(mark.base)?
@@ -273,14 +285,18 @@ priv fn branch_conflicts(mut db: Database, mark: Reference) -> Vec<str>
         }
     }
     if extended(mark) {
-        let base = db.as_of(mark.base)?
         let head = db.revision()?
         let main = db.as_of(head)?
-        deletion_conflicts(base, main, mark, mut conflicts)?
+        if !mark.deleted.is_empty() && head != mark.base {
+            let base = db.as_of(mark.base)?
+            deletion_conflicts(base, main, mark, mut conflicts)?
+        } else {
+            let _ = branch_ids(mark.deleted, mark.delta)?
+        }
         if conflicts.is_empty() {
             let patch = merge_patch(main, mark)
             match try apply_reference(mut main, patch) {
-                .Ok(_) => {}
+                .Ok(_) => { return BranchInspection { conflicts, main, patch: .Some(patch) } }
                 .Err(e) => {
                     if e == Error.Duplicate { conflicts.push("unique key") }
                     else if e == Error.InvalidRecord { conflicts.push("schema data") }
@@ -289,13 +305,14 @@ priv fn branch_conflicts(mut db: Database, mark: Reference) -> Vec<str>
             }
         }
     }
-    conflicts
+    BranchInspection { conflicts }
 }
 
 pub fn Database.merge(mut db: Database, branch: str) needs { std.sys.Fs } fails { Error, kv.Error } {
     let mark = reference(mut db, branch)?
-    if !branch_conflicts(mut db, mark)?.is_empty() { fail Error.Conflict }
-    if extended(mark) { publish_branch(mut db, mark)? }
+    let inspected = inspect_branch(mut db, mark)?
+    if !inspected.conflicts.is_empty() { fail Error.Conflict }
+    if inspected.patch is .Some(patch) { publish_branch(mut db, patch, inspected.main)? }
     else {
         let c = db.catalog()?
         publish(mut db, mark.delta, false, c, branch, Archive {})?
@@ -306,10 +323,13 @@ pub fn Database.merge(mut db: Database, branch: str) needs { std.sys.Fs } fails 
 pub fn Database.retain_from(mut db: Database, revision: u64) needs { std.sys.Fs } fails { Error, kv.Error } {
     let floor = db.history_start()?
     if revision == floor { return }
+    let head = db.revision()?
+    if revision < floor || revision > head { fail Error.InvalidRecord }
+    // A pin alone rules out this checkpoint. Check it before decoding
+    // any journal pages or accumulating the prefix's deletion batch.
+    let _ = validate_references(mut db, revision, head)?
     let batch = kv.WriteBatch.new()
     let state = replay_prefix(mut db, revision, true, mut batch)?
-    let head = db.revision()?
-    let _ = validate_references(mut db, revision, head)?
     let event = Change { revision, batch: state.snapshot_batch()?, schema: .Some(state.catalog.clone()) }
     stage_revision(mut batch, event)?
     // Unchanged rows still witness this checkpoint under their primary
@@ -529,14 +549,20 @@ pub struct Comparison {
 }
 
 priv fn changed_records(from: Historical, to: Historical) -> Batch fails { Error } {
-    let source = from.snapshot_batch()?
     let changed = Batch {}
-    for v in source.vertices {
-        if to.vertex(v.id) != .Some(v.clone()) { changed.vertices.push(v.clone()) }
+    // Compare in place. Only the usually small delta needs copying and
+    // sorting into the canonical snapshot order.
+    for id in from.rows.keys_view() {
+        let .Some(v) = from.rows.get_view(id) else { fail Error.Corrupt }
+        if to.rows.get_view(id) is .Some(other) { if other == v { continue } }
+        changed.vertices.push(v.clone())
     }
-    for e in source.edges {
-        if to.edge(e.src, e.label, e.dst)? != .Some(e.clone()) { changed.edges.push(e.clone()) }
+    for key in from.links.keys_view() {
+        let .Some(e) = from.links.get_view(key) else { fail Error.Corrupt }
+        if to.links.get_view(key) is .Some(other) { if other == e { continue } }
+        changed.edges.push(e.clone())
     }
+    sort_records(mut changed)?
     changed
 }
 
@@ -546,7 +572,7 @@ pub fn Database.compare_main(mut db: Database, name: str) -> Comparison
     let main = Historical { revision: db.revision()?, catalog: db.catalog()? }
     let named = Historical { revision: mark.base, catalog: db.branch_catalog(name)? }
     compare_touched(mut db, mark, mut main, mut named)?
-    let conflicts: Vec<str> = if mark.writable { branch_conflicts(mut db, mark)? } else { [] }
+    let conflicts: Vec<str> = if mark.writable { inspect_branch(mut db, mark)?.conflicts } else { [] }
     Comparison {
         named: changed_records(named, main)?, main: changed_records(main, named)?,
         schema_changed: named.catalog != main.catalog, conflicts,

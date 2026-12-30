@@ -1,5 +1,36 @@
 namespace vein
 
+test "retention checks range and pins before replay and still detects damage after unpin" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pinned")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.name_snapshot("pin")?
+        db.branch("proposal", "pin")?
+        db.drop_reference("pin")?
+        db.commit(Batch { vertices: [named(1, "a")] })?
+        // A missing event makes any attempted prefix replay fail.
+        db.raw.delete(journal_key(2))?
+        let invalid = try { db.retain_from(3)?; false } catch {
+            Error.InvalidRecord => true
+            e => fail e
+        }
+        assert invalid
+        let pinned = try { db.retain_from(2)?; false } catch {
+            Error.Conflict => true
+            e => fail e
+        }
+        assert pinned && db.history_start()? == 1 && db.revision()? == 2
+        db.drop_reference("proposal")?
+        let corrupt = try { db.retain_from(2)?; false } catch {
+            Error.Corrupt => true
+            e => fail e
+        }
+        assert corrupt && db.history_start()? == 1 && db.revision()? == 2
+    }
+}
+
 test "named histories maintain a shared base, disjoint edits merge and conflicts survive reopen" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("history")?

@@ -99,8 +99,15 @@ priv fn secondary_entry(ix: Index, row: Vertex) -> Option<kv.Entry> fails { Erro
 priv fn stage_derived(mut db: Database, mut batch: kv.WriteBatch, c: Catalog,
     rows: Vec<Vertex>, changed: Set<u64>, fresh: bool, minimum: u64)
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    stage_derived_delta(mut db, mut batch, c, rows, changed, fresh, minimum, Map.new())?
+}
+
+// An extended merge may have already released some owners. Account for
+// their removed postings together with every upsert in a single update.
+priv fn stage_derived_delta(mut db: Database, mut batch: kv.WriteBatch, c: Catalog,
+    rows: Vec<Vertex>, changed: Set<u64>, fresh: bool, minimum: u64, move removed: Map<str, Corpus>)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
     let added: Map<str, Corpus> = Map.new()
-    let removed: Map<str, Corpus> = Map.new()
     let reserved: Set<Vec<u8>> = Set.new()
     for row in rows {
         if !row.name.is_empty() { reserve_name(mut db, mut batch, row, changed, fresh, mut reserved)? }

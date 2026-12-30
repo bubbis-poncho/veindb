@@ -173,44 +173,54 @@ priv fn deletion_conflicts(base: Historical, main: Historical, mark: Reference, 
     }
 }
 
-// One storage write publishes the graph changes, rebuilt derived keys,
+// One storage write publishes the graph changes, updated derived keys,
 // optional catalog, reference removal, and exactly one journal revision.
-priv fn publish_branch(mut db: Database, mark: Reference)
+priv fn publish_branch(mut db: Database, patch: Reference, main: Historical)
     needs { std.sys.Fs } fails { Error, kv.Error } {
-    let head = db.revision()?
-    let main = db.as_of(head)?
-    let patch = merge_patch(main, mark)
-    let c = main.catalog.clone()
+    let head = main.revision
     if !extended(patch) {
-        publish(mut db, patch.delta, false, c, patch.name, Archive {})?
+        publish(mut db, patch.delta, false, main.catalog, patch.name, Archive {})?
         return
     }
-    apply_reference(mut main, patch)?
     let batch = kv.WriteBatch.new()
     if head == std.u64.MAX { fail Error.TooLarge }
     let floor = db.history_start()?
+    let rebuild = patch.schema.is_some()
+    let removed: Map<str, Corpus> = Map.new()
+    let known: Set<u64> = Set.new()
     for id in patch.deleted {
-        if displace_vertex(mut db, mut batch, id, floor)?.is_none() { fail Error.Corrupt }
+        let .Some(old) = displace_vertex(mut db, mut batch, id, floor)? else { fail Error.Corrupt }
         batch.delete(vertex_key(id))
+        if !rebuild {
+            // Release old keys before any replacement claims them.
+            if !old.name.is_empty() { batch.delete(name_key(old.kind, old.name)?) }
+            for ix in main.catalog.indexes {
+                for entry in index_entries(ix, old, mut removed)? { batch.delete(entry.key) }
+            }
+        }
     }
     for v in patch.delta.vertices {
-        let _ = displace_vertex(mut db, mut batch, v.id, floor)?
+        let _ = known.insert(v.id)
+        if rebuild { let _ = displace_vertex(mut db, mut batch, v.id, floor)? }
         batch.put(vertex_key(v.id), encode_at(v, head + 1)?)
     }
     let touched: Set<Vec<u8>> = Set.new()
-    let known: Set<u64> = Set.new()
-    let rows: Vec<Vertex> = []
-    for id in main.rows.keys_view() {
-        let .Some(v) = main.rows.lookup(id) else { fail Error.Corrupt }
-        let _ = known.insert(id)
-        rows.push(v)
-    }
     for e in patch.delta.edges { stage_edge(mut db, mut batch, mut touched, known, e, false, head + 1, floor)? }
     for e in patch.delta.unlinks { stage_edge(mut db, mut batch, mut touched, known, e, true, head + 1, floor)? }
-    let _ = db.raw.scan_prefix_each(b"X", { k, _ => batch.delete(k) })?
-    let _ = db.raw.scan_prefix_each(b"N", { k, _ => batch.delete(k) })?
-    stage_derived(mut db, mut batch, main.catalog, rows, known, true, 0)?
-    if patch.schema.is_some() { batch.put(b"C", std.json.encode(main.catalog)) }
+    if rebuild {
+        let rows: Vec<Vertex> = []
+        main.rows.for_each { _, v => rows.push(v.clone()) }
+        let _ = db.raw.scan_prefix_each(b"X", { k, _ => batch.delete(k) })?
+        let _ = db.raw.scan_prefix_each(b"N", { k, _ => batch.delete(k) })?
+        stage_derived(mut db, mut batch, main.catalog, rows, known, true, 0)?
+        batch.put(b"C", std.json.encode(main.catalog))
+    } else {
+        // The catalog is unchanged. Check new owners against all touched
+        // IDs, including owners deleted in this same atomic publication.
+        for id in patch.deleted { let _ = known.insert(id) }
+        stage_derived_delta(mut db, mut batch, main.catalog, patch.delta.vertices,
+            known, false, 0, move removed)?
+    }
     erase_reference(mut db, mut batch, patch.name)?
     record_change(mut db, mut batch, Change {
         batch: patch.delta, schema: patch.schema, merge_deletes: .Some(patch.deleted),
