@@ -1,0 +1,93 @@
+namespace vein
+
+// A second flush forces the L0 merge, an L1 → L2 move and the L2 → L3
+// compression rewrite. All user mutations have already been acknowledged
+// when the cut is armed, including the tombstone and displaced blob.
+priv fn multilevel_cut(at: u64, before: bool, seed: u64) -> u64
+    needs { std.sim.Disk, std.r#test.Asserts } fails { Error, kv.Error, std.sys.IoError } {
+    let opts = DatabaseOptions {
+        l0_trigger: 2, l1_max_bytes: 1, level_ratio: 128,
+        target_file_bytes: 4096, blob_threshold: 32,
+    }
+    let old = product(1, "X", 20, true)
+    let gone = product(2, "Y", 30, true)
+    let new = product(1, "X", 21, true)
+    let initial = Batch { vertices: [old.clone(), gone.clone()] }
+    let update = Batch { vertices: [new.clone()] }
+    let events: u64 = 0
+    provide { std.sys.SimFs } {
+        let db = Database.create_with("/source", opts)?
+        {
+            errdefer db.close_quiet()
+            db.commit(initial)?
+            db.flush()?
+            assert db.storage_stats().level_counts == [1, 0, 0, 0, 0]
+            let pin = db.snapshot()
+            defer end_read(mut db, move pin)
+            db.commit(update)?
+            db.remove(2, .Restrict)?
+            assert db.revision()? == 4
+            let _ = std.sim.Disk.run(.Cut { at, before })?
+            let flushed = (try db.flush()).is_ok()
+            let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.InvalidRecord }
+            events = edges
+            assert hit == (at != 0)
+            if at == 0 {
+                let stats = db.storage_stats()
+                assert flushed && events > 0 && stats.auto_compact_faults == 0
+                assert stats.level_counts == [0, 0, 0, 1, 0]
+                assert stats.rewritten_table_bytes > stats.level_bytes[3] && stats.blob_files >= 2
+                assert db.vertex_at(pin, 1)? == .Some(old.clone())
+                assert db.vertex_at(pin, 2)? == .Some(gone.clone())
+            }
+            let _ = std.sim.Disk.run(.CutCrash { seed })?
+        }
+        db.close_quiet()
+    }
+
+    // Reconstruct expectations from the successful operations, independent of
+    // the recovery path. A second open must agree even after orphan cleanup.
+    let journal = [
+        Change { revision: 1, schema: .Some(Catalog {}) },
+        Change { revision: 2, batch: initial },
+        Change { revision: 3, batch: update },
+        Change { revision: 4, removed: .Some(2) },
+    ]
+    provide { std.sys.SimFs } {
+        for _ in 0..2 {
+            let db = Database.open_with("/source", opts)?
+            {
+                errdefer db.close_quiet()
+                assert db.revision()? == 4 && db.history_start()? == 1
+                assert db.verify()? == Counts { vertices: 1, edges: 0 }
+                assert db.changes(0, 5)? == journal
+                assert db.vertex(1)? == .Some(new.clone()) && db.vertex(2)?.is_none()
+                assert db.vertex_as_of(1, 2)? == .Some(old.clone())
+                assert db.vertex_as_of(1, 3)? == .Some(new.clone())
+                assert db.vertex_as_of(2, 3)? == .Some(gone.clone())
+                assert db.vertex_as_of(2, 4)?.is_none()
+            }
+            db.close()?
+        }
+    }
+    events
+}
+
+test "power loss at every automatic multilevel compaction mutation preserves acknowledged revisions" {
+    let edges: u64 = 0
+    provide { std.sim.SimDisk } {
+        edges = multilevel_cut(0, false, 1)?
+    }
+    for at in 1..=edges {
+        for before in [true, false] {
+            for seed in 0..4 {
+                provide { std.sim.SimDisk } {
+                    let _ = multilevel_cut(at, before, seed)?
+                }
+            }
+        }
+    }
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("multilevel_edges=$edges cuts=${edges * 8}\n")?
+    }
+}
