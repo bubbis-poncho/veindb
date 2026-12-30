@@ -192,3 +192,38 @@ test "scrub handles compressed event limits, byte-only page cuts and legacy stor
         assert cursor.keys() == db.raw.count()?
     }
 }
+
+test "large journal pages split on probes without copying or skipping unchecked records" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scrub-events")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        for rev in 0..4 {
+            let rows = Batch {}
+            for id in 0..16 { rows.vertices.push(Vertex { id, kind: "Row", props: "{\"value\":$rev}" }) }
+            db.commit(rows)?
+        }
+        let cursor = db.scrub()?
+        let budget = ScrubBudget { max_keys: 256, max_probes: 32 }
+        let first = db.scrub_page(mut cursor, budget)?
+        assert first.probes == 1 && cursor.journal == 1
+        let prior = cursor.keys()
+        let failed: Option<ScrubPage> = try db.scrub_page(mut cursor, ScrubBudget { max_probes: 31 })
+        assert failed.is_none() && cursor.keys() == prior && cursor.journal == 1
+        for rev in 2..=5 {
+            let page = db.scrub_page(mut cursor, budget)?
+            assert page.keys == 1 && cursor.journal == rev
+            assert page.probes == (if rev == 5 { 16 } else { 32 })
+            let .Some(data) = db.raw.get(journal_key(rev))? else { fail Error.Corrupt }
+            assert page.bytes == data.len() + 9
+        }
+        while !cursor.done() { let _ = db.scrub_page(mut cursor, budget)? }
+        assert cursor.keys() == db.raw.count()?
+        let path = tmp.join("copy")?
+        assert db.copy_to(path, budget)? == db.verify()?
+        let copy = Database.open(path)?
+        defer copy.close_quiet()
+        assert copy.backup()? == db.backup()?
+    }
+}

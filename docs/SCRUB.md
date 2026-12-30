@@ -28,6 +28,10 @@ returns zero additional work on the same unchanged handle.
   key, preserving keys with a common prefix. It stops at the key limit or
   before adding a pair that exceeds the byte limit. To avoid a nested
   storage scan, point lookups run after the source page closes.
+- A page can end early before another journal event would risk exhausting
+  the remaining probes. After the last journal entry, other key families
+  resume on the next page. Only the verified prefix advances the cursor,
+  contributes to returned counts and can be copied by `copy_to`.
 - Defaults are 256 keys, 16 MiB of source key and value bytes and 65,536
   point probes per call. Probes include name and derived entry checks,
   retained version witnesses, branch headers and owners, both edge
@@ -38,6 +42,15 @@ returns zero additional work on the same unchanged handle.
   limit, or the page exceeds the probe allowance, the call returns
   `TooLarge`. A failed page leaves the cursor unchanged. Lower the key
   limit or increase the exhausted allowance and retry.
+- Allow two probes per vertex, edge or deleted vertex in the largest
+  journal event, one per explicit unlink and one per catalog change.
+  For example, a 2,000-vertex update needs up to 4,000 probes. The
+  default budget can accommodate at least 16 such events on an otherwise
+  empty page. A 100,000-vertex checkpoint with a catalog can require
+  200,001 probes and enough bytes for its entire decoded event.
+  Lowering `max_keys` cannot split a single event. For thousands of
+  large events, choosing a smaller `max_keys` near the expected event
+  count per page limits rereading of unverified entries.
 - These are logical work limits. The storage reader can fetch the next
   value to determine whether it fits. A catalog, each individual record
   and journal event, and temporary arrays for decoding or regenerating

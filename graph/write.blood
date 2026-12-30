@@ -63,15 +63,16 @@ priv fn publish(mut db: Database, changes: Batch, fresh: bool, c: Catalog, merge
     let floor = if changes.edges.is_empty() && changes.unlinks.is_empty() { 1 } else { db.history_start()? }
     let known: Set<u64> = Set.new()
     let touched: Set<Vec<u8>> = Set.new()
+    let minimum = std.u64.MAX
     for v in changes.vertices {
+        minimum = std.num.min(minimum, v.id)
         if !valid_vertex(v) {
             fail Error.InvalidRecord
         }
         if !known.insert(v.id) { fail Error.Duplicate }
         if revision != 0 { batch.put(vertex_key(v.id), encode_at(v, revision)?) }
     }
-    stage_indexes(mut db, mut batch, c, changes.vertices, known, fresh)?
-    stage_names(mut db, mut batch, changes.vertices, known, fresh)?
+    stage_derived(mut db, mut batch, c, changes.vertices, known, fresh, minimum)?
     for e in changes.edges {
         stage_edge(mut db, mut batch, mut touched, known, e, false, revision, floor)?
     }

@@ -20,37 +20,20 @@ pub fn Database.resolve(mut db: Database, kind: str, name: str) -> Option<u64>
     .Some(std.bytes.load_u64_be(value, 0))
 }
 
-// First reserve all final names. A batch can swap two names without an
-// intermediate conflict. Only remove former names that nobody will own.
-priv fn stage_names(mut db: Database, mut batch: kv.WriteBatch, rows: Vec<Vertex>,
-    changed: Set<u64>, fresh: bool) needs { std.sys.Fs } fails { Error, kv.Error } {
-    let reserved: Set<Vec<u8>> = Set.new()
-    for v in rows {
-        if v.name.is_empty() { continue }
-        let key = name_key(v.kind, v.name)?
-        if !fresh {
-            if db.resolve(v.kind, v.name)? is .Some(owner) {
-                if !changed.contains(owner) { fail Error.Duplicate }
-            }
+// A name and a secondary entry use disjoint prefixes. Reserve them in
+// one set so displacement can release both with one old-row read.
+priv fn reserve_name(mut db: Database, mut batch: kv.WriteBatch, row: Vertex,
+    changed: Set<u64>, fresh: bool, mut reserved: Set<Vec<u8>>)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let key = name_key(row.kind, row.name)?
+    if !fresh {
+        if db.raw.get(key)? is .Some(owner) {
+            if owner.len() != 8 { fail Error.Corrupt }
+            if !changed.contains(std.bytes.load_u64_be(owner, 0)) { fail Error.Duplicate }
         }
-        let value = std.bytes.Bytes.new()
-        value.push_u64_be(v.id)
-        batch.put(key, value)
-        if !reserved.insert(std.bytes.Bytes.into_vec(move key)) { fail Error.Duplicate }
     }
-    if fresh { return }
-    if rows.is_empty() { return }
-    if rows.len() >= 16 {
-        let minimum = std.u64.MAX
-        for v in rows { minimum = std.num.min(minimum, v.id) }
-        if append_range(db, minimum)? { return }
-    }
-    let floor = db.history_start()?
-    for v in rows {
-        let .Some(old) = displace_vertex(mut db, mut batch, v.id, floor)? else { continue }
-        if old.name.is_empty() { continue }
-        let key = name_key(old.kind, old.name)?
-        let bytes = std.bytes.Bytes.into_vec(move key)
-        if !reserved.contains(bytes) { batch.delete(bytes) }
-    }
+    let value = std.bytes.Bytes.new()
+    value.push_u64_be(row.id)
+    batch.put(key, value)
+    if !reserved.insert(key.into_vec()) { fail Error.Duplicate }
 }

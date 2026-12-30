@@ -109,7 +109,7 @@ priv fn scrub_edge(mut db: Database, mut cursor: ScrubCursor, item: kv.Entry,
 // Forward witnesses prove membership. Counting all keys in each derived
 // family then detects orphans without retaining a global set of identifiers.
 priv fn scrub_item(mut db: Database, mut cursor: ScrubCursor, item: kv.Entry,
-    mut page: ScrubPage, budget: ScrubBudget) needs { std.sys.Fs } fails { Error, kv.Error } {
+    mut page: ScrubPage, budget: ScrubBudget) -> bool needs { std.sys.Fs } fails { Error, kv.Error } {
     if item.key.is_empty() { fail Error.Corrupt }
     match item.key[0] {
         'V' => scrub_vertex(mut db, mut cursor, item, mut page, budget)?
@@ -124,14 +124,25 @@ priv fn scrub_item(mut db: Database, mut cursor: ScrubCursor, item: kv.Entry,
         }
         'X' => scrub_secondary(mut cursor, item)?
         'J' => {
-            let event = scrub_journal(mut cursor, item, budget.max_bytes)?
+            let event = scrub_journal(cursor, item, budget.max_bytes)?
+            // A live value costs one probe and a displaced value costs two.
+            // End this page before starting a large event. An indivisible
+            // event that exceeds the whole allowance still fails TooLarge.
+            let values = event.batch.vertices.len() + event.batch.edges.len()
+            let minimum = values + event.batch.unlinks.len() + 2 * event.deleted_ids().len() +
+                (if event.schema.is_some() { 1 } else { 0 })
+            if page.probes > 0 && minimum <= budget.max_probes &&
+                minimum + values > budget.max_probes - page.probes { return false }
             cursor.expected_versions += verify_revision(mut db, event, cursor.floor, mut page, budget)?
+            if event.schema is .Some(c) { cursor.history = c.clone() }
+            cursor.journal = event.revision
         }
         'R' => { cursor.versions += 1 }
         'H' => scrub_reference(cursor, item)?
         'B' => scrub_overlay(mut db, mut cursor, item, mut page, budget)?
         _ => scrub_metadata(mut cursor, item)?
     }
+    true
 }
 
 /// A rejected page leaves the continuation untouched. An exact multiple
@@ -164,7 +175,21 @@ priv fn checked_page(mut db: Database, mut cursor: ScrubCursor, budget: ScrubBud
     })?
     if stop && items.is_empty() { fail Error.TooLarge }
     let next = cursor.clone()
-    for item in items { scrub_item(mut db, mut next, item, mut page, budget)? }
+    let checked: u64 = 0
+    for item in items {
+        // Keep the remaining probe budget of a journal page separate
+        // from the following primary and index checks.
+        if next.journal != cursor.journal && !item.key.is_empty() && item.key[0] != 'J' { break }
+        if !scrub_item(mut db, mut next, item, mut page, budget)? { break }
+        checked += 1
+    }
+    // copy_to must consume only the verified prefix.
+    while items.len() > checked {
+        let extra = items.pop() catch { _ => fail Error.Corrupt }
+        page.keys -= 1
+        page.bytes -= extra.key.len() + extra.value.len()
+        stop = true
+    }
     next.scanned += page.keys
     if stop {
         next.start.clear()

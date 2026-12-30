@@ -71,3 +71,51 @@ test "invalid properties and conflicting mutations reject the whole batch" {
         assert db.verify()?.vertices == 0
     }
 }
+
+test "suffix appends retain uniqueness and mixed batches displace names and posting lists together" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("staging")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.migrate(word_catalog())?
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Doc", name: "one", props: r#"{"label":"A","body":"tree"}"# },
+            Vertex { id: 2, kind: "Doc", name: "two", props: r#"{"label":"B","body":"tree tree"}"# },
+        ] })?
+        db.flush()?
+        let rows = Batch {}
+        for id in 10..26 {
+            rows.vertices.push(Vertex { id, kind: "Doc", name: "n-$id", props: r#"{"body":"branch"}"# })
+        }
+        let rev = db.revision()?
+        rows.vertices[0].name = "one"
+        let dup_name: Option<()> = try db.commit(rows)
+        rows.vertices[0].name = "n-10"
+        rows.vertices[0].props = r#"{"label":"B"}"#
+        let dup_key: Option<()> = try db.commit(rows)
+        assert dup_name.is_none() && dup_key.is_none() && db.revision()? == rev
+        rows.vertices[0].props = r#"{"body":"branch"}"#
+        db.commit(rows)?
+        assert read_corpus(mut db, "terms")? == (Corpus { docs: 18, tokens: 19 })
+        entries_swap(mut db)?
+        assert db.resolve("Doc", "one")? == .Some(2)
+        assert db.resolve("Doc", "two")? == .Some(1)
+        assert db.index_range("label", [r#""A""#], .None, .None, 1)?[0].id == 2
+        assert db.index_range("label", [r#""B""#], .None, .None, 1)?[0].id == 1
+        assert db.search_postings("terms", SearchQuery { text: "tree" })?.is_empty()
+        assert read_corpus(mut db, "terms")? == (Corpus { docs: 34, tokens: 36 })
+        assert db.raw.scan_prefix(b"RV")?.len() == 2
+        assert scrub_all(mut db)? == db.verify()?
+    }
+}
+
+priv fn entries_swap(mut db: Database) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let mixed = Batch {}
+    for id in 100..116 {
+        mixed.vertices.push(Vertex { id, kind: "Doc", props: r#"{"body":"one"}"# })
+    }
+    mixed.vertices.push(Vertex { id: 2, kind: "Doc", name: "one", props: r#"{"label":"A","body":"delta"}"# })
+    mixed.vertices.push(Vertex { id: 1, kind: "Doc", name: "two", props: r#"{"label":"B","body":"delta one two"}"# })
+    db.commit(mixed)?
+}
