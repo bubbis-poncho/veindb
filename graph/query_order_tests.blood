@@ -216,3 +216,28 @@ test "reversed scalar encodings preserve null sparsity, escaped strings, extrema
         assert (try check_catalog(Catalog { version: 1, indexes: [ix] })).is_err()
     }
 }
+
+test "secondary lookup reuses buffers without replacing the point cache or hiding missing rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("secondary-lookup")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            product(1, "longer-name", 10, true), product(2, "b", 20, true), product(3, "c", 30, true),
+        ] })?
+        db.migrate(products())?
+        let q = Query.prepare("select id, props.price from Product where active=true and group='book' and price>=10 order by price limit 2")?
+        assert db.explain(q)?.ordering == .Source
+        let point = db.vertex(3)?
+        let result = db.query(q, QueryBudget {})?
+        assert result.rows == [[SqlValue.UInt(1), .UInt(10)], [SqlValue.UInt(2), .UInt(20)]]
+        assert db.raw.recent_vertex == point
+        db.raw.delete(vertex_key(2))?
+        let refused = try { let _ = db.query(q, QueryBudget {})?; false } catch {
+            Error.Corrupt => true
+            e => fail e
+        }
+        assert refused
+    }
+}

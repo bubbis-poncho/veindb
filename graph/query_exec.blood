@@ -5,8 +5,12 @@ priv fn sql_field(v: Vertex, field: str) -> SqlValue fails { Error } {
     if field == "kind" { return .Text(v.kind.clone()) }
     if field == "name" { return .Text(v.name.clone()) }
     if field == "props" { return .Text(v.props.clone()) }
-    let key = if field.starts_with("props.") { field[6..field.len()].clone() } else { field.clone() }
-    let item = std.json.Cursor.new(v.props).get_field(key) catch { _ => fail Error.Corrupt }
+    let cursor = std.json.Cursor.new(v.props)
+    let item = if field.starts_with("props.") {
+        cursor.get_field(field[6..field.len()]) catch { _ => fail Error.Corrupt }
+    } else {
+        cursor.get_field(field) catch { _ => fail Error.Corrupt }
+    }
     let .Some(c) = item else { return .Null }
     if (try c.as_null()).is_ok() { return .Null }
     if (try c.as_bool()) is .Ok(b) { return .Bool(b) }
@@ -162,12 +166,14 @@ priv fn QueryState.accept(mut state: QueryState, q: Query, budget: QueryBudget, 
     if state.stats.examined == budget.max_examined { fail Error.TooLarge }
     state.stats.examined += 1
     if v.kind != q.kind { return true }
+    let checked_order = false
     for p in q.predicates {
         if !satisfies(sql_field(v, p.field)?, p) { return true }
+        if state.ordering == .Source && p.field == q.order_by { checked_order = true }
     }
     state.stats.matched += 1
     let sorted = state.ordering == .Sort || state.ordering == .TopK
-    let key: SqlValue = if q.order_by.is_empty() { .Null } else { sql_field(v, q.order_by)? }
+    let key: SqlValue = if checked_order || q.order_by.is_empty() { .Null } else { sql_field(v, q.order_by)? }
     let replace = state.ordering == .TopK && state.pending.len() == q.limit
     if replace {
         if !(ordered_compare(key, v.id, state.pending[0], q.descending) is .Less) {
@@ -332,6 +338,10 @@ priv fn collect_rows(mut db: Database, q: Query, budget: QueryBudget, cancel: (Q
 priv fn index_candidates(mut db: Database, mut state: QueryState, q: Query, budget: QueryBudget,
     path: AccessPath, cancel: (QueryStats) -> bool, each: (Vec<SqlValue>) -> bool) needs { std.sys.Fs } fails { Error, kv.Error } {
     let start = path.lo.clone()
+    // Secondary scans visit distinct rows. Reuse the lookup buffers and
+    // leave the one-row point cache intact instead of cloning every row.
+    let key = std.bytes.Bytes.with_capacity(9)
+    let data = std.bytes.Bytes.new()
     while std.bytes.cmp(start, path.hi) is .Less {
         let ids: Vec<u64> = []
         let early = path.ordering == .Unordered || path.ordering == .Source
@@ -351,7 +361,12 @@ priv fn index_candidates(mut db: Database, mut state: QueryState, q: Query, budg
         })?
         if bad { fail Error.Corrupt }
         for id in ids {
-            let .Some(v) = db.vertex(id)? else { fail Error.Corrupt }
+            key.clear()
+            key.push_str("V")
+            key.push_u64_be(id)
+            data.clear()
+            if !db.raw.get_into(key, mut data)? { fail Error.Corrupt }
+            let v = decode_vertex(data, id)?
             if !state.accept(q, budget, v, each)? || !state.proceed(cancel) { return }
         }
         if next.is_empty() { break }
