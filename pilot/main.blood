@@ -8,6 +8,7 @@ pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
         if args.len() == 3 && args[0] == "qualify-copy" { qualify_copy(args[1], args[2])?; return }
         if !args.is_empty() && args[0] == "quality" { quality(args)?; return }
         if args.len() == 3 && args[0] == "storage-verify" { verify_sequential(args[1], args[2])?; return }
+        if !args.is_empty() && args[0] == "storage-trace" { storage_trace(args)?; return }
         if !args.is_empty() && args[0] == "storage-lab" { storage_lab(args)?; return }
         if args.len() == 3 && args[0] == "control" {
             control(args[1], args[2])?

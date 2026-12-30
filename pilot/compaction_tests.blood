@@ -1,0 +1,70 @@
+namespace pilot
+
+test "storage trace observes bootstrap, flush, compaction and same-id moves" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trace-steps")?
+        defer tmp.close_quiet()
+        let root = tmp.join("db")?
+        let config = vein.DatabaseOptions {
+            memtable_bytes: 65536, l0_trigger: 2, l1_max_bytes: 65536, target_file_bytes: 32768,
+        }
+        let output = provide { std.sys.Stdio.Capture } {
+            storage_trace(["storage-trace", root.clone(), "4000", std.json.encode(config), "sequential"])?
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        let version: u32 = 0
+        let blobs: u64 = 0
+        let merged = false
+        let moved = false
+        for line in output.lines() {
+            if !line.contains("\"phase\":\"manifest\"") { continue }
+            let event = std.json.decode<ManifestDelta>(line)?
+            assert event.previous == version && event.version > version
+            if version == 0 { assert event.version == 1 && event.wal_id == 0 }
+            if version == 1 { assert event.version == 3 && event.wal_id == 2 }
+            for file in event.added {
+                assert file.bytes > 0 && file.entries > 0 && file.min_seq <= file.max_seq
+                assert file.min_key <= file.max_key
+                if file.level == 1 && event.removed.len() == 2 { merged = true }
+                if file.level == 2 && event.removed.len() == 1 && file.id == event.removed[0].id {
+                    assert event.removed[0].level == 1 && event.removed[0].bytes == file.bytes
+                    moved = true
+                }
+            }
+            version = event.version
+            blobs += event.blobs_added.len()
+        }
+        let .Some(last) = kv.internal.manifest_load(root)? else { fail Failure.WrongResult }
+        assert version == last.version_id && merged && moved
+        assert blobs > 0 && blobs == last.blobs.len()
+        assert output.ends_with("{\"phase\":\"closed\"}\n")
+    }
+}
+
+test "failed manifest output cannot veto a durable publication" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trace-error")?
+        defer tmp.close_quiet()
+        let root = tmp.join("db")?
+        let trace = std.sync.Shared.new_mutex<TraceState>(TraceState {})
+        defer trace.release_mutex()
+        let row = scale_note(1, 1)
+        provide { std.sys.Stdio.BrokenPipe, TraceFs(root, trace.share()) } {
+            let db = vein.Database.create(root)?
+            {
+                errdefer db.close_quiet()
+                db.commit(vein.Batch { vertices: [row.clone()] })?
+                db.flush()?
+                assert db.storage_stats().auto_compact_faults == 0
+            }
+            db.close()?
+        }
+        let failed = std.sync.Shared.with_mutex<TraceState, bool>(trace) { mut state =>
+            state.fault == .Some(kv.Error.Io) && !state.pending
+        }
+        assert failed
+        let reader = vein.Database.open(root)?
+        defer reader.close_quiet()
+        assert reader.vertex(1)? == .Some(row.clone())
+    }
+}
