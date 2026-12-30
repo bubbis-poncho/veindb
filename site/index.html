@@ -87,7 +87,7 @@
         <div class="hero-copy">
           <div class="kicker">
             <svg width="14" height="19" viewBox="0 0 20 29" fill="currentColor" aria-hidden="true"><path d="M10 0C8 6 0 12 0 19A10 10 0 1 0 20 19C20 12 12 6 10 0Z"/></svg>
-            Built in Blood <span aria-hidden="true">/</span> v0.2.0 alpha
+            Built in Blood <span aria-hidden="true">/</span> v0.2.1 alpha
           </div>
           <h1>Yet another database<br />that <em>no-one</em> asked for.</h1>
           <p>VeinDB is an embedded database written in Blood. Query tables, traverse graphs and search text and vectors in one process. No server required.</p>
@@ -118,7 +118,7 @@
         <div class="section-head">
           <span class="eyebrow">Quickstart</span>
           <h2>Run it locally.</h2>
-          <p>Install <a href="https://github.com/bubbis-poncho/veindb/blob/main/CONTRIBUTING.md#prerequisites">Blood 0.0.27</a> and try the demo on Linux. You can also download the <a href="https://github.com/bubbis-poncho/veindb/releases/tag/v0.2.0">Linux x86-64 bundle or Python wheel</a>.</p>
+          <p>Install <a href="https://github.com/bubbis-poncho/veindb/blob/main/CONTRIBUTING.md#prerequisites">Blood 0.0.27</a> and try the demo on Linux. You can also download the <a href="https://github.com/bubbis-poncho/veindb/releases/tag/v0.2.1">Linux x86-64 bundle or Python wheel</a>.</p>
           <p>Keep existing stores untouched. Rebuild data in a fresh directory because the new storage engine rejects older SST v3 tables.</p>
         </div>
         <div class="command-box">
@@ -212,6 +212,7 @@ blood pkg fetch &amp;&amp; scripts/check
         <div class="section-head">
           <span class="eyebrow">The receipts</span>
           <h2>How fast is it?</h2>
+          <p>In <a href="https://github.com/bubbis-poncho/veindb/blob/main/docs/RELEASE-0.2.1.md">VeinDB 0.2.1</a>, a branch at the current revision used 32 MiB of peak worker memory through deletion on one million indexed items, down from 508 MiB. Checkpointing still builds a full image.</p>
           <p>VeinDB 0.2.0 completed 2,335,620 mixed operations over two hours on 10 million indexed items. A single writer committed 467,124 changes during the run. The final copy matched the expected revision. See the <a href="https://github.com/bubbis-poncho/veindb/blob/main/docs/RELEASE-0.2.0.md">test conditions and limits</a>.</p>
           <p>With Blood 0.0.27, 1,024 warm field lookups across three tables took 0.273 ms with <code>Database.open</code>, down from 7.291 ms. Mapped reads stayed near 0.214 ms. See the <a href="https://github.com/bubbis-poncho/veindb/blob/main/docs/BLOOD-0.0.27.md">60-pair comparison</a>.</p>
           <p>The charts below show the historical Blood 0.0.25 baseline. See the <a href="https://github.com/bubbis-poncho/veindb/tree/main/evidence">benchmark notes</a> for test conditions and scripts.</p>
