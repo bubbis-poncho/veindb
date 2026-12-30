@@ -200,3 +200,28 @@ test "storage diagnostics separate flush tables, rewritten tables and logical hi
         assert inventory.current > 0 && inventory.history > inventory.current && inventory.journal > 0
     }
 }
+
+test "initial flush consolidates overlapping tables at the output size target" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("overlap")?
+        defer tmp.close_quiet()
+        let opts = DatabaseOptions { target_file_bytes: 4096 }
+        let db = Database.create_with(tmp.join("main")?, opts)?
+        defer db.close_quiet()
+        for pass in 0..2 {
+            let b = Batch {}
+            for i in 0..100 {
+                let id = i * 2 + pass
+                b.vertices.push(Vertex { kind: "Row", id, props: "{\"value\":$id}" })
+            }
+            db.commit(b)?
+            db.flush()?
+            let s = db.storage_stats()
+            if pass == 0 { assert s.level_counts[0] == 1 && s.level_counts[2] == 0 }
+            else { assert s.level_counts[0] == 0 && s.level_counts[2] > 0 }
+        }
+        for id in 0..200 {
+            assert db.vertex(id)? == .Some(Vertex { kind: "Row", id, props: "{\"value\":$id}" })
+        }
+    }
+}

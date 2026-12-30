@@ -4,6 +4,7 @@ namespace vein
 // and recovery) resolves its immutable handles through the same pool.
 pub linear struct StorageEngine {
     priv db: kv.KvDb,
+    priv target_file_bytes: u64,
     priv recent_vertex: Option<Vertex> = .None,
     priv pool: std.sync.Shared<std.sync.Mutex<HandlePool>>,
 }
@@ -12,10 +13,11 @@ priv fn open_engine(path: str, cfg: kv.Config, budget: u64, mapped: bool) -> Sto
     needs { std.sys.Fs } fails { kv.Error } {
     let pool = std.sync.Shared.new_mutex<HandlePool>(HandlePool { stats: StorageStats { descriptor_budget: budget } })
     errdefer pool.release_mutex()
+    let target_file_bytes = cfg.target_file_bytes
     let db = provide { StorageFs(pool.share()) } {
         if mapped { kv.KvDb.open_mapped(path, cfg)? } else { kv.KvDb.open_with(path, cfg)? }
     }
-    StorageEngine { db, pool }
+    StorageEngine { db, pool, target_file_bytes }
 }
 
 pub fn StorageEngine.close(move engine: StorageEngine) needs { std.sys.Fs } fails { kv.Error } {
@@ -152,7 +154,12 @@ pub fn StorageEngine.blob_gc(mut e: StorageEngine, min_dead_pct: u64) -> u64
 // KV rewrites all tables here. Never call this on an established store.
 priv fn seal_initial_run(mut e: StorageEngine) needs { std.sys.Fs } fails { kv.Error } {
     let stats = e.db.stats()
-    if stats.level_counts[0] < 8 || stats.level_bytes[0] > 268435456 || stats.active_snapshots != 0 { return }
+    // A first run spanning multiple key families can overlap on every
+    // table. Once there is enough data for a full output file, split it
+    // into disjoint key ranges so cold point gets need one table probe.
+    let files = stats.level_counts[0]
+    if files < 2 || (files < 8 && stats.level_bytes[0] < e.target_file_bytes) { return }
+    if stats.level_bytes[0] > 268435456 || stats.active_snapshots != 0 { return }
     // compact_to_level also collects dead blob segments. Bound all
     // immutable input, including a large value behind a tiny reference.
     if stats.blob_bytes > 268435456 - stats.level_bytes[0] { return }
