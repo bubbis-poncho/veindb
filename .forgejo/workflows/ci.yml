@@ -30,13 +30,13 @@ jobs:
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
         with:
           path: .blood/archives
-          key: veindb-blood-linux-x86_64-0.0.27-cf8ed842
+          key: veindb-blood-linux-x86_64-0.0.28-6722f48e
       - name: Verify Blood and fetch the locked dependency
         shell: bash
         run: |
           set -euo pipefail
-          version=0.0.27
-          digest=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+          version=0.0.28
+          digest=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
           archive="blood-$version-linux-x86_64.tar.gz"
           mkdir -p .blood/archives .blood/compiler
           file=".blood/archives/$archive"

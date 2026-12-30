@@ -127,12 +127,12 @@ VeinDB isn't just "ported to Blood for fun"—Blood's type system solves four cl
 
 ## 30-Second Quickstart
 
-Install [Blood 0.0.27](CONTRIBUTING.md#prerequisites) and use a fresh directory for the demo. If you already use Blood's toolchain manager, run `blood toolchain install 0.0.27`.
+Install [Blood 0.0.28](CONTRIBUTING.md#prerequisites) and use a fresh directory for the demo. If you already use Blood's toolchain manager, run `blood toolchain install 0.0.28`.
 
 ```sh
 git clone https://github.com/bubbis-poncho/veindb.git
 cd veindb
-blood --version  # Expect blood 0.0.27
+blood --version  # Expect blood 0.0.28
 blood pkg fetch
 
 # Run the full test suite, typecheck, lint, and build ./vein-pilot
@@ -263,7 +263,7 @@ blood --frozen run web_explorer.main -- --db "$(mktemp -d)/atlas" --port 8080
 
 ## Honest Boundaries (Pre-Alpha)
 
-VeinDB is experimental and built on pre-alpha Blood `0.0.27`. Know the sharp edges before using it:
+VeinDB is experimental and built on pre-alpha Blood `0.0.28`. Know the sharp edges before using it:
 
 - **Single-process store ownership:** One application owns each directory on a trusted local filesystem. No network server, replication, or clustering (by design).
 - **Pre-1.0 disk format** — New stores use `vein/3` for indexed history and branch overlays. Rebuild `vein/2` data in a fresh directory. Preserve the original store with its matching binary until you verify the new one. See [history](docs/history.md).

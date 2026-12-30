@@ -2,7 +2,11 @@
 
 All notable changes to **VeinDB** are documented here.
 
-## Unreleased
+## [0.2.0]
+
+- **Deletes in a commit.** [`db.commit_with(changes, deletes, mode)`](docs/WRITE-V2.md#deletes-in-a-commit) publishes writes and vertex deletions as one revision. Deleted rows release their names and unique keys to the rest of the batch.
+- **The key behind a duplicate.** After a commit, merge or migration fails with `Error.Duplicate`, [`db.last_clash()`](docs/catalog.md#which-key-was-taken) gives the index or name, the rejected row and the stored owner. `Error` itself is unchanged.
+- Upgraded the workspace, CI and locked `kv` to [Blood 0.0.28](docs/BLOOD-0.0.28.md). `kv` has the same content as in 0.0.27, so stores need no rebuild.
 
 - **New store format `vein/3`** adds [indexed historical point reads](docs/history.md) and [keyed branch overlays](docs/BRANCHES.md). Rebuild `vein/2` stores in fresh directories. The extra version records increase write and storage costs.
 - Added [descending scalar index fields](docs/query.md) for early termination of ordered queries, with ascending ID ties.
