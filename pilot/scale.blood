@@ -35,6 +35,7 @@ priv fn scale_ingest(path: str, count: u64, indexed: bool)
                 id += 1
             }
             db.commit(batch)?
+            if id % 250000 == 0 { std.sys.Stdio.write_out("progress $id\n")? }
         }
         db.flush()?
         scale_sample("ingest", start, bytes)?
@@ -257,6 +258,11 @@ priv fn scale_vectors(path: str)
     db.close()?
 }
 
+priv fn scale_failure(e: kv.Error) -> kv.Error needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("scale kv.Error.$e")
+    e
+}
+
 pub fn scale() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     let args = std.os.args()
@@ -265,15 +271,30 @@ pub fn scale() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
     let n = std.num.parse_u64(args[2]) catch { _ => fail Failure.Usage }
     if n < 100 || n > 10000000 { fail Failure.Usage }
     let indexed = n <= 100000
-    match args[0] {
-        "vectors" => scale_vectors(path)?,
-        "ingest" => scale_ingest(path, n, indexed)?,
-        "reads" => scale_reads(path, n, indexed)?,
-        "updates" => scale_updates(path, n)?,
-        "pin" => scale_pin(path, n)?,
-        "retain" => scale_retain(path, n)?,
-        "restore" => scale_restore(path, n)?,
-        _ => fail Failure.Usage,
+    try {
+        match args[0] {
+            "vectors" => scale_vectors(path)?,
+            "ingest" => scale_ingest(path, n, indexed)?,
+            "reads" => scale_reads(path, n, indexed)?,
+            "updates" => scale_updates(path, n)?,
+            "pin" => scale_pin(path, n)?,
+            "retain" => scale_retain(path, n)?,
+            "restore" => scale_restore(path, n)?,
+            _ => fail Failure.Usage,
+        }
+    } catch {
+        kv.Error.Corrupt => fail scale_failure(.Corrupt)
+        kv.Error.Io => fail scale_failure(.Io)
+        kv.Error.CommitUnknown => fail scale_failure(.CommitUnknown)
+        kv.Error.KeyOutOfOrder => fail scale_failure(.KeyOutOfOrder)
+        kv.Error.KeyTooLarge => fail scale_failure(.KeyTooLarge)
+        kv.Error.InvalidOption => fail scale_failure(.InvalidOption)
+        kv.Error.Locked => fail scale_failure(.Locked)
+        kv.Error.Poisoned => fail scale_failure(.Poisoned)
+        kv.Error.Exhausted => fail scale_failure(.Exhausted)
+        kv.Error.NotFound => fail scale_failure(.NotFound)
+        kv.Error.Usage => fail scale_failure(.Usage)
+        e => fail e
     }
     // Keep /proc available until the driver captures this phase's I/O and peak RSS.
     std.sys.Stdio.write_out("done\n")?
