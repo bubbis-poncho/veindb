@@ -329,7 +329,10 @@ def main():
             print(json.dumps(dict(stage=stage, **fields), separators=(",", ":")), file=out, flush=True)
             os.fsync(out.fileno())
 
-        write("start", pilot_sha256=hashlib.sha256(pilot.read_bytes()).hexdigest(),
+        write("start", revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+              lock_sha256=hashlib.sha256(Path("package.lock").read_bytes()).hexdigest(),
+              blood=subprocess.check_output(["blood", "--version"], text=True).strip(),
+              pilot_sha256=hashlib.sha256(pilot.read_bytes()).hexdigest(),
               smoke=args.smoke, deaths=total * len(OWNERS) * len(OPS), archive_sizes=sizes)
         try:
             for owner in OWNERS:
