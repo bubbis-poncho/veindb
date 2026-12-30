@@ -151,6 +151,7 @@ pub fn Transaction.rollback_optimistic(mut tx: Transaction, token: u64) fails { 
 /// remains live so the caller can inspect its view before rolling it back.
 pub fn Transaction.commit_optimistic(mut tx: Transaction, token: u64)
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    tx.db.clash = .None
     let i = optimistic_index(tx, token)?
     let changes = validate_points(mut tx.db, tx.pending[i])?
     if tx.pending[i].ops != 0 { publish_changes(mut tx, changes)? }

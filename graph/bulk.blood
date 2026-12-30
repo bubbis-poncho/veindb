@@ -6,6 +6,7 @@ namespace vein
 /// Use commit for updates, links, named vertices and schema enforcement.
 pub fn Database.append_groups(mut db: Database, groups: Vec<Vec<Vertex>>) -> u64
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.clash = .None
     if groups.is_empty() || groups.len() > 1024 { fail Error.InvalidLimit }
     let catalog = db.catalog()?
     if !catalog.columns.is_empty() || !catalog.indexes.is_empty() { fail Error.Conflict }

@@ -26,19 +26,21 @@ Supported column types are int, uint, float, text, bool, array, object, decimal,
 
 ## Which key was taken
 
-`Error.Duplicate` carries no payload. After it, ask the owner, or the transaction, for the key:
+After a commit fails with `Error.Duplicate`, inspect `db.last_clash()` or `tx.last_clash()` on the same owner.
 
 ```blood
 db.commit(changes) catch {
     vein.Error.Duplicate => {
         match db.last_clash() {
-            .Some(.Index { name, id, owner }) => { /* index `name`, rejected row `id` */ }
-            .Some(.Name { kind, name, id, owner }) => { /* the vertex name within its kind */ }
-            .None => { /* the input lists one ID or edge twice */ }
+            .Some(key) => std.sys.Stdio.eprintln("Rejected key $key")
+            .None => std.sys.Stdio.eprintln("Repeated vertex ID or edge in the batch")
         }
+        fail vein.Error.Duplicate
     }
     e => fail e
 }
 ```
 
-`owner` is the stored row with that key. It is None when both rows are in the same batch, and in a migration. The next commit, merge, migration or branch edit clears the answer. Branch edits do not set it.
+`Clash.Index` gives the index name. `Clash.Name` gives the vertex kind and name. Both include the rejected row ID and the stored owner's ID. The owner is `None` if two rows in the batch conflict or a migration discovers a duplicate.
+
+Read the result before the next commit attempt, including a read-only optimistic commit. Removal, group append, merge, migration and branch edits also clear it. Branch edits do not set it. Use `db.conflicts(branch)` to inspect a branch that failed to merge with `Error.Conflict`.

@@ -311,6 +311,7 @@ priv fn inspect_branch(mut db: Database, mark: Reference) -> BranchInspection
 }
 
 pub fn Database.merge(mut db: Database, branch: str) needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.clash = .None
     let mark = reference(mut db, branch)?
     let inspected = inspect_branch(mut db, mark)?
     let BranchInspection { conflicts, patch, main } = move inspected

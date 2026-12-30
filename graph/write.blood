@@ -45,13 +45,13 @@ priv fn valid_vertex(v: Vertex) -> bool {
 
 pub fn Database.commit(mut db: Database, changes: Batch)
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.clash = .None
     let c = db.catalog()?
     publish(mut db, changes, false, c, "", Archive {})?
 }
 
 priv fn publish(mut db: Database, changes: Batch, fresh: bool, c: Catalog, merged: str, saved: Archive)
     needs { std.sys.Fs } fails { Error, kv.Error } {
-    db.clash = .None
     let batch = kv.WriteBatch.new()
     if fresh {
         check_catalog(c)?
@@ -138,6 +138,7 @@ pub enum Delete { Restrict, Cascade }
 /// label. Only incident keys enter the batch. A self-loop is removed once.
 pub fn Database.remove(mut db: Database, id: u64, mode: Delete)
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.clash = .None
     let batch = kv.WriteBatch.new()
     let floor = db.history_start()?
     let .Some(v) = displace_vertex(mut db, mut batch, id, floor)? else { fail Error.MissingVertex }

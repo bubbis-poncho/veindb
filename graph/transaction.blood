@@ -179,6 +179,7 @@ priv fn publish_changes(mut tx: Transaction, changes: Batch)
 /// Validation failure leaves the log available for correction or rollback.
 /// On storage failure, end the transaction and reopen to reconcile.
 pub fn Transaction.commit(mut tx: Transaction) needs { std.sys.Fs } fails { Error, kv.Error } {
+    tx.db.clash = .None
     if tx.active_optimistic() > 0 { fail Error.Conflict }
     let changes = Batch {}
     for i in 0..tx.vertices.len() {

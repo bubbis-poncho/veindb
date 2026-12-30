@@ -287,3 +287,74 @@ test "a combined commit can be the first write to a version one store" {
         assert db.as_of(1)?.vertex(8) == .Some(row.clone())
     }
 }
+
+test "conflicting and deletion merges clear previous write diagnostics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clash-merge")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a"), named(2,"b")] })?
+        db.name_snapshot("pin")?
+        db.branch("edit", "pin")?
+        db.branch("delete", "pin")?
+        db.edit_branch("edit", Batch { vertices: [named(2,"new")] })?
+        db.remove_branch("delete", 1, .Cascade)?
+        db.commit(Batch { vertices: [named(3,"new")] })?
+        let duplicate = Batch { vertices: [named(4,"a")] }
+        assert refusal(mut db, duplicate, [], .Cascade)? == .Some(.Duplicate)
+        assert db.last_clash().is_some()
+        let refused = try { db.merge("edit")?; false } catch { Error.Conflict => true, e => fail e }
+        assert refused && db.last_clash().is_none()
+        assert refusal(mut db, duplicate, [], .Cascade)? == .Some(.Duplicate)
+        assert db.last_clash().is_some()
+        db.merge("delete")?
+        assert db.last_clash().is_none() && db.vertex(1)?.is_none()
+    }
+}
+
+test "read-only and rejected commits clear the writer's previous duplicate" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clash-writer")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        let tx = db.begin()
+        defer tx.close_quiet()
+        tx.put_vertex(named(1,"a"))?
+        tx.commit()?
+        let writer = tx.begin_optimistic()?
+        let reader = tx.begin_optimistic()?
+        tx.stage_optimistic(writer, Batch { vertices: [named(2,"a")] })?
+        for i in 0..2 {
+            let refused = try { tx.commit_optimistic(writer)?; false } catch {
+                Error.Duplicate => true
+                e => fail e
+            }
+            assert refused && tx.last_clash() == .Some(.Name { kind: "File", name: "a", id: 2, owner: .Some(1) })
+            if i == 0 { tx.commit_optimistic(reader)? }
+            else {
+                let blocked = try { tx.commit()?; false } catch { Error.Conflict => true, e => fail e }
+                assert blocked
+            }
+            assert tx.last_clash().is_none()
+        }
+        tx.rollback_optimistic(writer)?
+    }
+}
+
+test "single deletes and append groups clear old clash owners" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clash-owner")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a")] })?
+        let duplicate = Batch { vertices: [named(2,"a")] }
+        assert refusal(mut db, duplicate, [], .Cascade)? == .Some(.Duplicate)
+        let _ = db.append_groups([[Vertex { id: 3, kind: "File" }]])?
+        assert db.last_clash().is_none()
+        assert refusal(mut db, duplicate, [], .Cascade)? == .Some(.Duplicate)
+        db.remove(1, .Restrict)?
+        assert db.last_clash().is_none()
+    }
+}
