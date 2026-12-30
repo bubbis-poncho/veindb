@@ -196,6 +196,24 @@ priv fn main_index(mut db: vein.Database, mut cache: SessionSearch, options: vei
     let head = db.revision()?
     if !cache.main.is_empty() && cache.main[0].revision() == head &&
         cache.options == .Some(options.clone()) && cache.budget == budget.max_bytes { return true }
+    // A flat index has no order-dependent topology. Reuse its postings
+    // after a short retained tail. A refresh still reports a cache miss.
+    if options.storage == .Flat && !cache.main.is_empty() && cache.budget == budget.max_bytes &&
+        cache.options == .Some(options.clone()) {
+        let old = cache.main[0].revision()
+        if old < head && head - old <= 32 && old >= db.history_start()? {
+            let examined: u64 = 0
+            for event in db.changes(old, 32)? {
+                examined += event.batch.vertices.len() + event.deleted_ids().len()
+            }
+            if examined <= budget.max_examined {
+                let _ = db.refresh_search(mut cache.main[0])?
+                if cache.main[0].estimated_bytes() <= budget.max_bytes { return false }
+                cache.main.clear()
+                fail vein.Error.TooLarge
+            }
+        }
+    }
     cache.main.clear()
     let index = db.search_index_bounded(options, budget)?
     cache.main.push(move index)
