@@ -40,6 +40,8 @@ def cases(suite):
 
 
 def measure(suite, path):
+    require(not capture('git','status','--porcelain','--','graph','pilot','package.lock','workspace.blood'),
+            'dirty engine or pilot')
     with path.open('x') as out, tempfile.TemporaryDirectory() as work:
         def save(row):
             print(json.dumps(row), file=out, flush=True)
@@ -72,6 +74,9 @@ def props(n):
 def check_result(row, samples, n, config):
     require(row['samples']==samples and row['n']==row['verified']==n and row['mode']=='sequential'
             and row['limit']==64 and row['config']==config, 'wrong fixture or incomplete scan')
+    if n <= 1000000:
+        inventory, = (s['logical'] for s in samples if s['phase']=='inventory')
+        require(inventory['current']>0 and inventory['journal']>0, 'missing inventory')
     samples = [s for s in samples if s['phase']!='inventory']
     require(samples[-1]==dict(phase='closed',process_fds=3), 'process descriptor leak')
     for s in samples[:-1]:
@@ -82,6 +87,9 @@ def check_result(row, samples, n, config):
                 and sum(t['level_bytes'])==t['table_bytes'], 'inconsistent table accounting')
     require(max(s['stats']['peak_descriptors'] for s in samples[:-1])==row['peak_db_fds'], 'wrong peak')
     writer = samples[:-3]
+    require([s['phase'] for s in samples[-5:]]==['ingest','maintained','pread','mapped','closed']
+            and all(s['rows']==n for s in samples[-5:-1]), 'missing final rows')
+    require(all(s['props']==0 for s in samples[-3:-1]), 'unexpected reader writes')
     for s in writer:
         require(s['props']==props(s['rows']), 'logical bytes mismatch')
     for a,b in zip(writer, writer[1:]):
@@ -91,7 +99,7 @@ def check_result(row, samples, n, config):
     if n >= 1000000:
         require(row['peak_db_fds']-samples[0]['stats']['peak_descriptors']<=4,'descriptor growth')
     last = writer[-1]
-    require(row['rows_s']==round(n*1e9/last['elapsed_ns']) and row['write_bytes']>0
+    require(last['elapsed_ns']>0 and row['rows_s']==round(n*1e9/last['elapsed_ns']) and row['write_bytes']>0
             and row['write_ratio']==round(row['write_bytes']/props(n),4)
             and row['store_bytes']>0 and row['peak_rss_kib']>0, 'invalid metrics')
     return last['stats']

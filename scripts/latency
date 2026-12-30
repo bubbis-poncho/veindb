@@ -30,6 +30,9 @@ def replay(path):
     head,row,end = [json.loads(line) for line in path.read_text().splitlines()]
     if end != dict(complete=True) or (head['limit'],head['rows'],head['samples'],head['stride']) != (64,100000,1000,7919):
         raise ValueError('incomplete trial or wrong fixture')
+    if (not head['blood'].startswith('blood 0.0.27 ') or len(head['rev'])!=40 or
+            len(head['binary'])!=64 or len(head['lock'])!=64 or not head['cpu'] or not head['fs']):
+        raise ValueError('incomplete trial provenance')
     hot = [i%32 for i in range(1000)]
     stride = [32+(i*7919)%99968 for i in range(1000)]
     expected = dict(open=list(range(2000)),hot_first=hot,hot_warm=hot,stride_first=stride,stride_warm=stride,
@@ -37,6 +40,8 @@ def replay(path):
                     ingest=[2688890])
     if row['answers']!=expected or set(row['samples_ns'])!=set(expected) or row['phase']!='latency':
         raise ValueError('unexpected workload or answer')
+    if row['result_sha256'] != hashlib.sha256(json.dumps(expected,sort_keys=True).encode()).hexdigest():
+        raise ValueError('wrong answer digest')
     print(head['rev'],head['binary'])
     for key,answers in expected.items():
         values = row['samples_ns'][key]
