@@ -1,4 +1,42 @@
-# Incremental row subscriptions
+# Incremental subscriptions
+
+## Grouped totals
+
+Use `subscribe_budget` to maintain each group's count and signed sum within
+an explicit work and memory budget. Parameters are bound once.
+
+```blood
+let sql = "SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE active=? GROUP BY sku"
+let groups = db.subscribe_budget(sql, [.Bool(true)], vein.QueryBudget {
+    max_examined: 100000, max_buffered_rows: 5000, max_bytes: 1048576,
+})?
+let initial = groups.total("blue")
+let changes = db.poll(mut groups, 16)?
+let bytes = groups.logical_bytes()
+```
+
+Each difference has a text key and optional `before` and `after` totals.
+The last record leaving a group removes that group. A poll coalesces
+multiple edits to a record, so a change restored to the original totals
+within one page produces no output.
+
+- `max_examined` charges every vertex during the initial scan, including
+  other kinds and filtered rows. Each poll starts with a fresh allowance.
+  Every vertex write and removal counts, including overwritten versions.
+  Polling validates all contributions while keeping the final value for
+  each touched ID. It decodes one journal revision at a time.
+- `max_buffered_rows` bounds matching source rows. Each such row costs 16
+  bytes for its ID and amount plus the UTF-8 bytes of its group key. Each
+  distinct group adds 16 bytes for count and sum plus another copy of the
+  key. `max_bytes` bounds that total. The logical charge excludes temporary
+  journal decoding, staged differences, maps and bound arguments.
+- Budget failure returns `TooLarge` without changing the cursor, totals
+  or logical byte count. Retry a smaller page for excess work. Reseed
+  with a larger allowance when a single revision or the final materialized
+  state cannot fit. `subscribe` and `subscribe_bound` retain their unlimited
+  work and state budgets.
+
+## Unordered rows
 
 Use a row watch for an unordered, single-kind result with a stable identity per source vertex. A grouped count and sum uses `db.subscribe` and `db.poll` separately.
 
@@ -55,8 +93,10 @@ let delta = db.poll_vectors(mut live, 16)?
 let hits = live.hits()
 ```
 
-Start from a current search index. The watch scores exact cosine queries with optional fixed ID restrictions and thresholds, using the index's full or packed representation. It rejects text queries and nonzero `ef`. Only the normalized query and per-ID scores are needed after seeding. A page scores at most the last version of each eligible edited ID. `changed` reports sorted IDs that entered, left, moved or changed score. `cosines` counts scores computed during that page. Read the updated window with `hits()`.
+With no existing index, use `db.watch_vector_field(options, q, budget)`. It scores the stored field without building a search index. A fixed ID restriction probes only the distinct requested IDs. Without a restriction every visited vertex counts against the seeding budget. On updates to a previously qualifying vector, a historical point read compares the vector field at the delivered revision. A metadata edit with unchanged vector JSON needs no cosine or heap repair.
+
+Alternatively, start from a current search index. The watch scores exact cosine queries with optional fixed ID restrictions and thresholds, using the index's full or packed representation. It rejects text queries and nonzero `ef`. Only the normalized query and per-ID scores are needed after seeding. A page scores at most the last version of each eligible edited ID. `changed` reports sorted IDs that entered, left, moved or changed score. `cosines` counts scores computed during that page. Read the updated window with `hits()`.
 
 Each qualifying score and ID costs 16 logical bytes. Every distinct ID in a fixed restriction costs an additional eight bytes, including IDs absent when the watch starts. The seed bounds the candidate count and optional input ID list by `max_examined`. Polls charge vertex edits including overwritten versions. As with row watches, budgets exclude input query storage, journal decoding and container overhead.
 
-All three watches are handle-bound. Each successful page advances its revision, including pages that change nothing visible. On error the cursor and materialized state remain intact. Use `db.changes(after, limit)` with a saved revision for a durable change feed across reopens. If retention overtakes the cursor, reseed from current state.
+All watches and subscriptions are handle-bound. Each successful page advances its revision, including pages that change nothing visible. On error the cursor and materialized state remain intact. Use `db.changes(after, limit)` with a saved revision for a durable change feed across reopens. If retention overtakes the cursor, reseed from current state.

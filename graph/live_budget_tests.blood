@@ -1,0 +1,107 @@
+namespace vein
+
+priv fn budget_group_sql() -> str {
+    "SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE active=? GROUP BY sku"
+}
+
+test "group seed charges all examined records, matching rows and UTF-8 totals once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("group-seed")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            product(1, "å", 3, true), product(2, "å", 7, true), product(3, "longer", 8, false),
+            Vertex { id: 4, kind: "Other" },
+        ] })?
+        let sql = budget_group_sql()
+        let exact = QueryBudget { max_buffered_rows: 2, max_bytes: 54, max_examined: 4 }
+        let s = db.subscribe_budget(sql, [.Bool(true)], exact)?
+        assert s.logical_bytes() == 54 && s.total("å") == .Some(Aggregate { count: 2, sum: 10 })
+        for limit in [QueryBudget { max_buffered_rows: 1 }, QueryBudget { max_bytes: 53 },
+            QueryBudget { max_examined: 3 }] {
+            let refused = try {
+                let _ = db.subscribe_budget(sql, [.Bool(true)], limit)?
+                false
+            } catch {
+                Error.TooLarge => true
+                e => fail e
+            }
+            assert refused
+        }
+    }
+}
+
+test "group poll preserves state when one new group exceeds the budget and can coalesce a retry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("group-bytes")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [product(1, "a", 3, true), product(2, "a", 5, true)] })?
+        let s = db.subscribe_budget(budget_group_sql(), [.Bool(true)],
+            QueryBudget { max_buffered_rows: 2, max_bytes: 51, max_examined: 2 })?
+        let old = s.revision()
+        db.commit(Batch { vertices: [product(1, "b", 7, true)] })?
+        let refused: Option<Vec<Difference>> = try db.poll(mut s, 1)
+        assert refused.is_none() && s.revision() == old && s.logical_bytes() == 51
+        assert s.total("a") == .Some(Aggregate { count: 2, sum: 8 }) && s.total("b").is_none()
+        db.commit(Batch { vertices: [product(2, "b", 9, true)] })?
+        assert db.poll(mut s, 2)?.len() == 2 && s.logical_bytes() == 51
+        assert s.total("a").is_none() && s.total("b") == .Some(Aggregate { count: 2, sum: 16 })
+        db.remove(1, .Restrict)?
+        assert db.poll(mut s, 1)?.len() == 1 && s.logical_bytes() == 34
+        db.remove(2, .Restrict)?
+        assert db.poll(mut s, 1)?.len() == 1 && s.logical_bytes() == 0
+    }
+}
+
+test "group poll counts overwritten writes and removals and bounds untouched rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("group-work")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let s = db.subscribe_budget(budget_group_sql(), [.Bool(true)],
+            QueryBudget { max_buffered_rows: 1, max_examined: 2 })?
+        let old = s.revision()
+        db.commit(Batch { vertices: [product(1, "a", 3, true)] })?
+        db.remove(1, .Restrict)?
+        db.commit(Batch { vertices: [product(1, "b", 7, true)] })?
+        let refused: Option<Vec<Difference>> = try db.poll(mut s, 3)
+        assert refused.is_none() && s.revision() == old && s.logical_bytes() == 0
+        assert db.poll(mut s, 2)?.is_empty() && s.revision() == old + 2
+        assert db.poll(mut s, 1)?.len() == 1 && s.logical_bytes() == 34
+        db.commit(Batch { vertices: [product(2, "b", 8, true)] })?
+        let full: Option<Vec<Difference>> = try db.poll(mut s, 1)
+        assert full.is_none() && s.revision() == old + 3 && s.logical_bytes() == 34
+        assert s.total("b") == .Some(Aggregate { count: 1, sum: 7 })
+        db.remove(1, .Restrict)?
+        assert db.poll(mut s, 2)?.len() == 1 && s.logical_bytes() == 34
+        assert s.total("b") == .Some(Aggregate { count: 1, sum: 8 })
+    }
+}
+
+test "group bytes match a fresh seed across filtered edits and changing UTF-8 keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("group-reseed")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let sql = budget_group_sql()
+        let budget = QueryBudget { max_buffered_rows: 10, max_examined: 10, max_bytes: 420 }
+        let s = db.subscribe_budget(sql, [.Bool(true)], budget)?
+        let keys = ["x", "å", "long", "цена", "façade"]
+        for i in 0..30 {
+            for j in 0..3 {
+                let v = product((i*3+j)%10, keys[(i+j*2)%5], i.to_i64() - j.to_i64(), (i+j)%3 != 1)
+                db.commit(Batch { vertices: [v] })?
+            }
+            let _ = db.poll(mut s, 3)?
+            let fresh = db.subscribe_budget(sql, [.Bool(true)], budget)?
+            assert fresh.logical_bytes() == s.logical_bytes()
+            assert fresh.revision() == s.revision() && s.keys().len() == fresh.keys().len()
+            for key in keys { assert s.total(key) == fresh.total(key) }
+        }
+    }
+}

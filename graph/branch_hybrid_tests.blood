@@ -1,0 +1,105 @@
+namespace vein
+
+test "named hybrid SQL joins staged facts and edges across reopen, then merges one main revision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch-hybrid")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let options = SearchOptions {
+            kind: "documents", text_field: "content", vector_field: "embedding", dimensions: 2,
+        }
+        let stmt = HybridSql.prepare(example_hybrid_sql())?
+        let args = hybrid_example_args()
+        let budget = QueryBudget {}
+        let cache = BranchSearchCache {}
+        let revision: u64 = 0
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            let index = hybrid_fixture(mut db)?
+            revision = db.revision()?
+            db.name_snapshot("pin")?
+            db.branch("draft", "pin")?
+            let prior = db.cached_branch_hybrid_sql(mut cache, "draft", options, stmt, args, budget)?
+            assert prior.rows.len() == 1 && prior.rows[0][0] is .Scalar(.UInt(2))
+            db.edit_branch("draft", Batch { edges: [imports(9,10)], unlinks: [imports(8,11)] })?
+            let rerouted = db.cached_branch_hybrid_sql(mut cache, "draft", options, stmt, args, budget)?
+            assert rerouted.rows.len() == 1 && rerouted.rows[0][0] is .Scalar(.UInt(4))
+            db.remove_branch("draft", 4, .Restrict)?
+            assert db.cached_branch_hybrid_sql(mut cache, "draft", options, stmt, args, budget)?.rows.is_empty()
+            db.edit_branch("draft", Batch { vertices: [
+                Vertex { id: 12, kind: "documents", props: r#"{"title":"new","author_id":9,"year":2024,"content":"renewable energy","embedding":[1,0]}"# },
+                Vertex { id: 9, kind: "authors", name: "Proposal" },
+            ] })?
+            let proposal = db.cached_branch_hybrid_sql(mut cache, "draft", options, stmt, args, budget)?
+            assert proposal.rows.len() == 1 && proposal.rows[0][0] is .Scalar(.UInt(12))
+            assert proposal.rows[0][2] is .Scalar(.Text(t)) && t == "Proposal"
+            assert proposal.revision == revision && db.revision()? == revision
+            assert db.hybrid_sql(index, stmt, args, budget)?.rows[0][0] is .Scalar(.UInt(2))
+            let report = db.cached_branch_hybrid_sql(mut cache, "draft", options, planned_hybrid("EXPLAIN ANALYZE ")?, args, budget)?
+            assert plan_cell(report, "returned")? == .UInt(1) && plan_cell(report, "cosines")? == .UInt(2)
+            assert cache.stats().hits == 1 && cache.stats().builds == 4
+            assert db.branch_delta("draft")?.deleted == [4]
+            assert db.compare_main("draft")?.conflicts.is_empty()
+        }
+        db.close()?
+        let live = Database.open(path)?
+        defer live.close_quiet()
+        let again = live.cached_branch_hybrid_sql(mut cache, "draft", options, stmt, args, budget)?
+        assert cache.stats().builds == 5 && again.rows[0][0] is .Scalar(.UInt(12))
+        live.merge("draft")?
+        assert live.revision()? == revision + 1
+        let actual = live.search_index(options)?
+        let merged = live.hybrid_sql(actual, stmt, args, budget)?
+        assert merged.rows.len() == again.rows.len() && merged.rows[0][0] is .Scalar(.UInt(12))
+        let .Score(before) = again.rows[0][3] else { fail Error.Corrupt }
+        let .Score(after) = merged.rows[0][3] else { fail Error.Corrupt }
+        assert before == after
+        let dropped: Option<HybridRows> = try live.cached_branch_hybrid_sql(mut cache, "draft", options, stmt, args, budget)
+        assert dropped.is_none()
+    }
+}
+
+test "branch search refuses stale, oversized and conflicting proposals without leaking main edits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch-search")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let options = SearchOptions { kind: "Doc", text_field: "text", vector_field: "vec", dimensions: 2 }
+        let query = HybridQuery { kind: "Doc", ranking: SearchQuery { text: "snow", vector: [1.0,0.0] } }
+        let budget = QueryBudget {}
+        let cache = BranchSearchCache {}
+        let first = Vertex { id: 1, kind: "Doc", props: r#"{"text":"snow","vec":[1,0]}"# }
+        let second = Vertex { id: 1, kind: "Doc", props: r#"{"text":"snow","vec":[0,1]}"# }
+        db.commit(Batch { vertices: [first] })?
+        db.name_snapshot("base")?
+        db.branch("fork", "base")?
+        db.edit_branch("fork", Batch { vertices: [second.clone()] })?
+        let revision = db.revision()?
+        assert db.cached_branch_hybrid(mut cache, "fork", options, query, budget)?.rows[0].hit.cosine == 0.0
+        assert db.cached_branch_hybrid(mut cache, "base", options, query, budget)?.rows[0].hit.cosine == 1.0
+        assert db.cached_branch_hybrid(mut cache, "fork", options, query, budget)?.rows[0].hit.cosine == 0.0
+        db.drop_reference("fork")?
+        db.branch("fork", "base")?
+        assert db.cached_branch_hybrid(mut cache, "fork", options, query, budget)?.rows[0].hit.cosine == 1.0
+        assert db.revision()? == revision
+        let small: Option<HybridResult> = try db.cached_branch_hybrid(mut cache, "fork", options, query, QueryBudget { max_bytes: 64 })
+        assert small.is_none()
+        let none: Option<HybridResult> = try db.branch_hybrid("fork", options, query, QueryBudget { max_examined: 0 })
+        assert none.is_none()
+        db.edit_branch("fork", Batch { vertices: [second] })?
+        db.commit(Batch { vertices: [Vertex { id: 1, kind: "Doc", props: r#"{"text":"rain","vec":[1,0]}"# }] })?
+        assert !db.compare_main("fork")?.conflicts.is_empty()
+        let denied: Option<()> = try db.merge("fork")
+        assert denied.is_none()
+        assert db.branch_hybrid("fork", options, query, budget)?.rows[0].hit.cosine == 0.0
+        let fresh = db.search_index(options)?
+        assert db.hybrid(fresh, query, budget)?.rows.is_empty()
+        cache.max_bytes = 0
+        let _ = db.cached_branch_hybrid(mut cache, "fork", options, query, budget)?
+        assert cache.stats().retained_bytes == 0
+        db.drop_reference("fork")?
+        assert db.revision()? == revision + 1
+    }
+}

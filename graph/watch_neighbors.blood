@@ -14,7 +14,7 @@ pub struct NeighborWatch {
 pub fn NeighborWatch.ids(w: NeighborWatch) -> [u64] { w.members.items_view() }
 pub fn NeighborWatch.revision(w: NeighborWatch) -> u64 { w.revision }
 
-@derive(std.Eq)
+@derive(std.Eq, std.Json)
 pub struct NeighborDifference {
     pub added: Vec<u64> = [],
     pub removed: Vec<u64> = [],

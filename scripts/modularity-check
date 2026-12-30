@@ -32,13 +32,13 @@ MODULES = {
     "full_text": [],
     "vector": ["search_refresh", "search_cache", "search_topology", "adaptive_vectors", "adaptive_vector_search"],
     "geospatial": ["spatial", "filter_time", "tree_refresh"],
-    "history": ["history", "history_index", "branch_overlay", "bitemporal", "branch", "history_spill", "relational_history"],
+    "history": ["history", "history_index", "branch_overlay", "branch_hybrid", "bitemporal", "branch", "history_spill", "relational_history"],
     "columnar": ["columnar", "column_numeric", "column_numeric_exec"],
     "reactive": ["live", "watch", "watch_rank", "watch_neighbors", "watch_vectors"],
 }
 EXTRA = {
     "full_text": {"Database.word_index", "Database.substring_ids"},
-    "vector": {"Database.stored_search"},
+    "vector": {"Database.stored_search", "Database.search_index_bounded"},
     "geospatial": {"Database.stored_spatial"},
     "history": {"Historical.query"},
 }
@@ -79,6 +79,11 @@ def surfaces():
         names.discard("Database.history_start")
         check(not names - known, f"unknown public APIs {sorted(names - known)}")
         result[feature] = names
+    # The optional memory layer combines multiple features and has no
+    # single-feature consumer. Every standalone profile must eliminate it.
+    check({"Database.remember", "Database.recall"} <= public.get("memory", set()),
+          "missing memory entry points")
+    result["memory"] = public["memory"]
     return result, known
 
 

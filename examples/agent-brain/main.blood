@@ -114,21 +114,36 @@ pub fn seed_sample_brain(mut db: vein.Database)
 
 pub fn hybrid_recall(mut db: vein.Database, query_text: str, vec: Vec<f64>, root_topic: u64, min_conf: u64)
     -> RecallReport needs { std.sys.Fs } fails { vein.Error, kv.Error } {
-    let idx = db.stored_search("mem_rank", .HnswPacked)?
-    let safe_q = query_text.replace("'", "")
-    let rendered = "SELECT m.id, t.name, hybrid_score(m) AS score FROM Memory m JOIN Topic t ON m.topic = t.id WHERE m.confidence >= $min_conf AND text_match(m.body, '$safe_q') AND vector_similarity(m.vec, $$v) > 0.5 AND graph_distance(t, $$root) <= 2 ORDER BY score DESC LIMIT 5"
-    let prepared = vein.HybridSql.prepare(rendered)?
+    recall_view(mut db, "", query_text, vec, root_topic, min_conf)?
+}
+
+pub fn recall_view(mut db: vein.Database, branch: str, query_text: str, vec: Vec<f64>, root_topic: u64,
+    min_conf: u64) -> RecallReport needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let prepared = vein.HybridSql.prepare(r#"SELECT m.id, t.name, hybrid_score(m) AS score, m.name
+        FROM Memory m JOIN Topic t ON m.topic = t.id
+        WHERE m.confidence >= $min_conf AND text_match(m.body, $text)
+        AND vector_similarity(m.vec, $v) > 0.5 AND graph_distance(t, $root) <= 2
+        ORDER BY score DESC LIMIT 5"#)?
     let args = vein.HybridArgs { values: Map.new(), label: "PartOf", direction: .In }
+    args.values.insert("min_conf", .Scalar(.UInt(min_conf)))
+    args.values.insert("text", .Scalar(.Text(query_text.clone())))
     args.values.insert("v", .Vector(vec.clone()))
     args.values.insert("root", .Scalar(.UInt(root_topic)))
-    let ranked = db.hybrid_sql(idx, prepared, args, vein.QueryBudget {})?
+    let ranked = if branch.is_empty() {
+        let idx = db.stored_search("mem_rank", .HnswPacked)?
+        db.hybrid_sql(idx, prepared, args, vein.QueryBudget {})?
+    } else {
+        let options = search_options()
+        options.storage = .Flat
+        db.branch_hybrid_sql(branch, options, prepared, args, vein.QueryBudget {})?
+    }
     let hits: Vec<RecallHit> = []
     for row in ranked.rows {
         let id = match row[0] { .Scalar(.UInt(n)) => n, .Scalar(.Int(n)) => n.to_u64(), _ => 0 }
         let topic = match row[1] { .Scalar(.Text(s)) => s.clone(), _ => "" }
         let score = match row[2] { .Score(f) => std.text.show(f), _ => "0" }
-        let title = if db.vertex(id)? is .Some(v) { v.name } else { "" }
-        hits.push(RecallHit { id, topic, score, title })
+        let .Scalar(.Text(title)) = row[3] else { fail vein.Error.Corrupt }
+        hits.push(RecallHit { id, topic, score, title: title.clone() })
     }
     RecallReport { hits }
 }
@@ -137,6 +152,14 @@ pub fn sandbox_branch_edit(mut db: vein.Database, branch_name: str, base_snap: s
     -> BranchDiffSummary needs { std.sys.Fs } fails { vein.Error, kv.Error } {
     db.branch(branch_name, base_snap)?
     db.edit_branch(branch_name, edit)?
+    finish_sandbox(mut db, branch_name, do_merge)?
+}
+
+priv fn finish_sandbox(mut db: vein.Database, branch_name: str, do_merge: bool)
+    -> BranchDiffSummary needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    // Refuse to consume a read-only snapshot on a discard request.
+    let conflicts = db.conflicts(branch_name)?
+    if do_merge && !conflicts.is_empty() { fail vein.Error.Conflict }
     let delta = db.diff(branch_name)?
     let cv = delta.vertices.len()
     let ce = delta.edges.len()
@@ -171,7 +194,7 @@ pub fn handle_mcp_line(mut db: vein.Database, line: str) -> Option<str>
         return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{}}")
     }
     if method == "tools/list" {
-        let tools = r#"{"tools":[{"name":"hybrid_recall","description":"1-query BM25 + HNSW vector + graph hop recall over VeinDB","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"root_topic":{"type":"integer"}},"required":["query"]}},{"name":"branch_sandbox","description":"Create a CoW VeinDB branch, stage a memory edit, inspect diff, and optionally merge","inputSchema":{"type":"object","properties":{"branch":{"type":"string"},"id":{"type":"integer"},"name":{"type":"string"},"body":{"type":"string"},"merge":{"type":"boolean"}},"required":["branch","id","name","body"]}},{"name":"recall_at","description":"Bitemporal recall: what was valid at time T as of snapshot S","inputSchema":{"type":"object","properties":{"valid_at":{"type":"integer"},"snapshot":{"type":"string"}},"required":["valid_at","snapshot"]}}]}"#
+        let tools = r#"{"tools":[{"name":"hybrid_recall","description":"Recall from main or an open sandbox using text, vector and graph filters","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"root_topic":{"type":"integer"},"branch":{"type":"string"}},"required":["query"]}},{"name":"branch_sandbox","description":"Create a CoW VeinDB branch, stage a memory edit, inspect diff, and optionally merge","inputSchema":{"type":"object","properties":{"branch":{"type":"string"},"id":{"type":"integer"},"name":{"type":"string"},"body":{"type":"string"},"merge":{"type":"boolean"}},"required":["branch","id","name","body"]}},{"name":"recall_at","description":"Bitemporal recall: what was valid at time T as of snapshot S","inputSchema":{"type":"object","properties":{"valid_at":{"type":"integer"},"snapshot":{"type":"string"}},"required":["valid_at","snapshot"]}},{"name":"branch_stage","description":"Fork v1_beliefs, add a memory and return its diff. Use hybrid_recall with this branch before branch_finish.","inputSchema":{"type":"object","properties":{"branch":{"type":"string"},"id":{"type":"integer"},"name":{"type":"string"},"body":{"type":"string"}},"required":["branch","id","name","body"]}},{"name":"branch_finish","description":"Merge or discard a staged sandbox","inputSchema":{"type":"object","properties":{"branch":{"type":"string"},"merge":{"type":"boolean"}},"required":["branch","merge"]}}]}"#
         return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$tools}")
     }
     if method == "tools/call" {
@@ -181,19 +204,38 @@ pub fn handle_mcp_line(mut db: vein.Database, line: str) -> Option<str>
         if name == "hybrid_recall" {
             let q = args.field("query").as_str() catch { std.json.Bad { .. } => "WAL" }
             let root = args.field("root_topic").as_u64() catch { std.json.Bad { .. } => 1 }
-            let report = hybrid_recall(mut db, q, [0.95, 0.25, 0.10, 0.05], root, 80)?
+            let branch = args.field("branch").as_str() catch { std.json.Bad { .. } => "" }
+            let report = recall_view(mut db, branch, q, [0.95, 0.25, 0.10, 0.05], root, 80)?
             let payload = std.json.encode<RecallReport>(report)
             let wrapped = wrap_tool_text(payload)
             return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$wrapped}")
         }
-        if name == "branch_sandbox" {
+        if name == "branch_finish" {
+            let branch = args.field("branch").as_str() catch { std.json.Bad { .. } => return .None }
+            let merge = args.field("merge").as_bool() catch { std.json.Bad { .. } => return .None }
+            let payload = if merge && !db.conflicts(branch)?.is_empty() {
+                std.json.encode(db.compare_main(branch)?)
+            } else { std.json.encode(finish_sandbox(mut db, branch, merge)?) }
+            let wrapped = wrap_tool_text(payload)
+            return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$wrapped}")
+        }
+        if name == "branch_sandbox" || name == "branch_stage" {
             let bname = args.field("branch").as_str() catch { std.json.Bad { .. } => "agent_scratch" }
             let vid = args.field("id").as_u64() catch { std.json.Bad { .. } => 199 }
             let vname = args.field("name").as_str() catch { std.json.Bad { .. } => "note" }
             let body = args.field("body").as_str() catch { std.json.Bad { .. } => "speculative note" }
             let do_merge = args.field("merge").as_bool() catch { std.json.Bad { .. } => false }
-            let props = "{\"title\":\"$vname\",\"body\":\"$body\",\"topic\":1,\"confidence\":90,\"valid_from\":1,\"valid_to\":100,\"vec\":[0.8,0.2,0.1,0.1]}"
-            let edit = vein.Batch { vertices: [vein.Vertex { id: vid, kind: "Memory", name: vname, props }] }
+            let props = "{\"title\":${std.json.encode(vname)},\"body\":${std.json.encode(body)},\"topic\":1,\"confidence\":90,\"valid_from\":1,\"valid_to\":100,\"vec\":[0.8,0.2,0.1,0.1]}"
+            let edit = vein.Batch {
+                vertices: [vein.Vertex { id: vid, kind: "Memory", name: vname, props }],
+                edges: [vein.Edge { src: vid, dst: 1, label: "About" }],
+            }
+            if name == "branch_stage" {
+                db.branch(bname, "v1_beliefs")?
+                db.edit_branch(bname, edit)?
+                let wrapped = wrap_tool_text(std.json.encode(db.branch_delta(bname)?))
+                return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$wrapped}")
+            }
             let summary = sandbox_branch_edit(mut db, bname, "v1_beliefs", edit, do_merge)?
             let wrapped = wrap_tool_text(std.json.encode<BranchDiffSummary>(summary))
             return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$wrapped}")
@@ -211,8 +253,7 @@ pub fn handle_mcp_line(mut db: vein.Database, line: str) -> Option<str>
 }
 
 priv fn wrap_tool_text(payload: str) -> str {
-    let escaped = payload.replace("\\", "\\\\").replace("\"", "\\\"")
-    "{\"content\":[{\"type\":\"text\",\"text\":\"$escaped\"}]}"
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(payload)}}]}"
 }
 
 priv fn run_demo(path: str)
@@ -238,7 +279,11 @@ priv fn run_demo(path: str)
             }],
             edges: [vein.Edge { src: 106, dst: 1, label: "About" }],
         }
-        let branch_res = sandbox_branch_edit(mut db, "agent_refactor_preview", "v1_beliefs", speculative, true)?
+        db.branch("agent_refactor_preview", "v1_beliefs")?
+        db.edit_branch("agent_refactor_preview", speculative)?
+        let preview = recall_view(mut db, "agent_refactor_preview", "adjacency", [0.92,0.30,0.10,0.05], 1, 80)?
+        std.sys.Stdio.write_out("   Proposed search results before merge: ${std.json.encode(preview)}\n")?
+        let branch_res = finish_sandbox(mut db, "agent_refactor_preview", true)?
         std.sys.Stdio.write_out("2. CoW Agent Sandbox Branch '${branch_res.branch}': ${branch_res.changed_vertices} vertex, ${branch_res.changed_edges} edge diffed & merged=${branch_res.merged}\n")?
 
         // 3. Bitemporal Recall: compare valid_t=25 AS OF v1_beliefs vs valid_t=75 on current main
@@ -264,12 +309,26 @@ priv fn run_stdio(path: str)
     }
     {
         errdefer db.close_quiet()
-        let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
-        for line in raw.lines() {
-            if handle_mcp_line(mut db, line)? is .Some(reply) {
-                std.sys.Stdio.write_out(reply)?
-                std.sys.Stdio.write_out("\n")?
+        let line = std.bytes.Bytes.new()
+        let input = std.bytes.Bytes.new()
+        loop {
+            input.clear()
+            let n = std.sys.Stdio.read_in(mut input)?
+            if n == 0 && line.len() == 0 { break }
+            if n == 0 { input.push_byte('\n') }
+            for byte in input.view_of() {
+                if byte != '\n' {
+                    if line.len() == 1048576 { fail vein.Error.TooLarge }
+                    line.push_byte(byte)
+                    continue
+                }
+                if handle_mcp_line(mut db, line.to_str()?)? is .Some(reply) {
+                    std.sys.Stdio.write_out(reply)?
+                    std.sys.Stdio.write_out("\n")?
+                }
+                line.clear()
             }
+            if n == 0 { break }
         }
     }
     db.close()?

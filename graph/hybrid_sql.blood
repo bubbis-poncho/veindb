@@ -235,7 +235,12 @@ priv fn hybrid_bind(stmt: HybridSql, args: HybridArgs) -> HybridQuery fails { Er
     if args.values.len() != stmt.parameters.len() || args.label.is_empty() { fail Error.InvalidRecord }
     let .Text(text) = hybrid_scalar(stmt.text, args)? else { fail Error.InvalidRecord }
     let .Vector(vector) = hybrid_resolve(stmt.vector, args)? else { fail Error.InvalidRecord }
-    let .Score(threshold) = hybrid_resolve(stmt.threshold, args)? else { fail Error.InvalidRecord }
+    let threshold = match hybrid_resolve(stmt.threshold, args)? {
+        .Score(n) => n
+        .Scalar(.UInt(n)) => n.to_f64()
+        .Scalar(.Int(n)) => n.to_f64()
+        _ => fail Error.InvalidRecord
+    }
     if text.is_empty() || vector.is_empty() { fail Error.InvalidRecord }
     let n = Neighborhood {
         roots: [hybrid_number(stmt.root, args)?],
@@ -320,6 +325,11 @@ pub fn Database.hybrid_sql(mut db: Database, index: SearchIndex, stmt: HybridSql
     let work = HybridWork {}
     if stmt.explain && !stmt.analyze { return hybrid_explanation(plan, work, false, plan.start, 0, 0) }
     let result = run_hybrid(mut db, index, query, plan, budget, mut work)?
+    hybrid_project(stmt, plan, result, budget)?
+}
+
+priv fn hybrid_project(stmt: HybridSql, plan: HybridPlan, result: HybridResult, budget: QueryBudget)
+    -> HybridRows fails { Error } {
     let out = HybridRows {
         columns: stmt.columns.clone(), revision: result.revision, start: result.start,
         candidates: result.candidates,
@@ -340,7 +350,7 @@ pub fn Database.hybrid_sql(mut db: Database, index: SearchIndex, stmt: HybridSql
         out.rows.push(row)
     }
     if stmt.analyze {
-        return hybrid_explanation(plan, work, true, result.start, result.candidates, out.rows.len())
+        return hybrid_explanation(plan, result.work, true, result.start, result.candidates, out.rows.len())
     }
     out
 }

@@ -1,0 +1,156 @@
+namespace vein
+
+test "agent memory JSON accepts omitted optional fields" {
+    let m = std.json.decode<Memory>(r#"{"stream":1000,"id":1,"key":"capital","body":"Paris","source":"atlas","valid_from":1}"#)?
+    assert m.context == 0 && m.valid_to == std.u64.MAX && m.vector.is_empty()
+    let q = std.json.decode<MemoryQuery>(r#"{"stream":1000,"at":1,"text":"Paris"}"#)?
+    assert q.max_bytes == 16777216 && q.text_weight == 0.5
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-memory-json")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.create(tmp.join("store")?)?
+        defer db.close_quiet()
+        assert db.remember(m)? == 2
+    }
+}
+
+test "conflicting memories consolidate atomically and preserve historical sources" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-memory-history")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            let episode = Memory { stream: 90, id: 1, key: "meeting", body: "meet Monday", source: "mail", valid_from: 5 }
+            let rival = Memory { stream: 90, id: 2, key: "meeting", body: "meet Tuesday", source: "chat", valid_from: 5 }
+            let before = db.remember(episode)?
+            assert db.remember(rival)? == before + 1
+            let q = MemoryQuery { stream: 90, at: 7, text: "meet" }
+            let conflict = db.recall(q)?
+            assert conflict.hits.len() == 2 && conflict.hits[0].disputed && conflict.hits[1].disputed
+            assert conflict.hits[0].id == 1 && conflict.hits[1].id == 2
+            let corrected = Memory {
+                stream: 90, id: 3, key: "meeting", body: "meet Friday", source: "invite",
+                valid_from: 7, valid_to: 10, long_term: true, supersedes: [1, 2],
+            }
+            assert db.remember(corrected)? == before + 2
+            assert db.edge(3, "Supersedes", 1)?.is_some() && db.edge(3, "Supersedes", 2)?.is_some()
+            let resolved = db.recall(q)?
+            assert resolved.hits.len() == 1 && resolved.hits[0].id == 3 && !resolved.hits[0].disputed
+            assert resolved.hits[0].supersedes == [1, 2] && resolved.hits[0].source == "invite"
+            q.text = "Monday"
+            assert db.recall(q)?.hits.is_empty()
+            q.at = 10
+            assert db.recall(q)?.hits[0].id == 1
+            q.at = 4
+            assert db.recall(q)?.hits.is_empty()
+        }
+        db.close()?
+        let reopened = Database.open(path)?
+        defer reopened.close_quiet()
+        let q = MemoryQuery { stream: 90, at: 7, text: "meet", revision: 2 }
+        let old = reopened.recall(q)?
+        assert old.revision == 2 && old.examined == 1 && old.hits[0].revision == 2
+        assert old.hits[0].source == "mail" && !old.hits[0].disputed
+        reopened.retain_from(3)?
+        let expired: Option<MemoryReport> = try reopened.recall(q)
+        assert expired.is_none()
+        q.revision = 3
+        assert reopened.recall(q)?.hits.len() == 2
+        q.revision = 0
+        assert reopened.recall(q)?.hits[0].body == "meet Friday"
+    }
+}
+
+test "fixed recall corpus combines lexical, semantic, recency and graph evidence within exact budgets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-memory-corpus")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [Vertex { id: 101, kind: "Topic" }, Vertex { id: 102, kind: "Topic" }] })?
+        let _ = db.remember(Memory {
+            stream: 100, id: 1, key: "A", body: "red apple", source: "a", valid_from: 10,
+            vector: [1.0, 0.0], context: 101,
+        })?
+        let _ = db.remember(Memory {
+            stream: 100, id: 2, key: "B", body: "green pear", source: "b", valid_from: 20,
+            vector: [0.8, 0.6], context: 101,
+        })?
+        let _ = db.remember(Memory {
+            stream: 100, id: 3, key: "C", body: "apple pie", source: "c", valid_from: 10,
+            vector: [0.0, 1.0], context: 102, long_term: true,
+        })?
+        let q = MemoryQuery { stream: 100, at: 20, vector: [1.0, 0.0] }
+        let semantic = db.recall(q)?
+        assert semantic.hits.len() == 3 && semantic.hits[0].id == 1 && semantic.hits[1].id == 2
+        assert (semantic.hits[1].cosine - 0.8).abs() < 0.000001
+        q.text = "APPLE"
+        q.text_weight = 1.0
+        let lexical = db.recall(q)?
+        assert lexical.hits.len() == 2 && lexical.hits[0].id == 1 && lexical.hits[1].id == 3
+        q.text_weight = 0.5
+        let hybrid = db.recall(q)?
+        assert hybrid.hits[0].id == 1 && hybrid.hits[0].lexical > 0.0
+        assert hybrid.hits[0].score > 0.5 && hybrid.hits[0].score < 1.0
+        q.decay = 10
+        q.text = ""
+        let aged = db.recall(q)?
+        assert aged.hits[0].id == 2 && aged.hits[1].id == 1 && aged.hits[2].id == 3
+        assert aged.hits[1].recency == 0.5 && aged.hits[2].recency == 1.0
+        q.context = 101
+        q.limit = 1
+        q.max_examined = 3
+        q.max_bytes = semantic.bytes
+        let filtered = db.recall(q)?
+        assert filtered.examined == 3 && filtered.hits.len() == 1 && filtered.hits[0].id == 2
+        assert std.json.encode(filtered) == std.json.encode(db.recall(q)?)
+        q.max_bytes -= 1
+        let too_many_bytes: Option<MemoryReport> = try db.recall(q)
+        assert too_many_bytes.is_none()
+        q.max_bytes += 1
+        q.max_examined = 2
+        let too_many_rows: Option<MemoryReport> = try db.recall(q)
+        assert too_many_rows.is_none()
+        q.max_examined = 3
+        db.remove(101, .Cascade)?
+        assert db.recall(q)?.hits.is_empty()
+        q.revision = filtered.revision
+        assert db.recall(q)?.hits[0].id == 2
+    }
+}
+
+test "invalid memories and foreign corrections preserve stream heads and revisions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-memory-invalid")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        let m = Memory { stream: 40, id: 1, key: "K", body: "memo", source: "trace", valid_from: 0, vector: [1.0] }
+        let head = db.remember(m)?
+        let duplicate: Option<u64> = try db.remember(m)
+        assert duplicate.is_none()
+        m.id = 2
+        m.supersedes = [1]
+        m.stream = 41
+        let foreign: Option<u64> = try db.remember(m)
+        assert foreign.is_none() && db.vertex(41)?.is_none()
+        m.stream = 40
+        m.key = "other"
+        let mismatch: Option<u64> = try db.remember(m)
+        assert mismatch.is_none()
+        m.key = "K"
+        m.vector = [1.0, 0.0]
+        let wrong: Option<u64> = try db.remember(m)
+        assert wrong.is_none()
+        m.vector = [0.0]
+        let zero: Option<u64> = try db.remember(m)
+        assert zero.is_none()
+        m.vector = []
+        m.valid_to = 0
+        let invalid: Option<u64> = try db.remember(m)
+        assert invalid.is_none()
+        assert db.revision()? == head && db.vertex(2)?.is_none()
+    }
+}
