@@ -358,3 +358,46 @@ test "single deletes and append groups clear old clash owners" {
         assert db.last_clash().is_none()
     }
 }
+
+test "combined cascade archives incident values once and preserves explicit unlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cascade-history")?
+        defer tmp.close_quiet()
+        let root = tmp.join("source")?
+        let db = Database.create(root)?
+        let high = std.u64.MAX
+        let inbound = Edge { src: 0, label: "Owns", dst: high, props: "{\"value\":2}" }
+        let outgoing = imports(high, 1)
+        let loop_edge = imports(high, high)
+        let explicit = imports(1, high)
+        let prior = {
+            errdefer db.close_quiet()
+            db.commit(Batch {
+                vertices: [named(0,"zero"), named(1,"one"), named(high,"high")],
+                edges: [inbound.clone(), outgoing.clone(), loop_edge.clone(), explicit.clone(), imports(0,1)],
+            })?
+            let head = db.revision()?
+            db.flush()?
+            let bad = Batch { unlinks: [explicit.clone(), explicit.clone()] }
+            assert refusal(mut db, bad, [high], .Cascade)? == .Some(.Duplicate)
+            assert db.last_clash().is_none() && db.revision()? == head
+            assert db.verify()? == Counts { vertices: 3, edges: 5 }
+            let pin = db.snapshot()
+            defer end_read(mut db, move pin)
+            db.commit_with(Batch { unlinks: [explicit.clone()] }, [high], .Cascade)?
+            let events = db.changes(head, 1)?
+            assert events[0].batch.unlinks == [explicit.clone(), inbound.clone(), outgoing.clone(), loop_edge.clone()]
+            assert db.edge_at(pin, 0, "Owns", high)? == .Some(inbound.clone())
+            assert db.edge(0, "Owns", high)?.is_none()
+            assert db.edge(0, "Imports", 1)?.is_some()
+            head
+        }
+        db.close()?
+        let reader = Database.open_mapped(root)?
+        defer reader.close_quiet()
+        assert reader.edge_as_of(0, "Owns", high, prior)? == .Some(inbound.clone())
+        assert reader.edge_as_of(high, "Imports", high, prior)? == .Some(loop_edge.clone())
+        assert reader.verify()? == Counts { vertices: 2, edges: 1 }
+        assert scrub_all(mut reader)? == reader.verify()?
+    }
+}

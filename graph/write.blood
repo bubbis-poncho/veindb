@@ -205,15 +205,27 @@ pub fn Database.commit_with(mut db: Database, changes: Batch, deletes: Vec<u64>,
         release_keys(mut batch, catalog, v, Set.new(), mut removed)?
     }
     let final = changes.clone()
-    stage_cascade(mut db, mut final, ids, mode)?
-    stage_changes(mut db, mut batch, final, ids, move removed, catalog, false, revision, floor)?
+    stage_cascade(mut db, mut batch, mut final, ids, mode, floor)?
+    // Cascades are already in the storage batch. Stage only caller edits.
+    stage_changes(mut db, mut batch, changes, ids, move removed, catalog, false, revision, floor)?
     record_change(mut db, mut batch, Change { batch: final, merge_deletes: .Some(order) })?
     publish_batch(mut db, batch)?
 }
 
-// The journal lists every edge that a deletion removes, as branch merges do.
-// One pass over the forward keys serves all deleted IDs.
-priv fn stage_cascade(mut db: Database, mut changes: Batch, ids: Set<u64>, mode: Delete)
+// Use the original value from the forward scan for the historical witness
+// and the journal. A second point lookup would reread every incident edge.
+priv fn cascade_edge(mut batch: kv.WriteBatch, key: [u8], value: [u8], floor: u64) -> Edge fails { Error } {
+    let edge = decode_edge(key, value)?
+    displace_edge(mut batch, key, value, floor)?
+    batch.delete(key)
+    batch.delete(edge_key(edge, .In)?)
+    edge
+}
+
+// Each incident key occurs once in this scan. Explicit unlinks are handled
+// by stage_changes, and branch_ids has rejected inserts at deleted endpoints.
+priv fn stage_cascade(mut db: Database, mut batch: kv.WriteBatch, mut changes: Batch,
+    ids: Set<u64>, mode: Delete, floor: u64)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let listed: Set<Vec<u8>> = Set.new()
     for e in changes.unlinks { let _ = listed.insert(overlay_edge_key(e)?) }
@@ -223,10 +235,11 @@ priv fn stage_cascade(mut db: Database, mut changes: Batch, ids: Set<u64>, mode:
         if size < 20 || std.bytes.load_u16_be(k, 1).to_u64() + 19 != size {
             fault = .Some(.Corrupt)
         } else if (ids.contains(std.bytes.load_u64_be(k, size - 16)) ||
-            ids.contains(std.bytes.load_u64_be(k, size - 8))) && !listed.contains(k.to_vec()) {
+            ids.contains(std.bytes.load_u64_be(k, size - 8))) &&
+            (listed.len() == 0 || !listed.contains(k.to_vec())) {
             if mode == .Restrict { fault = .Some(.HasEdges) }
             else {
-                match try decode_edge(k, value) {
+                match try cascade_edge(mut batch, k, value, floor) {
                     .Ok(e) => changes.unlinks.push(e)
                     .Err(e) => { fault = .Some(e) }
                 }
