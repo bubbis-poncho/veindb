@@ -154,6 +154,8 @@ priv fn hybrid_call(mut db: vein.Database, mut cache: SessionSearch, input: str,
         cached = main_index(mut db, mut cache, r.options, budget)?
         db.hybrid_sql(cache.main[0], stmt, a, budget)?
     } else {
+        // Honor the same explicit ceiling for retention as for cold builds.
+        cache.branch.max_bytes = budget.max_bytes
         let hits = cache.branch.stats().hits
         let result = db.cached_branch_hybrid_sql(mut cache.branch, r.branch, r.options, stmt, a, budget)?
         cached = cache.branch.stats().hits > hits

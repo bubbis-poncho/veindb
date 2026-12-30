@@ -1,0 +1,221 @@
+namespace pilot
+
+// scripts/recovery owns the ledger and selects a specific operation boundary.
+// The child cannot reach the next boundary until the observer releases it.
+priv fn recovery_wait(label: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$label\n")?
+    let token = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut token)?
+    if token.len() != 1 { fail std.sys.io_of(std.os.EIO, "") }
+}
+
+priv layer RecoveryFs: std.sys.Fs needs { std.sys.Fs, std.sys.Stdio } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        recovery_wait("before-write-at")?
+        let n = std.sys.Fs.write_at(fd, at, bytes)?
+        recovery_wait("after-write-at")?
+        n
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        recovery_wait("before-write-all")?
+        std.sys.Fs.write_all(fd, bytes)?
+        recovery_wait("after-write-all")?
+    }
+    ..
+}
+
+priv fn recovery_vertex(id: u64, epoch: u64 = 0) -> vein.Vertex {
+    vein.Vertex { id, kind: "Row", props: "{\"slot\":$id,\"epoch\":$epoch}" }
+}
+
+priv fn recovery_catalog() -> vein.Catalog {
+    vein.Catalog { version: 1, indexes: [
+        vein.Index { name: "slots", kind: "Row", fields: ["slot"], unique: true, include: ["epoch"] },
+    ] }
+}
+
+priv fn recovery_edge() -> vein.Edge { vein.Edge { src: 1, dst: 2, label: "Link" } }
+
+priv fn recovery_writer(root: str, op: str, mapped: bool, seed: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let opts = vein.DatabaseOptions { mapped, l0_trigger: 2, blob_threshold: if op == "blob" { 16 } else { 4096 } }
+    let db = vein.Database.create_with(std.path.join(root, "store"), opts)?
+    {
+        errdefer db.close_quiet()
+        db.commit(vein.Batch { vertices: [recovery_vertex(1, seed), recovery_vertex(2)], edges: [recovery_edge()] })?
+        if op == "compact" || op == "blob" { db.flush()? }
+        if op == "merge" || op == "discard" {
+            db.migrate(recovery_catalog())?
+            db.name_snapshot("pin")?
+            db.branch("work", "pin")?
+            db.remove_branch("work", 2, .Cascade)?
+        }
+        if op == "compact" || op == "blob" || op == "retain" {
+            db.commit(vein.Batch { vertices: [recovery_vertex(1, seed + 1)] })?
+            if op == "blob" { db.retain_from(3)? }
+        }
+        let data = if op == "restore" { db.backup()? } else { Vec.new<u8>() }
+        let prior = db.revision()?
+        recovery_wait("ready $prior")?
+        provide { RecoveryFs } {
+            match op {
+                "commit" => db.commit(vein.Batch { vertices: [recovery_vertex(1, seed + 1)] })?
+                "append" => {
+                    let head = db.append_groups([[recovery_vertex(3)], [recovery_vertex(4), recovery_vertex(5)]])?
+                    if head != 4 { fail Failure.WrongResult }
+                }
+                "merge" => db.merge("work")?
+                "discard" => db.drop_reference("work")?
+                "migrate" => db.migrate(recovery_catalog())?
+                "retain" => db.retain_from(2)?
+                "flush" => db.flush()?
+                "compact" | "blob" => db.maintain()?
+                "restore" => {
+                    let copy = vein.Database.restore(std.path.join(root, "copy"), data)?
+                    copy.close()?
+                }
+                _ => fail Failure.Usage
+            }
+        }
+        let stats = db.storage_stats()
+        if stats.auto_compact_faults > 0 { fail Failure.WrongResult }
+        let published = db.revision()?
+        recovery_wait("ack $published ${stats.rewritten_table_bytes} ${stats.blob_write_bytes} ${stats.blob_bytes}")?
+    }
+    db.close()?
+}
+
+priv fn recovery_archive(root: str, newer: bool, rows: u64)
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.create(std.path.join(root, "store"))?
+    {
+        errdefer db.close_quiet()
+        let batch = vein.Batch { edges: [recovery_edge()] }
+        for id in 1..=rows { batch.vertices.push(recovery_vertex(id)) }
+        db.commit(batch)?
+        std.sys.Fs.write(std.path.join(root, "base"), db.backup()?)?
+        db.retain_from(2)?
+        db.migrate(recovery_catalog())?
+        db.name_snapshot("pin")?
+        db.branch("pending", "pin")?
+        db.edit_branch("pending", vein.Batch { vertices: [recovery_vertex(1, 7)] })?
+        if newer {
+            db.remove_branch("pending", 2, .Cascade)?
+            db.branch("work", "pin")?
+            db.remove_branch("work", 2, .Cascade)?
+            db.merge("work")?
+        } else {
+            db.commit(vein.Batch { vertices: [recovery_vertex(1, 9)] })?
+        }
+        std.sys.Fs.write(std.path.join(root, "target"), db.backup()?)?
+        std.sys.Fs.write(std.path.join(root, "delta"), db.differential(2)?)?
+    }
+    db.close()?
+    // Same head but different contents, so a sequence-only check would accept it.
+    let wrong = vein.Database.create(std.path.join(root, "other"))?
+    {
+        errdefer wrong.close_quiet()
+        wrong.commit(vein.Batch { vertices: [recovery_vertex(1, 42)] })?
+        std.sys.Fs.write(std.path.join(root, "wrong"), wrong.backup()?)?
+    }
+    wrong.close()?
+}
+
+priv fn recovery_restore(root: str, op: str)
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let dst = std.path.join(root, op)
+    let target = std.sys.Fs.read(std.path.join(root, "target"))?
+    let delta = std.sys.Fs.read(std.path.join(root, "delta"))?
+    let base = std.sys.Fs.read(std.path.join(root, "base"))?
+    let wrong = std.sys.Fs.read(std.path.join(root, "wrong"))?
+    if op == "full" {
+        let copy = vein.Database.restore(dst, target)?
+        copy.close()?
+        return
+    }
+    if op == "diff" {
+        let copy = vein.Database.restore_differential(dst, base, delta)?
+        copy.close()?
+        return
+    }
+    let bad = if op == "wrong-base" { wrong.clone() } else { base.clone() }
+    let full = op == "truncate-full" || op == "damage-full"
+    let bytes = if full { target.clone() } else { delta.clone() }
+    if op.starts_with("truncate-") { let _ = bytes.pop() catch { _ => fail Failure.WrongResult } }
+    if op.starts_with("damage-") { bytes[bytes.len() - 1] = 0 }
+    {
+        let copy = if full { vein.Database.restore(dst, bytes) catch {
+            vein.Error.Corrupt => return
+            e => fail e
+        } } else { vein.Database.restore_differential(dst, bad, bytes) catch {
+            vein.Error.Conflict => { if op == "wrong-base" { return }; fail Failure.WrongResult }
+            vein.Error.Corrupt => { if op != "wrong-base" { return }; fail Failure.WrongResult }
+            e => fail e
+        } }
+        copy.close_quiet()
+    }
+    fail Failure.WrongResult
+}
+
+priv fn recovery_observe(root: str, op: str, mapped: bool, rows: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let path = std.path.join(root, op)
+    let start = std.perf.now_ns()
+    let db = vein.Database.open_with(path, vein.DatabaseOptions { mapped }) catch {
+        vein.Error.MissingStore | vein.Error.WrongFormat => {
+            if op != "copy" { fail Failure.WrongResult }
+            std.sys.Stdio.write_out("absent\n")?
+            return
+        }
+        e => fail e
+    }
+    {
+        errdefer db.close_quiet()
+        let elapsed = std.perf.now_ns() - start
+        let head = db.revision()?
+        let floor = db.history_start()?
+        let counts = db.verify()?
+        for rev in floor..=head {
+            let at = db.as_of(rev)?
+            if db.catalog_as_of(rev)? != at.catalog { fail Failure.WrongResult }
+            for id in 1..=rows {
+                let v = at.vertex(id)
+                if rev == head && db.vertex(id)? != v { fail Failure.WrongResult }
+                if (rows <= 10 || id <= 3 || id == rows) && db.vertex_as_of(id, rev)? != v {
+                    fail Failure.WrongResult
+                }
+            }
+        }
+        if db.catalog()?.version == 1 {
+            let query = db.read("SELECT id FROM Row WHERE slot = 2", [], vein.QueryBudget {})?
+            let index = db.index_range("slots", ["2"], .None, .None, 2)?
+            let exists = db.vertex(2)?.is_some()
+            let n: u64 = if exists { 1 } else { 0 }
+            if query.rows.len() != n || index.len() != n { fail Failure.WrongResult }
+            if exists && (index[0].id != 2 || query.rows[0][0] != .UInt(2)) { fail Failure.WrongResult }
+        }
+        if op == "full" || op == "diff" {
+            if db.branch_vertex("pending", 1)? != .Some(recovery_vertex(1, 7)) { fail Failure.WrongResult }
+            if db.branch_vertex("pending", 2)? != db.vertex(2)? { fail Failure.WrongResult }
+        }
+        std.sys.Fs.write(std.path.join(root, "export"), db.backup()?)?
+        std.sys.Stdio.write_out("$head $floor ${counts.vertices} ${counts.edges} $elapsed ")?
+    }
+    let closing = std.perf.now_ns()
+    db.close()?
+    std.sys.Stdio.write_out("${std.perf.now_ns() - closing}\n")?
+}
+
+pub fn recovery(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    if args.len() != 6 { fail Failure.Usage }
+    let n = std.num.parse_u64(args[5]) catch { _ => fail Failure.Usage }
+    let mapped = args[4] == "mapped"
+    match args[1] {
+        "write" => recovery_writer(args[2], args[3], mapped, n)?
+        "read" => recovery_observe(args[2], args[3], mapped, n)?
+        "archive" => recovery_archive(args[2], args[3] == "04", n)?
+        "restore" => recovery_restore(args[2], args[3])?
+        _ => fail Failure.Usage
+    }
+}

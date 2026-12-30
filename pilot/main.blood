@@ -3,6 +3,8 @@ namespace pilot
 pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if !args.is_empty() && args[0] == "recovery" { recovery(args)?; return }
+        if args.len() == 3 && args[0] == "qualify-seed" { qualify_seed(args[1], args[2])?; return }
         if !args.is_empty() && args[0] == "quality" { quality(args)?; return }
         if !args.is_empty() && args[0] == "storage-lab" { storage_lab(args)?; return }
         if args.len() == 3 && args[0] == "control" {
