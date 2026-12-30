@@ -117,7 +117,9 @@ def run(args, tmp, oracle):
             stats = {k: raw[k] for k in ('child_peak_kib', 'build_ns')}
             require(all(type(v) is int and v > 0 for v in stats.values()), 'missing cost')
             if (seed, probes) not in refs:
-                refs[seed, probes] = REPORT['reference'](oracle, config)
+                # The policy suffix selects pilot behavior. All trials use the
+                # same uniform generator, including the shorter packed runs.
+                refs[seed, probes] = REPORT['reference'](oracle, ['uniform', *config[1:]])
             expected = refs[seed, probes]
             if shape == 'uniform':
                 require(len(summaries) == 3, 'missing raw summaries')
