@@ -5,5 +5,19 @@ ulimit -c 0
 cd "$(dirname "$0")/.."
 work=$(mktemp -d "$PWD/.capacity.XXXXXXXX")
 trap 'rm -r -- "$work"' EXIT
-/usr/bin/time -f '%M' -o "$work/rss" prlimit --as=100663296 -- ./vein-pilot capacity "$work/store"
-printf 'address_space_bytes=100663296 peak_rss_kib=%s store_apparent_bytes=%s\n' "$(cat "$work/rss")" "$(du --apparent-size --bytes --summarize "$work/store" | cut -f1)"
+python3 - "$work/store" <<'PY'
+import resource
+import subprocess
+import sys
+
+limit = 96 * 1024**2
+
+def bound_address_space():
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+# This interpreter launches just one child. Linux reports ru_maxrss in KiB.
+subprocess.run(["./vein-pilot", "capacity", sys.argv[1]], preexec_fn=bound_address_space, check=True)
+rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+size = subprocess.check_output(["du", "--apparent-size", "--bytes", "--summarize", sys.argv[1]])
+print(f"address_space_bytes={limit} peak_rss_kib={rss} store_apparent_bytes={int(size.split()[0])}")
+PY
