@@ -1,5 +1,7 @@
 # Measuring indexed history and selective reads
 
+See [the paired 100K, 1M and 10M run](../evidence/scale-0.0.27/README.md) for results, limits and raw samples.
+
 [`scripts/scale`](../scripts/scale) runs a paired Linux experiment. It compares
 the `vein/2` engine at `4de3666` with `vein/3` at `cd43e21`. Both releases use
 Blood 0.0.27 and their locked dependencies. The driver extracts the pinned

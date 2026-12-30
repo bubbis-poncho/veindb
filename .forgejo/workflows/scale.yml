@@ -51,6 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/scale --rows 100000 1000000 10000000 --output scale.jsonl
+          scripts/scale-report scale.jsonl
       - name: Preserve raw samples in the run log
         if: always()
         shell: bash
