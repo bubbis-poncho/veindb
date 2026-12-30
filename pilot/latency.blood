@@ -1,0 +1,60 @@
+namespace pilot
+
+// Each observation has a new mapped owner. Linux's page cache remains warm.
+// Probe a hot set and a disjoint stride separately, then time durable updates.
+priv fn latency(path: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let count: u64 = 100000
+    scale_ingest(path, count, true)?
+    let q = vein.Query.prepare("SELECT id FROM Note WHERE project=1 AND stamp>=? ORDER BY stamp DESC LIMIT 20")?
+    for i in 0..2000 {
+        let hot = i % 2 == 0
+        let id = if hot { (i / 2) % 32 } else { 32 + ((i / 2) * 7919) % (count - 32) }
+        let query = q.bind([.UInt(id)])?
+        let begin = std.perf.now_ns()
+        let db = vein.Database.open_mapped(path)?
+        {
+            errdefer db.close_quiet()
+            scale_sample("open", begin, i)?
+            let first = std.perf.now_ns()
+            let row = db.vertex(id)?
+            scale_sample(if hot { "hot_first" } else { "stride_first" }, first, id)?
+            if row != .Some(scale_note(id, id)) { fail Failure.WrongResult }
+            let warm = std.perf.now_ns()
+            let same = db.vertex(id)?
+            scale_sample(if hot { "hot_warm" } else { "stride_warm" }, warm, id)?
+            if same != row { fail Failure.WrongResult }
+            let start = std.perf.now_ns()
+            let result = db.query(query, vein.QueryBudget {})?
+            scale_sample("indexed", start, result.stats.examined)?
+            let n = std.num.min(20, count - id)
+            if result.rows.len() != n || result.stats.examined != n { fail Failure.WrongResult }
+            for j in 0..n {
+                if result.rows[j][0] != .UInt(count - 1 - j) { fail Failure.WrongResult }
+            }
+        }
+        db.close()?
+    }
+    let writer = vein.Database.open(path)?
+    {
+        errdefer writer.close_quiet()
+        for i in 0..1000 {
+            let b = vein.Batch { vertices: [scale_note(i, count + i)] }
+            let start = std.perf.now_ns()
+            writer.commit(b)?
+            scale_sample("stable", start, i)?
+        }
+    }
+    writer.close()?
+    let reader = vein.Database.open(path)?
+    {
+        errdefer reader.close_quiet()
+        for i in 0..1000 {
+            if reader.vertex(i)? != .Some(scale_note(i, count + i)) { fail Failure.WrongResult }
+        }
+    }
+    reader.close()?
+    std.sys.Stdio.write_out("done\n")?
+    let input = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut input)?
+}

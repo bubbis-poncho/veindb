@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Supplemental high-sample latency trial. Cold here means a fresh handle, not a cold OS cache."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import platform
+import runpy
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+scale = runpy.run_path(str(ROOT/'scripts/scale'))
+capture = scale['capture']
+
+
+def measure(path, pilot):
+    with path.open('x') as out, tempfile.TemporaryDirectory() as work:
+        def save(row):
+            print(json.dumps(row), file=out, flush=True)
+        save(dict(rev=capture('git','rev-parse','HEAD'), blood=capture('blood','--version'),
+                  binary=hashlib.sha256(pilot.read_bytes()).hexdigest(),
+                  lock=hashlib.sha256((ROOT/'package.lock').read_bytes()).hexdigest(),
+                  kernel=platform.release(), cpu=capture('lscpu'), fs=capture('stat','-f','-c','%T',work),
+                  limit=64, rows=100000, samples=1000, stride=7919))
+        save(scale['phase'](pilot,Path(work)/'db','latency',100000,64))
+        save(dict(complete=True))
+
+
+def replay(path):
+    head,row,end = [json.loads(line) for line in path.read_text().splitlines()]
+    if end != dict(complete=True) or (head['limit'],head['rows'],head['samples'],head['stride']) != (64,100000,1000,7919):
+        raise ValueError('incomplete trial or wrong fixture')
+    hot = [i%32 for i in range(1000)]
+    stride = [32+(i*7919)%99968 for i in range(1000)]
+    expected = dict(open=list(range(2000)),hot_first=hot,hot_warm=hot,stride_first=stride,stride_warm=stride,
+                    indexed=[min(20,100000-i) for pair in zip(hot,stride) for i in pair],stable=list(range(1000)),
+                    ingest=[2688890])
+    if row['answers']!=expected or set(row['samples_ns'])!=set(expected) or row['phase']!='latency':
+        raise ValueError('unexpected workload or answer')
+    print(head['rev'],head['binary'])
+    for key,answers in expected.items():
+        values = row['samples_ns'][key]
+        if len(values)!=len(answers) or min(values)<=0 or row['timings'][key]!=dict(
+                n=len(values),**scale['distribution'](values)):
+            raise ValueError(f'bad samples for {key}')
+        if key!='ingest':
+            print(key,dict(**row['timings'][key],worst_ns=max(values)))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('file',type=Path)
+    parser.add_argument('--pilot',type=Path,default=ROOT/'vein-pilot')
+    parser.add_argument('--replay',action='store_true')
+    args = parser.parse_args()
+    if not args.replay:
+        measure(args.file,args.pilot.resolve())
+    replay(args.file)
