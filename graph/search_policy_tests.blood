@@ -22,6 +22,17 @@ test "packed quality audit widens its beam and rejects an insufficient cap" {
         assert work.reranked == 1 && work.visited > 0
         assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 2
         assert !work.audited && work.visited == 0 && work.fallback == .Recall
+        // An exact call is also a policy change. Returning to the
+        // rejected policy must perform a new audit.
+        let _ = db.search_with_policy(mut index, q, SearchPolicy {}, mut work)?
+        let _ = db.search_with_policy(mut index, q, policy, mut work)?
+        assert work.audited && work.fallback == .Recall
+        q.limit = 2
+        let _ = db.search_with_policy(mut index, q, policy, mut work)?
+        assert work.fallback == .Budget
+        q.limit = 1
+        let _ = db.search_with_policy(mut index, q, policy, mut work)?
+        assert work.audited && work.fallback == .Recall
         policy.mode = .Fast
         assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 1
         assert !work.audited && work.strategy == .Reranked

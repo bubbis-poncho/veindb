@@ -139,7 +139,7 @@ Only retry a write after reconciling its outcome.
 | 37 STORAGE_STATS | storage_stats | StorageStats | No input. Returns owner I/O and descriptor counters. |
 | 38 MAINTAIN | maintain | Maintain | No input. Flush, compact and collect dead blobs synchronously. Returns counters. |
 | 39 APPEND_GROUPS | append_groups | AppendGroups | Array of arrays of vertices. Returns final revision. |
-| 40 VECTOR_SEARCH | vector_search | VectorSearch | Object with options, query, policy and optional max_bytes. Returns cached, hits and work. |
+| 40 VECTOR_SEARCH | vector_search | VectorSearch | Object with options, query, policy and optional max_bytes and max_examined. Returns cached, hits and work. |
 
 Append one to 1,024 nonempty groups of unnamed vertices to an unindexed
 store without column constraints. IDs must strictly increase across the
@@ -149,4 +149,6 @@ A group is a single revision. All groups commit in one stable frame.
 For vector search, pass the [search configuration](../docs/SEARCH.md)
 as JSON. Set query.ef to zero and choose the policy explicitly. The default
 empty policy uses exhaustive full precision. The default projection budget
-is 64 MiB. Branch search continues to use the hybrid workflow.
+is 64 MiB. On a cold build, max_examined limits the number of vertices
+visited across all kinds and defaults to one million. A cache hit needs
+no reconstruction and consumes no build examinations. Branch search continues to use the hybrid workflow.

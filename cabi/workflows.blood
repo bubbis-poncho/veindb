@@ -66,7 +66,9 @@ priv fn workflow_json(mut db: vein.Database, mut cache: SessionSearch, op: u64, 
     }
     else if op == 40 {
         let request = std.json.decode<VectorRequest>(name) catch { _ => fail vein.Error.InvalidRecord }
-        let cached = main_index(mut db, mut cache, request.options, vein.QueryBudget { max_bytes: request.max_bytes })?
+        let cached = main_index(mut db, mut cache, request.options, vein.QueryBudget {
+            max_bytes: request.max_bytes, max_examined: request.max_examined,
+        })?
         let work = vein.SearchWork {}
         let hits = db.search_with_policy(mut cache.main[0], request.query, request.policy, mut work)?
         return "{\"cached\":${std.json.encode(cached)},\"hits\":${std.json.encode(hits)},\"work\":${std.json.encode(work)}}"
@@ -183,6 +185,7 @@ priv struct VectorRequest {
     options: vein.SearchOptions,
     query: vein.SearchQuery,
     policy: vein.SearchPolicy,
+    max_examined: u64 = 1000000,
     max_bytes: u64 = 67108864,
 }
 

@@ -151,6 +151,7 @@ pub fn Database.search_with_policy(mut db: Database, mut index: SearchIndex, que
     if policy.mode == .Exact || fallback != .None {
         let hits = policy_exact(mut db, index, query, unit, mut work)?
         if policy.mode != .Exact { work.fallback = fallback }
+        index.calibration = move state
         return hits
     }
     let audit = policy.mode != .Fast && state.calls % policy.audit_every == 0

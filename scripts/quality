@@ -7,7 +7,7 @@ import json
 import math
 from pathlib import Path
 import platform
-import resource
+import os
 import subprocess as sp
 import tempfile
 
@@ -25,8 +25,13 @@ def run(out, oracle, tmp, shape, n, dims, probes, m, construction, ef, seed, pil
         reference = [[int(x) for x in line.split()] for line in expected.read_text().splitlines()]
         assert len(reference) == probes
         path = Path(store) / 'samples'
-        with path.open('w') as samples:
-            sp.run([pilot, 'quality', Path(store)/'db', *map(str, config)], check=True, stdout=samples)
+        cmd = [pilot, 'quality', Path(store)/'db', *map(str, config)]
+        # Linux wait4 isolates this pilot from the compiler, the oracle and earlier cases.
+        with path.open('w') as samples, sp.Popen(cmd, stdout=samples) as proc:
+            _, status, usage = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            if proc.returncode:
+                raise sp.CalledProcessError(proc.returncode, cmd)
         timings = defaultdict(list)
         intersections = defaultdict(int)
         seen = set()
@@ -34,7 +39,7 @@ def run(out, oracle, tmp, shape, n, dims, probes, m, construction, ef, seed, pil
         build, ns = lines[0].split()
         assert build == 'build'
         save = dict(config=config, build_ns=int(ns), reference_sha256=hashlib.sha256(expected.read_bytes()).hexdigest(),
-                    child_peak_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+                    child_peak_kib=usage.ru_maxrss, memory_scope="pilot")
         if lines[1].startswith('topology '):
             topology = json.loads(lines.pop(1).split(' ',1)[1])
             assert topology['indexed'] == topology['reachable'] == n

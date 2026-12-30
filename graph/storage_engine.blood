@@ -153,6 +153,9 @@ pub fn StorageEngine.blob_gc(mut e: StorageEngine, min_dead_pct: u64) -> u64
 priv fn seal_initial_run(mut e: StorageEngine) needs { std.sys.Fs } fails { kv.Error } {
     let stats = e.db.stats()
     if stats.level_counts[0] < 8 || stats.level_bytes[0] > 268435456 || stats.active_snapshots != 0 { return }
+    // compact_to_level also collects dead blob segments. Bound all
+    // immutable input, including a large value behind a tiny reference.
+    if stats.blob_bytes > 268435456 - stats.level_bytes[0] { return }
     for i in 1..5 { if stats.level_counts[i] != 0 { return } }
     provide { StorageFs(e.pool.share()) } { e.db.compact_to_level(2)? }
 }

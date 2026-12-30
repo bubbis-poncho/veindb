@@ -77,8 +77,8 @@ and after closing the database.
 The default memtable is 8 MiB. The level-zero trigger is 32 files, the
 level-one budget is 8 MiB, the ratio is 256 and the table target is 4 MiB.
 An explicit flush with at least eight initial tables, at most 256 MiB of
-tables, no deeper data and no active snapshots also consolidates the
-initial run into level two. This one-time cost keeps early hot updates
+tables and blobs, no deeper data and no active snapshots also consolidates the
+initial run into level two and checks for dead blobs. This one-time cost keeps early hot updates
 from rewriting all the initial data. Later flushes follow KV policy.
 Point reads retain a single decoded vertex of up to 4 KiB per owner.
 Every publication attempt invalidates that entry before the WAL write.

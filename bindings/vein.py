@@ -188,9 +188,9 @@ class Session:
     def append_groups(self, groups):
         return self._call(39, data=_json(groups))
 
-    def vector_search(self, *, options, query, policy, max_bytes=67108864):
+    def vector_search(self, *, options, query, policy, max_bytes=67108864, max_examined=1000000):
         return self._call(40, data=_json(dict(options=options, query=query,
-                                              policy=policy, max_bytes=max_bytes)))
+                                              policy=policy, max_bytes=max_bytes, max_examined=max_examined)))
 
     def head(self):
         return self._call(20)

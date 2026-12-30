@@ -183,7 +183,9 @@ if __name__ == "__main__":
             assert db.storage_stats()["descriptor_budget"] == 12
             args = dict(options=dict(kind="Note", dimensions=2, vector_field="vec"),
                         query=dict(vector=[1, 1], limit=1), policy={})
-            assert db.vector_search(**args)["hits"][0]["id"] == 1
-            assert db.vector_search(**args)["cached"]
+            with status(-12):
+                db.vector_search(**args, max_examined=1)
+            assert db.vector_search(**args, max_examined=2)["hits"][0]["id"] == 1
+            assert db.vector_search(**args, max_examined=1)["cached"]
         exercise(Store(sys.argv[1], Path(work) / "notes"), Store(sys.argv[1], Path(work) / "other"))
     print("Branch search, conflict, retention, memory and five live modes passed")
