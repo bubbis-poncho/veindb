@@ -48,7 +48,7 @@ def measure(suite, path):
         head = capture('git', 'rev-parse', 'HEAD')
         root = Path(work)
         sources = {f: digest(ROOT/f) for f in FILES}
-        save(dict(suite=suite, release=BASE, candidate=head, sources=sources,
+        save(dict(suite=suite, release=BASE, candidate=head, sources=sources, build_schema=2,
                   blood=capture('blood','--version'), kernel=platform.release(), cpu=capture('lscpu'),
                   fs=capture('stat','-f','-c','%T',work),
                   cgroup={f: Path('/sys/fs/cgroup',f).read_text().strip() for f in ('cpu.max','memory.max')
@@ -57,9 +57,9 @@ def measure(suite, path):
         for role, rev in [('release',BASE), ('candidate',head)]:
             if suite == 'tune' and role == 'release':
                 continue
-            binary = SCALE['build'](root/role,rev,overlays=FILES,storage=True)
+            binary, info = SCALE['build'](root/role,rev,historical=role=='release',overlays=FILES,storage=True)
             require(all(digest(binary.parent/f)==value for f,value in sources.items()), 'consumer mismatch')
-            save(dict(role=role, rev=rev, binary=digest(binary), lock=digest(binary.parent/'package.lock')))
+            save(dict(role=role, **info))
             binaries[role] = binary
         if suite == 'compare':
             require(digest(binaries['release']) != digest(binaries['candidate']), 'identical storage binaries')
@@ -112,13 +112,20 @@ def replay(path):
     meta = next(records)
     suite = meta['suite']
     n = SIZES[suite]
-    require(meta['blood'].startswith('blood 0.0.27 ') and meta['release']==BASE
+    require(meta['release']==BASE
             and re.fullmatch('[a-f0-9]{40}',meta['candidate']) and meta['cpu'] and meta['kernel']
             and meta['fs'] and set(meta['sources'])==set(FILES), 'invalid provenance')
+    builds = []
     for role in (['candidate'] if suite=='tune' else ['release','candidate']):
         build = next(records)
+        builds.append(build)
         require(build['role']==role and build['rev']==meta[role] and all(re.fullmatch('[a-f0-9]{64}',v)
                 for v in [build['binary'],build['lock'],*meta['sources'].values()]),'build mismatch')
+    checked = SCALE['check_builds'](meta, builds, {BASE}, meta['sources']['pilot/scale.blood'])
+    if checked and suite == 'compare':
+        require(builds[0]['binary'] != builds[1]['binary'], 'identical storage binaries')
+    for record in checked.values():
+        print(record['role'], record['blood'], record['kv'])
     results = {}
     progress = [1000000] + list(range(10000000,n+1,10000000)) if n >= 1000000 else []
     phases = [('progress',k) for k in progress] + [('ingest',n),('maintained',n)]

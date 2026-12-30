@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 import runpy
 from statistics import median
@@ -64,10 +65,15 @@ def check_pair(path):
     meta, first, second, *rows, end = records(path)
     number, head = meta['pair'], meta['candidate']
     require(number in (1,2,3) and meta['seed'] == 7919 and meta['baseline'] == BASE and head != BASE, 'invalid pair')
-    require(meta['blood'].startswith('blood 0.0.27 ') and meta['cpu'] and meta['fs'], 'missing environment')
+    require(meta['cpu'] and meta['fs'], 'missing environment')
     require(end == dict(complete=True, pair=number) and len(rows)==26, 'truncated pair')
     order = [BASE,head] if number != 2 else [head,BASE]
     require(meta['order'] == [first['rev'],second['rev']] == order, 'incorrect order')
+    builds = scale['check_builds'](meta, (first,second), {BASE}, meta['source_hash'])
+    if builds:
+        require(first['pair']==second['pair']==number and first['binary']!=second['binary'], 'invalid builds')
+    # Only the pair number should vary in build records across the three jobs.
+    meta['builds'] = {rev: dict(row,pair=0) for rev,row in builds.items()}
     result = {}
     it = iter(rows)
     for n in (4096,100000,1000000,BIG):
@@ -82,9 +88,14 @@ def check_pair(path):
     return meta, result
 
 
-def check_storage(path, head):
+def check_storage(path, head, builds):
     meta,*workloads,end = records(path)
     require(meta['rev']==head and meta['suite']=='qualify' and end==dict(complete=True), 'unexpected storage input')
+    if builds:
+        require(meta['blood']==builds[head]['blood'] and meta['lock_sha256']==builds[head]['lock']
+                and re.fullmatch('[a-f0-9]{64}',meta['binary_sha256']), 'different storage build')
+    else:
+        require(meta['blood'].startswith('blood 0.0.27 '), 'different legacy storage compiler')
     require([(r['mode'],r['n']) for r in workloads] ==
             [('random',1000000),('hot',1000000),('group',1000000),('large',10000),('sequential',BIG)],'missing workload')
     for row in workloads:
@@ -112,12 +123,16 @@ def main():
     args = parser.parse_args()
     pairs = [check_pair(path) for path in args.pairs]
     require(sorted(m['pair'] for m,_ in pairs)==[1,2,3], 'three different pairs required')
-    for field in ('candidate','source_hash','blood','fs','cgroup'):
+    for field in ('candidate','source_hash','blood','fs','cgroup','builds'):
         require(all(m[field]==pairs[0][0][field] for m,_ in pairs),f'{field} mismatch')
     head = pairs[0][0]['candidate']
-    storage,growth = check_storage(args.storage,head)
+    builds = pairs[0][0]['builds']
+    storage,growth = check_storage(args.storage,head,builds)
     failed = []
     print(f'# Paired storage results for `{head[:12]}`\n')
+    if builds:
+        for role, rev in [('Baseline', BASE), ('Candidate', head)]:
+            print(f"{role} uses {builds[rev]['blood']} and KV `{builds[rev]['kv']}`.\n")
     print('| Metric | Baseline | Candidate | Gate | Result |\n|---|---:|---:|---:|---|')
     def gate(name, old, new, goal, passed):
         if not passed: failed.append(name)

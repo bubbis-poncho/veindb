@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Offline replay checks. Synthetic receipts below are test inputs only."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+REPORT = runpy.run_path(str(ROOT/'scripts/paired-report'))
+SCALE = REPORT['scale']
+BASE = REPORT['BASE']
+HEAD = 'f' * 40
+LAYOUT = REPORT['records'](ROOT/'evidence/scale-0.0.27/paired.jsonl')
+
+
+def pair(number):
+    # Reuse actual old samples, cloning one side into a synthetic pair.
+    # Their 10M absolute metrics should fail even under the new protocol.
+    order = [HEAD, BASE] if number==2 else [BASE, HEAD]
+    meta = dict(pair=number, baseline=BASE, candidate=HEAD, order=order, seed=7919,
+                build_schema=2, blood=SCALE['BLOOD28'], cpu='cpu', fs='fs', cgroup={},
+                source_hash=LAYOUT[0]['source_sha256'])
+    yield meta
+    for rev in order:
+        pin = '27' if rev==BASE else '28'
+        yield dict(pair=number, rev=rev, blood=SCALE['BLOOD'+pin], lock=SCALE['LOCK'+pin],
+                   kv=SCALE['KV'+pin], kv_hash=SCALE['KV_HASH'], binary=pin*32,
+                   consumer_sha256=meta['source_hash'], entry_sha256='0'*64)
+    for n in (4096, 100000, 1000000, 10000000):
+        for rev in order:
+            for row in LAYOUT[3:-1]:
+                if row['rev']==SCALE['HEAD'] and row['rows']==n and row['phase']!='vectors':
+                    yield dict(row, pair=number, rev=rev, n=n, limit=8192 if rev==BASE else 64,
+                               progress=[dict(p, open_fds=4) for p in row['progress']])
+    yield dict(complete=True, pair=number)
+
+
+def storage():
+    yield dict(suite='qualify', rev=HEAD, blood=SCALE['BLOOD28'], lock_sha256=SCALE['LOCK28'],
+               binary_sha256='a'*64)
+    stats = dict(peak_descriptors=4, descriptor_budget=32, auto_compact_faults=0, budget_exhaustions=0)
+    for mode,n in [('random',1000000),('hot',1000000),('group',1000000),('large',10000),('sequential',10000000)]:
+        points = [dict(phase='progress',rows=k,stats=stats) for k in (1000000,n)] if mode=='sequential' else []
+        points += [dict(phase='maintained',props=1,elapsed_ns=10**9,stats=stats),
+                   dict(phase='closed',process_fds=3)]
+        yield dict(config={}, mode=mode, n=n, limit=64, peak_db_fds=4, samples=points,
+                   write_bytes=1, write_ratio=1, rows_s=n)
+    yield dict(complete=True)
+
+
+class BenchmarkTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.paths = [Path(tmp.name)/str(i) for i in range(4)]
+        self.rows = [list(storage())] + [list(pair(i)) for i in (1,2,3)]
+
+    def replay(self):
+        for path,rows in zip(self.paths,self.rows):
+            path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+        with patch.object(sys, 'argv', ['paired-report', *map(str,self.paths)]), contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaisesRegex(SystemExit, 'Storage gate failed for written_per_props_byte'):
+                REPORT['main']()
+        self.assertEqual(out.getvalue().count('| PASS |')+out.getvalue().count('| FAIL |'), 17)
+
+    def test_controlled_pair(self):
+        self.replay()
+
+    def test_legacy_and_false_upgrade(self):
+        for rows in self.rows[1:]:
+            del rows[0]['build_schema']
+            rows[0]['blood'] = SCALE['BLOOD27']
+            for build in rows[1:3]:
+                for field in ('blood','lock','kv','kv_hash','consumer_sha256','entry_sha256'):
+                    del build[field]
+        self.rows[0][0].update(blood=SCALE['BLOOD27'], lock_sha256=SCALE['LOCK27'])
+        self.replay()
+        with patch.dict(self.rows[0][0], blood=SCALE['BLOOD28']), self.assertRaisesRegex(ValueError, 'legacy'):
+            self.replay()
+        self.rows[1][0]['blood'] = SCALE['BLOOD28']
+        with self.assertRaisesRegex(ValueError, 'missing per-build'):
+            self.replay()
+
+    def test_mixed_stack(self):
+        for i,j,key,value in [(1,1,'blood',SCALE['BLOOD28']), (2,1,'lock',SCALE['LOCK27']),
+                              (1,1,'kv',SCALE['KV28']), (1,2,'kv_hash','wrong'),
+                              (2,2,'consumer_sha256','2'*64), (3,1,'entry_sha256','e'*64),
+                              (3,2,'binary','c'*64), (0,0,'lock_sha256',SCALE['LOCK27']),
+                              (0,0,'blood',SCALE['BLOOD27'])]:
+            with self.subTest(key=key), patch.dict(self.rows[i][j], {key:value}), self.assertRaises(ValueError):
+                self.replay()
+
+    def test_wrong_compiler_or_lock_before_build(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)
+            (path/'workspace.blood').write_bytes((ROOT/'workspace.blood').read_bytes())
+            lock = path/'package.lock'
+            lock.write_bytes((ROOT/'package.lock').read_bytes())
+            with patch.object(SCALE['sp'], 'check_output', return_value=SCALE['BLOOD27']):
+                with self.assertRaisesRegex(ValueError, 'workspace'):
+                    SCALE['compiler'](path, True)
+            with patch.object(SCALE['sp'], 'check_output', return_value=SCALE['BLOOD28']):
+                SCALE['compiler'](path, False)
+                lock.write_bytes(lock.read_bytes()+b'\n')
+                with self.assertRaisesRegex(ValueError, 'unexpected'):
+                    SCALE['compiler'](path, False)
+
+    def test_experiment_is_separate(self):
+        build = dict(self.rows[1][2], kv=SCALE['KV_EXPERIMENT'], kv_hash=SCALE['EXPERIMENT_HASH'])
+        with self.assertRaises(ValueError):
+            SCALE['check_stack'](build, False)
+        build['lock'] = 'e'*64
+        SCALE['check_stack'](build, False)
+        with self.assertRaises(ValueError):
+            SCALE['check_stack'](build, True)
+
+    def test_original_layout(self):
+        runpy.run_path(str(ROOT/'scripts/scale-report'))['verify'](LAYOUT)
+
+
+if __name__ == '__main__':
+    unittest.main()

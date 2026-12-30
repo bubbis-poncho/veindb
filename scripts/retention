@@ -19,28 +19,72 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def expected_answers(n):
+    prior = 2 + (n + 1999) // 2000
+    return dict(delete_edit=[prior], delete_conflicts=[0], delete_merge=[prior + 1],
+                pinned_retain=[prior + 1], checkpoint=[prior + 1])
+
+
+def replay(path):
+    paired = runpy.run_path(str(ROOT / 'scripts/paired-report'))
+    require = paired['require']
+    meta, old, new, *data, end = paired['records'](path)
+    n = meta['rows']
+    require(n in (4096, 100000) and meta['descriptor_limit']==64 and len(data)==12, 'invalid fixture')
+    require(old['role']=='baseline' and new['role']=='candidate' and old['rev']==meta['baseline']==BASE
+            and new['rev']==meta['candidate']!=BASE, 'invalid builds')
+    SCALE['check_builds'](meta, (old,new), {BASE}, meta['sources']['pilot/scale.blood'])
+    expected = expected_answers(n)
+    ratios = {name: [] for name in expected}
+    data = iter(data)
+    for pair in (1, 2, 3):
+        times = {}
+        answers = None
+        for role in (('candidate','baseline') if pair==2 else ('baseline','candidate')):
+            ingest, checkpoint = next(data), next(data)
+            require(all(r['pair']==pair and r['role']==role for r in (ingest,checkpoint)), 'wrong order')
+            paired['check_phase'](dict(ingest, rev=meta[role], n=n, limit=64), n, 'ingest', 64)
+            if answers is None:
+                answers = ingest['answers']
+            require(ingest['answers']==answers and checkpoint['phase']=='checkpoint'
+                    and checkpoint['answers']==expected and checkpoint['result_sha256']==hashlib.sha256(
+                        json.dumps(expected,sort_keys=True).encode()).hexdigest(), 'wrong answers')
+            samples = checkpoint['samples_ns']
+            require(samples.keys()==expected.keys()==checkpoint['timings'].keys(), 'missing timing')
+            for name, durations in samples.items():
+                require(len(durations)==1 and durations[0]>0 and checkpoint['timings'][name]==dict(
+                    n=1, **SCALE['distribution'](durations)), 'invalid sample')
+            times[role] = samples
+        for key in ratios:
+            ratios[key].append(times['candidate'][key][0]/times['baseline'][key][0])
+    medians = {key: statistics.median(values) for key, values in ratios.items()}
+    require(end==dict(complete=True, candidate_over_baseline=ratios, median_ratio=medians), 'wrong ratios')
+    print(json.dumps(medians))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--replay', action='store_true')
     parser.add_argument('--rows', type=int, default=4096, choices=(4096, 100000))
     parser.add_argument('--worktree', action='store_true',
                         help='overlay history, branch, secondary and journal sources on HEAD')
     args = parser.parse_args()
+    if args.replay:
+        return replay(args.output)
     head = capture('git', 'rev-parse', 'HEAD')
     overlays = ('graph/history.blood', 'graph/branch.blood', 'graph/secondary.blood',
                 'graph/journal.blood') if args.worktree else ()
     sources = {path: digest(ROOT / path) for path in (*overlays, 'pilot/scale.blood',
                                                       'scripts/scale', 'scripts/retention')}
     n = args.rows
-    prior = 2 + (n + 1999) // 2000
-    expected = dict(delete_edit=[prior], delete_conflicts=[0], delete_merge=[prior + 1],
-                    pinned_retain=[prior + 1], checkpoint=[prior + 1])
+    expected = expected_answers(n)
     ratios = {name: [] for name in expected}
     with args.output.open('x') as out, tempfile.TemporaryDirectory() as work:
         def save(**fields):
             print(json.dumps(fields), file=out, flush=True)
 
-        save(baseline=BASE, candidate=head, overlays=overlays, sources=sources,
+        save(baseline=BASE, candidate=head, overlays=overlays, sources=sources, build_schema=2,
              blood=capture('blood', '--version'), cpu=capture('lscpu'), kernel=platform.release(),
              fs=capture('stat', '-f', '-c', '%T', work), rows=n, descriptor_limit=64,
              cgroup={f: Path('/sys/fs/cgroup', f).read_text().strip()
@@ -48,9 +92,10 @@ def main():
         binaries = {}
         for role, rev in [('baseline', BASE), ('candidate', head)]:
             path = Path(work) / role
-            binary = SCALE['build'](path, rev, overlays=overlays if role == 'candidate' else ())
+            binary, info = SCALE['build'](path, rev, historical=role=='baseline',
+                                          overlays=overlays if role == 'candidate' else ())
             binaries[role] = binary
-            save(role=role, rev=rev, binary=digest(binary), lock=digest(path / 'package.lock'))
+            save(role=role, **info)
             if any(digest(ROOT / file) != value for file, value in sources.items()):
                 raise RuntimeError('source changed during build')
         for pair in (1, 2, 3):
@@ -72,7 +117,7 @@ def main():
                 ratios[key].append(times['candidate'][key] / times['baseline'][key])
         medians = {key: statistics.median(values) for key, values in ratios.items()}
         save(complete=True, candidate_over_baseline=ratios, median_ratio=medians)
-        print(json.dumps(medians))
+    replay(args.output)
 
 
 if __name__ == '__main__':

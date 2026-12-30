@@ -107,8 +107,9 @@ in the [storage gates](SCALE.md) does not apply to a full historical image.
 ## Paired and diagnostic experiments
 
 * `scripts/retention FILE` compares three alternating pairs against the
-  previous release on 4,096 indexed rows. That baseline selects Blood
-  0.0.27, so the pair works only up to `befe7c5`. `scripts/refresh FILE` compares
+  `7b87aed` baseline on 4,096 indexed rows. Follow the [compiler setup](SCALE.md#compiler-setup)
+  for both versions. Use `scripts/retention FILE --replay` to check fixture
+  answers, build records, timing samples and ratios. `scripts/refresh FILE` compares
   short flat-index refreshes with cold rebuilds over the same mutations on
   100K rows. A change in the allowed byte budget forces the cold path.
   A refreshed query reports a cache miss. Same-revision reuse reports a hit.
@@ -171,8 +172,9 @@ a median write reduction of at least 15% with throughput, retained bytes
 and whole-process peak RSS within 10% of the release. Use
 `scripts/capacity-pairs replay FILE` to recheck the full observations.
 Inspect L0 backlog, descriptor growth and the separate ingest-only memory
-gate before accepting a result. v0.2.0 selects Blood 0.0.27, so the pairs
-work only on commits up to v0.2.1.
+gate before accepting a result. Use [both pinned compilers](SCALE.md#compiler-setup).
+The v0.2.0 release selects Blood 0.0.27 and the current candidate selects
+0.0.28. This comparison includes the compiler change.
 
 For an independently admitted 100M trial, run the existing
 `scripts/storage-lab 100m FILE` once. Run `scripts/capacity-report FILE --gate`
@@ -183,8 +185,9 @@ the report remains compatible with older diagnostic receipts.
 ### Branch and retrieval comparisons
 
 Build the release shared library with Blood 0.0.27 in a separate clean v0.2.0
-worktree and
-the candidate library in the current checkout. Run
+worktree and the candidate library with Blood 0.0.28 in the current checkout.
+If using separate compiler archives, prepend `$VEIN_BLOOD_027_DIR` to PATH
+only for the release library build. Run
 `scripts/history-pairs FILE --release RELEASE_WORKTREE --rows 100000`
 and repeat with 1000000. Every pair uses the same seed and copy pilot and
 the respective engine library. The six full qualification transcripts are

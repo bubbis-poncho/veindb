@@ -27,4 +27,4 @@ Linux x86-64, 4 cores, Clang 18.
 
 [Inputs](../evidence/blood-0.0.28/inputs.sha256) holds the hashes of the tested files. No performance comparison with 0.0.27 was made. The figures in the README are from 0.0.27.
 
-The [scale tools](SCALE.md) and `scripts/retention` compare against revisions that select Blood 0.0.27. They cannot yet build those beside a revision that selects 0.0.28.
+The [scale tools](SCALE.md#compiler-setup) and `scripts/retention` build each historical revision with its own 0.0.27 compiler and lock. Current candidates use 0.0.28. Comparisons include both the compiler and engine changes.

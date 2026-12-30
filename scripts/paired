@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Measure a fresh pair against pre-qualification VeinDB on one Linux host."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
-import resource
 import runpy
 import tempfile
 
@@ -20,20 +18,26 @@ def main():
     parser.add_argument('--pair',type=int,choices=(1,2,3),required=True)
     args = parser.parse_args()
     head = capture('git','rev-parse','HEAD')
+    if capture('git','status','--porcelain','--','graph','pilot','package.lock','workspace.blood'):
+        raise RuntimeError('dirty engine or pilot')
     versions = [base,head] if args.pair != 2 else [head,base]
     with args.output.open('x') as out, tempfile.TemporaryDirectory() as work:
         def save(**fields):
             print(json.dumps(dict(pair=args.pair,**fields)),file=out,flush=True)
         root = Path(work)
-        save(baseline=base,candidate=head,blood=capture('blood','--version'),cpu=capture('lscpu'),
+        source = scale['digest'](ROOT/'pilot/scale.blood')
+        compiler = capture('blood','--version')
+        save(baseline=base,candidate=head,build_schema=2,blood=compiler,cpu=capture('lscpu'),
              cgroup={f:Path('/sys/fs/cgroup',f).read_text().strip() for f in ('cpu.max','memory.max')
                      if Path('/sys/fs/cgroup',f).exists()},fs=capture('stat','-f','-c','%T',work),
-             order=versions,seed=7919,source_hash=hashlib.sha256((ROOT/'pilot/scale.blood').read_bytes()).hexdigest())
+             order=versions,seed=7919,source_hash=source)
         builds = {}
         for version in versions:
-            binary = scale['build'](root/version,version)
+            binary, info = scale['build'](root/version,version,historical=version==base)
             builds[version] = binary
-            save(rev=version,binary=hashlib.sha256(binary.read_bytes()).hexdigest())
+            save(**info)
+            if info['consumer_sha256']!=source or (version==head and info['blood']!=compiler):
+                raise RuntimeError('source or toolchain changed during build')
         for n in (4096,100000,1000000,10000000):
             checks = {}
             for version in versions:

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Measure cold-key rewrites and uniform-corpus misses against the same witnesses."""
-import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -19,10 +18,9 @@ with Path(sys.argv[1]).open('x') as out, tempfile.TemporaryDirectory() as work:
     oracle = tmp/'oracle'
     sp.run(['c++','-O3','-march=native','-std=c++17',root/'scripts/cosine-reference.cpp','-o',oracle],check=True)
     for rev in (base,head):
-        pilot = lab['build'](tmp/rev,rev,stretch=True)
+        pilot, info = lab['build'](tmp/rev,rev,stretch=True,historical=rev==base)
         limit = 8192 if rev == base else 64
-        print(json.dumps(dict(rev=rev,limit=limit,blood=lab['capture']('blood','--version'),
-                              cpu=lab['capture']('lscpu'),binary=hashlib.sha256(pilot.read_bytes()).hexdigest())),file=out)
+        print(json.dumps(dict(**info,build_schema=2,limit=limit,cpu=lab['capture']('lscpu'))),file=out)
         store = tmp/rev/'db'
         for phase in ('ingest','cold'):
             result = lab['phase'](pilot,store,phase,1000000,limit)

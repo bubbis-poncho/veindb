@@ -29,6 +29,10 @@ def verify(records):
     require(last == {"complete": True}, "incomplete run")
     require((first["rev"], second["rev"]) == REVISIONS, "unexpected layout pair")
     require(meta["seed"] == 7919 and meta["blood"].startswith("blood 0.0.27 "), "wrong fixture or compiler")
+    builds = scale["check_builds"](meta, (first, second), REVISIONS, meta["source_sha256"])
+    if builds:
+        require(all(b["blood"] == meta["blood"] and b["binary"] == b["binary_sha256"]
+                    for b in builds.values()), "inconsistent layout build")
     require(meta["rows"] and all(100 <= n <= 10000000 for n in meta["rows"]), "invalid fixture counts")
     require(meta["nofile_initial"][1] == meta["nofile_effective"][1], "file descriptor hard limit changed")
     expected = list(scale["top_five"]())
