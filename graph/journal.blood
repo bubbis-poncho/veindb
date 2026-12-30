@@ -82,6 +82,11 @@ priv fn replay_page(mut db: Database, after: u64, limit: u64) -> Vec<Change>
 priv fn encode_change(event: Change) -> Vec<u8> {
     let raw = if event.merge_deletes.is_some() { "EJ04${std.json.encode(event)}" }
         else { std.json.encode(legacy_event(event)) }
+    if compress_change(raw) is .Some(bytes) { return bytes }
+    std.bytes.of_str(raw)
+}
+
+priv fn compress_change(raw: str) -> Option<Vec<u8>> {
     let out = std.bytes.Bytes.new()
     if raw.len() >= 4096 && raw.len() <= 16777216 {
         let block = std.compress.zstd.compress(raw)
@@ -90,11 +95,10 @@ priv fn encode_change(event: Change) -> Vec<u8> {
             out.push_u32_be(raw.len().to_u32())
             out.push_u64_be(std.hash.xxh64(raw, 0))
             out.push_bytes(block)
-            return out.into_vec()
+            return .Some(out.into_vec())
         }
     }
-    out.push_str(raw)
-    out.into_vec()
+    .None
 }
 
 priv fn decode_change(bytes: [u8]) -> Change fails { Error } {

@@ -42,7 +42,7 @@ priv fn apply_edits(mut h: Historical, edits: Batch) fails { Error } {
 }
 
 priv fn Historical.snapshot_batch(h: Historical) -> Batch fails { Error } {
-    let batch = Batch {}
+    let batch = Batch { vertices: Vec.with_capacity(h.rows.len()), edges: Vec.with_capacity(h.links.len()) }
     h.rows.for_each { _, v => batch.vertices.push(v.clone()) }
     h.links.for_each { _, e => batch.edges.push(e.clone()) }
     sort_records(mut batch)?
@@ -311,8 +311,9 @@ priv fn inspect_branch(mut db: Database, mark: Reference) -> BranchInspection
 pub fn Database.merge(mut db: Database, branch: str) needs { std.sys.Fs } fails { Error, kv.Error } {
     let mark = reference(mut db, branch)?
     let inspected = inspect_branch(mut db, mark)?
-    if !inspected.conflicts.is_empty() { fail Error.Conflict }
-    if inspected.patch is .Some(patch) { publish_branch(mut db, patch, inspected.main)? }
+    let BranchInspection { conflicts, patch, main } = move inspected
+    if !conflicts.is_empty() { fail Error.Conflict }
+    if move patch is .Some(ready) { publish_branch(mut db, move ready, main)? }
     else {
         let c = db.catalog()?
         publish(mut db, mark.delta, false, c, branch, Archive {})?
@@ -329,9 +330,23 @@ pub fn Database.retain_from(mut db: Database, revision: u64) needs { std.sys.Fs 
     // any journal pages or accumulating the prefix's deletion batch.
     let _ = validate_references(mut db, revision, head)?
     let batch = kv.WriteBatch.new()
-    let state = replay_prefix(mut db, revision, true, mut batch)?
-    let event = Change { revision, batch: state.snapshot_batch()?, schema: .Some(state.catalog.clone()) }
-    stage_revision(mut batch, event)?
+    stage_checkpoint(mut db, revision, mut batch)?
+    db.raw.write_batch(batch)?
+}
+
+priv fn stage_checkpoint(mut db: Database, revision: u64, mut batch: kv.WriteBatch)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    // Drop the replay maps before encoding the checkpoint. A checkpoint
+    // never has deletions, so build the legacy payload directly instead
+    // of copying its entire batch through legacy_event.
+    let event = {
+        let state = replay_prefix(mut db, revision, true, mut batch)?
+        batch.put(revision_key(b"C", revision), std.json.encode(state.catalog))
+        Change03 { revision, batch: state.snapshot_batch()?, schema: .Some(state.catalog), removed: .None }
+    }
+    let raw = std.json.encode(event)
+    if compress_change(raw) is .Some(bytes) { batch.put(journal_key(revision), bytes) }
+    else { batch.put(journal_key(revision), raw) }
     // Unchanged rows still witness this checkpoint under their primary
     // key. Only rows displaced after the new floor need an R record.
     for v in event.batch.vertices {
@@ -351,7 +366,6 @@ pub fn Database.retain_from(mut db: Database, revision: u64) needs { std.sys.Fs 
     let point = std.bytes.Bytes.new()
     point.push_u64_be(revision)
     batch.put(b"F", point)
-    db.raw.write_batch(batch)?
 }
 
 priv fn validate_references(mut db: Database, floor: u64, head: u64) -> u64
@@ -555,12 +569,12 @@ priv fn changed_records(from: Historical, to: Historical) -> Batch fails { Error
     for id in from.rows.keys_view() {
         let .Some(v) = from.rows.get_view(id) else { fail Error.Corrupt }
         if to.rows.get_view(id) is .Some(other) { if other == v { continue } }
-        changed.vertices.push(v.clone())
+        changed.vertices.push(v.to_owned())
     }
     for key in from.links.keys_view() {
         let .Some(e) = from.links.get_view(key) else { fail Error.Corrupt }
         if to.links.get_view(key) is .Some(other) { if other == e { continue } }
-        changed.edges.push(e.clone())
+        changed.edges.push(e.to_owned())
     }
     sort_records(mut changed)?
     changed

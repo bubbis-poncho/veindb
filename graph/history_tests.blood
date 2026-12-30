@@ -1,5 +1,28 @@
 namespace vein
 
+test "checkpoint bytes match the canonical journal codec after schema and deletion changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("checkpoint")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let rows = Batch {}
+        for id in 0..256 { rows.vertices.push(named(id, "file-$id")) }
+        rows.edges.push(imports(0, 1))
+        db.commit(rows)?
+        db.migrate(Catalog { version: 1 })?
+        db.remove(2, .Restrict)?
+        let revision = db.revision()?
+        let snapshot = db.as_of(revision)?
+        let expected = encode_change(Change {
+            revision, batch: snapshot.snapshot_batch()?, schema: .Some(snapshot.catalog),
+        })
+        db.retain_from(revision)?
+        assert db.raw.get(journal_key(revision))? == .Some(expected)
+        assert db.verify()? == Counts { vertices: 255, edges: 1 }
+    }
+}
+
 test "retention checks range and pins before replay and still detects damage after unpin" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("pinned")?

@@ -175,7 +175,7 @@ priv fn deletion_conflicts(base: Historical, main: Historical, mark: Reference, 
 
 // One storage write publishes the graph changes, updated derived keys,
 // optional catalog, reference removal, and exactly one journal revision.
-priv fn publish_branch(mut db: Database, patch: Reference, main: Historical)
+priv fn publish_branch(mut db: Database, move patch: Reference, main: Historical)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let head = main.revision
     if !extended(patch) {
