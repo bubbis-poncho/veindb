@@ -49,7 +49,7 @@ def properties(n, mode, total=None):
     return amount
 
 
-def header(pilot, work, n, config, mode):
+def header(pilot, work, n, config, mode, dirty):
     def capture(*cmd):
         return sp.check_output(cmd, cwd=ROOT, text=True).strip()
 
@@ -58,7 +58,7 @@ def header(pilot, work, n, config, mode):
 
     cgroup = Path('/sys/fs/cgroup')
     return dict(phase='start', format=1, rows=n, mode=mode, config=config, limit=LIMIT,
-                rev=capture('git', 'rev-parse', 'HEAD'), dirty=bool(capture('git', 'status', '--porcelain')),
+                rev=capture('git', 'rev-parse', 'HEAD'), dirty=dirty,
                 blood=capture('blood', '--version'), binary_sha256=sha(pilot),
                 driver_sha256=sha(Path(__file__)), lock_sha256=sha(ROOT / 'package.lock'),
                 kernel=platform.release(), cpu=capture('lscpu'), affinity=sorted(os.sched_getaffinity(0)),
@@ -74,6 +74,7 @@ def record(path, pilot, n, config, mode):
     def constrain():
         resource.setrlimit(resource.RLIMIT_NOFILE, (LIMIT, LIMIT))
 
+    dirty = bool(sp.check_output(['git', 'status', '--porcelain'], cwd=ROOT))
     with path.open('xb') as out, tempfile.TemporaryDirectory(prefix='vein-trace-') as work:
         def save(row):
             data = (json.dumps(row, separators=(',', ':'), allow_nan=False) + '\n').encode()
@@ -81,7 +82,7 @@ def record(path, pilot, n, config, mode):
             out.flush()
             digest.update(data)
 
-        save(header(pilot, work, n, config, mode))
+        save(header(pilot, work, n, config, mode, dirty))
         cmd = [pilot, 'storage-trace', Path(work)/'db', str(n), json.dumps(config), mode]
         with sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE, preexec_fn=constrain) as proc:
             try:

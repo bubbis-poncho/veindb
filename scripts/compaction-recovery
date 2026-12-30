@@ -142,13 +142,14 @@ def main():
         return
     pilot = args.pilot.resolve(strict=True)
     case = 0
+    dirty = bool(sp.check_output(['git', 'status', '--porcelain'], cwd=SCRIPTS))
     with args.file.open('x') as out:
         def write(stage, **data):
             print(json.dumps(dict(stage=stage, case=case, **data)), file=out, flush=True)
             os.fsync(out.fileno())
 
         write('start', revision=sp.check_output(['git', 'rev-parse', 'HEAD'], cwd=SCRIPTS, text=True).strip(),
-              dirty=bool(sp.check_output(['git', 'status', '--porcelain'], cwd=SCRIPTS)),
+              dirty=dirty,
               blood=sp.check_output(['blood', '--version'], text=True).strip(),
               lock_sha256=hashlib.sha256((SCRIPTS.parent/'package.lock').read_bytes()).hexdigest(),
               pilot_sha256=hashlib.sha256(pilot.read_bytes()).hexdigest())

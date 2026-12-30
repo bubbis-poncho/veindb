@@ -47,6 +47,7 @@ def run(out, n, config, mode='sequential', limit=64, *, binary=pilot, observe=No
                       peak_db_fds=max(s['stats']['peak_descriptors'] for s in samples if 'stats' in s))
         if verify:
             if mode != 'sequential': raise ValueError('only sequential stores can be regenerated')
+            print(json.dumps(dict(pre_verification=result)),flush=True)
             answer = sp.check_output([binary,'storage-verify',store,str(n)],text=True,preexec_fn=bound)
             if answer != f'verified {n}\n': raise RuntimeError('missing validation receipt')
             result['verified'] = n

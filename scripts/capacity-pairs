@@ -61,6 +61,8 @@ def measure(suite, path):
             require(all(digest(binary.parent/f)==value for f,value in sources.items()), 'consumer mismatch')
             save(dict(role=role, rev=rev, binary=digest(binary), lock=digest(binary.parent/'package.lock')))
             binaries[role] = binary
+        if suite == 'compare':
+            require(digest(binaries['release']) != digest(binaries['candidate']), 'identical storage binaries')
         for pair, role, config in cases(suite):
             save(dict(pair=pair,role=role,config=config))
             LAB['run'](out,SIZES[suite],config,binary=binaries[role],observe=save,verify=True)
