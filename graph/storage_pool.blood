@@ -20,6 +20,7 @@ priv struct HandlePool {
     free: Vec<u64> = [],
     resident: Vec<u64> = [],
     clock: u64 = 0,
+    last_table_bytes: u64 = 0,
     writers: Map<i32, WriteKind> = Map.new(),
 }
 
@@ -32,7 +33,10 @@ priv fn file_class(path: str) -> WriteKind {
 
 priv fn wrote(mut p: HandlePool, fd: std.os.Fd, n: u64) {
     match p.writers.lookup(fd.borrow().raw_fd()) ?? WriteKind.Metadata {
-        .Table => p.stats.table_write_bytes += n
+        .Table => {
+            p.stats.table_write_bytes += n
+            p.last_table_bytes += n
+        }
         .Blob => p.stats.blob_write_bytes += n
         .Wal => p.stats.wal_write_bytes += n
         .Metadata => p.stats.metadata_write_bytes += n
@@ -96,6 +100,7 @@ priv fn pool_open(mut p: HandlePool, path: str, how: std.sys.OpenHow) -> std.os.
         opened(mut p)
         return std.os.from_raw(-1 - i.to_i32())
     }
+    if kind is .Table { p.last_table_bytes = 0 }
     opened(mut p)
     p.writers.insert(fd.borrow().raw_fd(), kind)
     move fd
@@ -157,6 +162,13 @@ priv layer StorageFs(move pool: std.sync.Shared<std.sync.Mutex<HandlePool>>): st
                 else if name.contains(".b2b.blood-tmp-") { WriteKind.Blob }
                 else if name.contains(".log.blood-tmp-") { WriteKind.Wal }
                 else { WriteKind.Metadata }
+            // The pinned KV installs one flush SST immediately before
+            // creating the replacement WAL. Compactions do not roll it.
+            if kind is .Table { p.last_table_bytes = 0 }
+            if kind is .Wal {
+                p.stats.flush_table_bytes += p.last_table_bytes
+                p.last_table_bytes = 0
+            }
             p.writers.insert(fd.borrow().raw_fd(), kind)
             opened(mut p)
             move fd

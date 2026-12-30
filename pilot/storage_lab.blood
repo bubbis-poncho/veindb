@@ -63,6 +63,10 @@ pub fn storage_lab(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
             db.maintain()?
             report_storage(db,"churn",updates,100000,logical)?
         }
+        if n <= 1000000 {
+            let inventory = std.json.encode(db.storage_inventory()?)
+            std.sys.Stdio.write_out("{\"phase\":\"inventory\",\"logical\":${inventory}}\n")?
+        }
     }
     db.close()?
     let begin = std.perf.now_ns()

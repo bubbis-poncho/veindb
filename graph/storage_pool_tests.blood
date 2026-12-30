@@ -181,3 +181,22 @@ test "initial compaction separates cold primary data from subsequent small flush
         assert db.verify()?.vertices == 16
     }
 }
+
+test "storage diagnostics separate flush tables, rewritten tables and logical history" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("io-counters")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        for i in 0..8 {
+            db.commit(Batch { vertices: [Vertex { kind: "Note", id: 1, props: "{\"i\":$i}" }] })?
+            db.flush()?
+            let s = db.storage_stats()
+            assert s.flush_table_bytes > 0
+            if i < 7 { assert s.rewritten_table_bytes == 0 }
+            else { assert s.rewritten_table_bytes > 0 }
+        }
+        let inventory = db.storage_inventory()?
+        assert inventory.current > 0 && inventory.history > inventory.current && inventory.journal > 0
+    }
+}

@@ -74,6 +74,7 @@ pub fn quality(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
         })?
         if index.len() != n { fail Failure.WrongResult }
         std.sys.Stdio.write_out("build ${std.perf.now_ns() - begin}\n")?
+        std.sys.Stdio.write_out("topology ${std.json.encode(index.hnsw_stats())}\n")?
         let stride = std.num.max(1, probes / 256)
         for i in 0..probes {
             let q = synthetic(n + i, dims, args[2], seed)

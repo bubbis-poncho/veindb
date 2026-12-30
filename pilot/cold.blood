@@ -9,7 +9,7 @@ priv fn cold_witnesses(path: str, mut seen: Set<str>, n: u64) -> u64
         if !item.name.ends_with(".sst") || !seen.insert(item.name.clone()) { continue }
         let table = kv.SstReader.open_pread(std.path.join(path, item.name), .Fast)?
         {
-            errdefer table.close() catch { _ => () }
+            errdefer { let _ = try table.close() }
             let scratch = std.bytes.Bytes.new()
             let out = std.bytes.Bytes.new()
             for j in 0..1024 {

@@ -44,7 +44,7 @@ def build(path, rev, stretch=False):
         quality = (ROOT / 'pilot/quality.blood').read_text()
         if rev == 'b265f6bf1df0625a38c64314d28eb4ce96ea13cb':
             # Run the identical generated points with the original fixed topology.
-            quality = '\n'.join(line for line in quality.splitlines() if 'hnsw: vein.HnswOptions' not in line)
+            quality = '\n'.join(line for line in quality.splitlines() if 'hnsw: vein.HnswOptions' not in line and 'index.hnsw_stats()' not in line)
         (path / 'pilot/quality.blood').write_text(quality)
     (path / "pilot/scale.blood").write_text(source)
     # Host can only be provided by a main or a test. Keep unrelated pilot

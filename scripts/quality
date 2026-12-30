@@ -35,6 +35,10 @@ def run(out, oracle, tmp, shape, n, dims, probes, m, construction, ef, seed, pil
         assert build == 'build'
         save = dict(config=config, build_ns=int(ns), reference_sha256=hashlib.sha256(expected.read_bytes()).hexdigest(),
                     child_peak_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+        if lines[1].startswith('topology '):
+            topology = json.loads(lines.pop(1).split(' ',1)[1])
+            assert topology['indexed'] == topology['reachable'] == n
+            save['topology'] = topology
         print(json.dumps(dict(**save, samples=lines[1:])), file=out, flush=True)
         for line in lines[1:]:
             a, b, c, t, work, result = line.split(maxsplit=5)

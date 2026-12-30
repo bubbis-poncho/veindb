@@ -42,10 +42,11 @@ def run(out, n, config, mode='sequential', limit=64):
                       store_bytes=int(scale['capture']('du','-sb',store).split()[0]),
                       write_ratio=round(info['write_bytes']/props,4),
                       rows_s=round(n*1e9/maintained['elapsed_ns']),
-                      peak_db_fds=max(s['stats']['peak_descriptors'] for s in samples[:-1]))
+                      peak_db_fds=max(s['stats']['peak_descriptors'] for s in samples if 'stats' in s))
         print(json.dumps(result),flush=True)
         print(json.dumps(dict(**result,samples=samples)),file=out,flush=True)
-        for s in samples[:-1]:
+        for s in samples:
+            if 'stats' not in s: continue
             if s['stats']['auto_compact_faults'] or s['stats']['budget_exhaustions'] or s['stats']['peak_descriptors'] > s['stats']['descriptor_budget']:
                 raise RuntimeError('storage failure or descriptor budget breach')
         if samples[-1]['process_fds'] > 3: raise RuntimeError('descriptor leak')

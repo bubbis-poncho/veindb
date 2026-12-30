@@ -76,6 +76,7 @@ jobs:
               scripts/quality cluster scale.jsonl || status=1
               scripts/quality overlap overlap.jsonl || status=1
               cat overlap.jsonl >> scale.jsonl
+              scripts/quality-report scale.jsonl
               exit "$status"
             fi
             exit 0

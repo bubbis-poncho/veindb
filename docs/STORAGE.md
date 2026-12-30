@@ -82,3 +82,11 @@ initial run into level two. This one-time cost keeps early hot updates
 from rewriting all the initial data. Later flushes follow KV policy.
 Point reads retain a single decoded vertex of up to 4 KiB per owner.
 Every publication attempt invalidates that entry before the WAL write.
+
+For successful operations on the pinned KV format, `flush_table_bytes`
+attributes the SST installed just before each WAL rollover to the flush.
+`rewritten_table_bytes` covers the remaining SST writes, including compaction
+and blob collection. Failed attempts can leave incomplete attribution.
+Use `db.storage_inventory()` for an explicit full scan of logical key and
+value sizes by current, journal, historical, index and other records.
+This scan excludes file framing and stale data hidden by KV.
