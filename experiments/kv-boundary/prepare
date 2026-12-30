@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Make a disposable workspace with a pinned KV merge boundary."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+
+BASE = Path(__file__).resolve().parent
+STOCK = '635fdfc3b31d20361847ba01d5da6d3fd8193937'
+LOCKED = 'c3b7430d145ebedb7248e0b92a86780d14c8c211'  # Blood 0.0.28, same content as STOCK
+HASH = '19af690928c9f5fd1a99d405fa19a6f25bc931e00aed4f2f020a79ee0b4f1de6'
+MEMBERS = ('graph', 'pilot', 'cabi', 'profiles', 'examples/agent-brain',
+           'examples/web-explorer', 'examples/sbom-radar')
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def commit(path, message):
+    env = os.environ.copy()
+    for role in ('AUTHOR', 'COMMITTER'):
+        env.update({f'GIT_{role}_NAME': 'Wave 8 experiment',
+                    f'GIT_{role}_EMAIL': 'local@example.invalid',
+                    f'GIT_{role}_DATE': '2026-12-30T00:00:00Z'})
+    sp.run(['git', 'add', '--', '.'], cwd=path, check=True)
+    sp.run(['git', '-c', 'commit.gpgSign=false', 'commit', '-qm', message],
+           cwd=path, env=env, check=True)
+    return sp.check_output(['git', 'rev-parse', 'HEAD'], cwd=path, text=True).strip()
+
+
+def init(path):
+    sp.run(['git', 'init', '-q', '-b', 'experiment'], cwd=path, check=True)
+
+
+def edit(file, old, new):
+    contents = file.read_text()
+    require(contents.count(old) == 1, f'{file} differs from pinned input')
+    file.write_text(contents.replace(old, new))
+
+
+def pin(workspace, kv, revision, cache, source):
+    dep = (f'.Git {{ url: "{kv.as_uri()}", rev: "{revision}", path: "pkg/kv" }}')
+    for member in MEMBERS:
+        edit(workspace/member/'package.blood', f'name: "kv", source: {source}',
+             f'name: "kv", source: {dep}')
+    lock = workspace/'package.lock'
+    lock.unlink()
+    sp.run(['blood', 'pkg', 'lock'], cwd=workspace, check=True,
+           env=dict(os.environ, BLOOD_PKG_CACHE=str(cache)))
+    contents = lock.read_text()
+    require(contents.count('LockedDep {') == 1 and f'commit: "{revision}"' in contents
+            and 'caps: [.Fs]' in contents, 'unexpected experimental lock')
+    return dep
+
+
+def patch(path, name):
+    sp.run(['git', 'apply', '--check', BASE/name], cwd=path, check=True)
+    sp.run(['git', 'apply', BASE/name], cwd=path, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('destination', type=Path, help='new private directory')
+    args = parser.parse_args()
+    root = BASE.parents[1]
+    out = args.destination.resolve()
+    out.mkdir(mode=0o700)
+    pilot, kv, cache = (out/p for p in ('workspace', 'kv', 'pkgs'))
+    cache.mkdir(mode=0o700)
+    rev = sp.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+    require(not sp.check_output(['git', 'status', '--porcelain'], cwd=root), 'use a clean checkout')
+    sp.run(['git', 'worktree', 'add', '--detach', pilot, rev], cwd=root, check=True)
+    lock = (pilot/'package.lock').read_text()
+    require(f'commit: "{LOCKED}"' in lock and f'hash: "blake3:{HASH}"' in lock, 'wrong KV')
+    src = Path(os.environ.get('BLOOD_PKG_CACHE', Path.home()/'.cache/blood/v1/pkgs'))/HASH
+    shutil.copytree(src, kv/'pkg/kv', copy_function=shutil.copyfile)
+    init(kv)
+    original = commit(kv, f'Unmodified pkg/kv from Blood {STOCK}')
+    before = pin(pilot, kv, original, cache, '.Blood')
+    require(f'hash: "blake3:{HASH}"' in (pilot/'package.lock').read_text(),
+            'copied KV content differs from official lock')
+    patch(kv, 'boundary.patch')
+    revision = commit(kv, 'Split merge output once before a configurable first byte')
+    require(revision == 'a539ed0dfb2e30ec5adf5e2bb60e0ddfbf48f85f', 'unexpected KV revision')
+    pin(pilot, kv, revision, cache, before)
+    expected = '2c1ebc678192aaa222ef7aaf494aebfefecb643bdde8a7c70ecbddf3a65c4af7'
+    require(f'hash: "blake3:{expected}"' in (pilot/'package.lock').read_text(), 'unexpected KV hash')
+    patch(pilot, 'consumer.patch')
+    target = pilot/'graph/merge_boundary_tests.blood'
+    require(not target.exists(), 'existing boundary test')
+    shutil.copyfile(BASE/'merge_boundary_tests.blood.in', target)
+    result = commit(pilot, f'Experiment at {rev} with KV {revision}')
+    # The .Git lock verifies identical bytes, but archived .Blood builds
+    # also need the official workspace receipt in this cache.
+    sp.run(['blood', 'pkg', 'fetch'], cwd=root, check=True,
+           env=dict(os.environ, BLOOD_PKG_CACHE=str(cache)))
+    print(f'Vein {rev}\nExperiment {result}\nKV {revision}\nBLOOD_PKG_CACHE={cache}\nWorkspace {pilot}')
+
+
+if __name__ == '__main__':
+    main()

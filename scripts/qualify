@@ -399,7 +399,7 @@ def run(args, work, emit):
     path = work/'db'
     emit(dict(rows=n, seed=SEED, seconds=args.seconds, limits=LIMITS, revision=sp.check_output(
         ['git', 'rev-parse', 'HEAD'], text=True).strip(), kernel=os.uname().release,
-        hashes={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (args.library, args.pilot, ROOT/'package.lock')},
+        hashes={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (args.library, args.pilot, Path('package.lock'))},
         blood=sp.check_output(['blood', '--version'], text=True).strip(),
         cpu=sp.check_output(['lscpu'], text=True).strip(),
         fs=sp.check_output(['stat', '-f', '-c', '%T', work], text=True).strip(),

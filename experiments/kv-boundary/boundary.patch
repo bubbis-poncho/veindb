@@ -1,0 +1,42 @@
+diff --git a/pkg/kv/config.blood b/pkg/kv/config.blood
+--- a/pkg/kv/config.blood
++++ b/pkg/kv/config.blood
+@@ -35,6 +35,9 @@ pub struct Config {
+     pub verify_on_open: VerifyMode = VerifyMode.Fast,
+     pub block_cache_slots: u64 = DEFAULT_CACHE_SLOTS,
+     pub auto_compact: bool = true,
++    /// Optional first-byte fence. Split a merge's output once between keys
++    /// less than this byte and keys at or above it. Flushes are unaffected.
++    pub merge_split_before: Option<u8> = .None,
+ }
+
+ pub struct SstFileMeta {
+diff --git a/pkg/kv/compact.blood b/pkg/kv/compact.blood
+--- a/pkg/kv/compact.blood
++++ b/pkg/kv/compact.blood
+@@ -314,6 +314,7 @@ priv fn merge_tables_into(
+         SstSink.open(mut out, dir, fid, s_opts, est_out, total_in_entries, SST_STREAM_BOUND)?
+         let use_heap: bool = cursors.len() > SST_HEAP_MAX_LINEAR
+         let heap: Vec<u64> = if use_heap { sst_heap_build(cursors.view_of()) } else { Vec.new<u64>() }
++        let boundary = opts.merge_split_before
+         loop {
+             let best: u64 = if use_heap {
+                 if heap.len() == 0u64 { cursors.len() } else { heap[0u64] }
+@@ -325,7 +326,16 @@ priv fn merge_tables_into(
+             let kind: ValueKind = cursors[best].it.kind()
+             let (keep, same_prev) = mvcc_filter_keep_info(mut filter, cursors[best].it.key_view(), seq, kind)
+             if keep {
+-                if !same_prev && out.entries() > 0u64 && out.estimated_file_bytes() >= opts.target_file_bytes {
++                let split = false
++                if boundary is .Some(first) {
++                    let key = cursors[best].it.key_view()
++                    if key.len > 0 && key[0] >= first {
++                        boundary = .None
++                        split = true
++                    }
++                }
++                if !same_prev && out.entries() > 0u64 &&
++                    (split || out.estimated_file_bytes() >= opts.target_file_bytes) {
+                     match out.install_if_entries(dir, fid, dst_level)? {
+                         .Some((fm, ot)) => {
+                             out_metas.push(move fm)

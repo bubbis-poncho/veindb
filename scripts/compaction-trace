@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Trace published KV manifests on a disposable storage-lab fixture. Offline replay needs only Python."""
+import argparse
+from collections import Counter, defaultdict
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import resource
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+MODES = ('sequential', 'random', 'hot', 'group', 'large')
+LIMIT = 64
+COUNTERS = ('wal_write_bytes', 'flush_table_bytes', 'rewritten_table_bytes', 'blob_write_bytes',
+            'metadata_write_bytes', 'reopens')
+V = b'V'.hex()
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def fixture(n, mode, config):
+    require(type(n) is int and 100 <= n <= 100_000_000 and mode in MODES, 'invalid fixture')
+    require(mode != 'random' or math.gcd(n, 7919) == 1, 'random stride would repeat keys')
+    require(isinstance(config, dict), 'config must be a JSON object')
+    require(8 <= config.get('descriptor_budget', 32) <= 32, 'unsupported descriptor budget')
+
+
+def properties(n, mode, total=None):
+    if mode == 'large':
+        return n * len('{"data":"' + ''.join(f'data-{j}-' for j in range(512)) + '"}')
+    # Count one additional digit for every stamp at or above each power of ten.
+    amount = n * len('{"project":1,"stamp":0}')
+    if mode != 'random' or total == n:
+        return amount + sum(max(0, n - 10**k) for k in range(1, 9))
+    # A partial random interval is a strided prefix, not a complete permutation.
+    # Split the progression at modulo wraps rather than materializing all stamps.
+    for start in range(0, 7919 * n, total):
+        end = min(start + total, 7919 * n)
+        for k in range(1, 9):
+            amount += max(0, (end + 7918)//7919 - (start + 10**k + 7918)//7919)
+    return amount
+
+
+def header(pilot, work, n, config, mode, dirty):
+    def capture(*cmd):
+        return sp.check_output(cmd, cwd=ROOT, text=True).strip()
+
+    def sha(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    cgroup = Path('/sys/fs/cgroup')
+    return dict(phase='start', format=1, rows=n, mode=mode, config=config, limit=LIMIT,
+                rev=capture('git', 'rev-parse', 'HEAD'), dirty=dirty,
+                blood=capture('blood', '--version'), binary_sha256=sha(pilot),
+                driver_sha256=sha(Path(__file__)), lock_sha256=sha(ROOT / 'package.lock'),
+                kernel=platform.release(), cpu=capture('lscpu'), affinity=sorted(os.sched_getaffinity(0)),
+                fs=capture('stat', '-f', '-c', '%T', work),
+                cgroup={f: (cgroup/f).read_text().strip() for f in ('cpu.max', 'memory.max')
+                        if (cgroup/f).exists()})
+
+
+def record(path, pilot, n, config, mode):
+    fixture(n, mode, config)
+    digest = hashlib.sha256()
+
+    def constrain():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (LIMIT, LIMIT))
+
+    dirty = bool(sp.check_output(['git', 'status', '--porcelain'], cwd=ROOT))
+    with path.open('xb') as out, tempfile.TemporaryDirectory(prefix='vein-trace-') as work:
+        def save(row):
+            data = (json.dumps(row, separators=(',', ':'), allow_nan=False) + '\n').encode()
+            out.write(data)
+            out.flush()
+            digest.update(data)
+
+        save(header(pilot, work, n, config, mode, dirty))
+        cmd = [pilot, 'storage-trace', Path(work)/'db', str(n), json.dumps(config), mode]
+        with sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE, preexec_fn=constrain) as proc:
+            try:
+                for line in proc.stdout:
+                    row = json.loads(line)
+                    if row['phase'] == 'closed':
+                        # The pilot blocks for EOF after close. Earlier pipe reads can lag the writer.
+                        row['process_fds'] = len(os.listdir(f'/proc/{proc.pid}/fd'))
+                        for name, keys in [('io', ('write_bytes', 'cancelled_write_bytes')), ('status', ('VmHWM',))]:
+                            for stat in Path(f'/proc/{proc.pid}/{name}').read_text().splitlines():
+                                if stat.split(':')[0] in keys:
+                                    row[stat.split(':')[0]] = int(stat.split()[1])
+                        proc.stdin.close()
+                    save(row)
+                require(proc.wait(timeout=30) == 0 and proc.stdin.closed, 'worker failed or omitted close')
+            finally:
+                if not proc.stdin.closed:
+                    proc.stdin.close()
+                if proc.poll() is None:
+                    proc.kill()
+        save(dict(complete=True, sha256=digest.hexdigest()))
+
+
+def size(items):
+    return sum(t['bytes'] for t in items)
+
+
+def overlaps(a, b):
+    return a['min_key'] <= b['max_key'] and a['max_key'] >= b['min_key']
+
+
+def crosses_vertex(t):
+    return t['min_key'][:2] < V <= t['max_key'][:2] or t['min_key'][:2] == V < t['max_key'][:2]
+
+
+class Trace:
+    def __init__(self):
+        self.version = self.wal = self.seq = 0
+        self.tables = {}
+        self.blobs = {}
+        self.events = 0
+        self.total = Counter()
+        self.by_level = defaultdict(Counter)
+        self.intervals = []
+        self.last = Counter()
+
+    def publish(self, event):
+        old, new = self.version, event['version']
+        wal, seq = event['wal_id'], event['flushed_seq']
+        require(old == event['previous'] and new > old, 'broken manifest chain')
+        added, removed = event['added'], event['removed']
+        made, retired = event['blobs_added'], event['blobs_removed']
+        if self.events < 2:
+            require((new, wal, seq) == [(1, 0, 0), (3, 2, 0)][self.events]
+                    and not (added or removed or made or retired), 'invalid bootstrap')
+        else:
+            require(wal == self.wal and seq == self.seq or old < wal < new and seq > self.seq,
+                    'bad WAL rollover')
+            require(added or removed or made or retired, 'empty publication')
+        self.events += 1
+        self.version = new
+        seen = set()
+        for item, live in ((removed, self.tables), (retired, self.blobs)):
+            for t in item:
+                require(live.pop(t['id'], None) == t, 'removal does not match live file')
+        prior = {t['id']: t for t in removed}
+        promoted = []
+        written = []
+        for t in added + made:
+            i = t['id']
+            require(i not in seen and i != wal and t['bytes'] > 0, 'invalid or duplicate file')
+            seen.add(i)
+            if i in prior:
+                before = prior[i]
+                require(t['level'] > before['level'] and t == dict(before, level=t['level']),
+                        'reused file changed')
+                promoted.append(t)
+            else:
+                require(old < i < new, 'file id recycled')
+                if 'level' in t:
+                    written.append(t)
+        for t in added:
+            require(0 <= t['level'] < 5 and t['entries'] > 0 and 0 < t['min_seq'] <= t['max_seq'] <= seq,
+                    'invalid table metadata')
+            lo, hi = t['min_key'], t['max_key']
+            require(lo <= hi and all(re.fullmatch('(?:[a-f0-9]{2})+', k) for k in (lo, hi)),
+                    'invalid key bounds')
+            if t['level']:
+                require(not any(p['level'] == t['level'] and overlaps(t, p) for p in self.tables.values()),
+                        'overlapping immutable ranges above L0')
+            self.tables[t['id']] = t
+        for b in made:
+            require(b['records'] > 0 and 0 <= b['value_bytes'] <= b['bytes'], 'invalid blob metadata')
+            self.blobs[b['id']] = b
+        self.total.update(blob_write_bytes=size(made), retired_blobs=size(retired))
+        if self.events > 2:
+            if wal != self.wal:
+                require(len(written) == 1 and not (removed or retired), 'invalid flush')
+                self.total['flush_table_bytes'] += size(written)
+            else:
+                self.total['rewritten_table_bytes'] += size(written)
+                if retired:
+                    self.total['gc_rewrite'] += size(written)
+                else:
+                    require(not made and removed and added, 'unrecognized compaction')
+                    self.compaction(removed, added, written, promoted)
+        self.wal, self.seq = wal, seq
+
+    def compaction(self, removed, added, written, promoted):
+        src = min(t['level'] for t in removed)
+        dst = added[0]['level']
+        require(src < dst and all(t['level'] == dst for t in added)
+                and all(t['level'] in (src, dst) for t in removed), 'mixed compaction levels')
+        inputs = [t for t in removed if t['level'] == src]
+        targets = [t for t in removed if t['level'] == dst]
+        spanning = [t for t in inputs if crosses_vertex(t)]
+        touched = [d for d in targets if any(overlaps(s, d) for s in spanning)]
+        vertex_only = [t for t in touched if t['min_key'][:2] == t['max_key'][:2] == V]
+        stats = self.by_level[src, dst]
+        stats.update(events=1, source=size(inputs), destination=size(targets), output=size(written),
+                     moved=len(promoted), reused=size(promoted), cross=size(touched), vertex=size(vertex_only))
+        self.total['cross'] += size(touched)
+
+    def sample(self, row, budget):
+        stats = row['stats']
+        counts = [0] * 5
+        levels = [0] * 5
+        for t in self.tables.values():
+            counts[t['level']] += 1
+            levels[t['level']] += t['bytes']
+        require(stats['level_counts'] == counts and stats['level_bytes'] == levels
+                and stats['table_bytes'] == sum(levels) and stats['table_files'] == len(self.tables)
+                and stats['blob_bytes'] == size(self.blobs.values()) and stats['blob_files'] == len(self.blobs),
+                'live manifests disagree with storage stats')
+        require(stats['descriptor_budget'] == budget and 0 < stats['open_descriptors'] <= stats['peak_descriptors'] <= budget
+                and stats['budget_exhaustions'] == stats['auto_compact_faults'] == 0, 'storage fault or descriptor violation')
+        if row['phase'] in ('pread', 'mapped'):
+            return  # Counters reset for each new owner.
+        for key in ('flush_table_bytes', 'rewritten_table_bytes', 'blob_write_bytes'):
+            require(stats[key] == self.total[key], f'manifest output disagrees with {key}')
+        require(stats['table_write_bytes'] == stats['flush_table_bytes'] + stats['rewritten_table_bytes'],
+                'inconsistent SST counters')
+        current = Counter({k: stats[k] for k in COUNTERS}, cross=self.total['cross'])
+        delta = [current[k] - self.last[k] for k in (*COUNTERS, 'cross')]
+        require(min(delta) >= 0, 'counter went backwards')
+        self.intervals.append([row['phase'], row['rows'], *delta])
+        self.last = current
+
+    def report(self, meta):
+        print(f"# Manifest trace at `{meta['rev']}`, {meta['rows']:,} {meta['mode']} rows, {self.events:,} publications")
+        if meta['dirty']:
+            print('\nModified checkout. The revision identifies the base only.')
+        print('\nAll sizes in bytes. Intervals end at the indicated sample. Ingest includes final flush.')
+        print('| Phase | Rows | WAL | Flush | Rewrites | Blobs | Metadata | Reopens | Cross-V destination |')
+        print('|---|---:|---:|---:|---:|---:|---:|---:|---:|')
+        for row in self.intervals:
+            print('| ' + ' | '.join(map(str, row)) + ' |')
+        print('\n| Levels | Events | Source | Destination | Cross-V destination | Of which V-only | New SSTs (bytes) | Reused files | Reused bytes |')
+        print('|---|---:|---:|---:|---:|---:|---:|---:|---:|')
+        for (src, dst), c in sorted(self.by_level.items()):
+            fields = ('events', 'source', 'destination', 'cross', 'vertex', 'output', 'moved', 'reused')
+            print(f'| L{src}→L{dst} | ' + ' | '.join(str(c[k]) for k in fields) + ' |')
+        print(f"\nBlob GC rewrote {self.total['gc_rewrite']:,} SST bytes and retired {self.total['retired_blobs']:,} blob bytes.")
+        print('Cross-V counts whole selected destination SSTs whose bounds intersect a multi-prefix source '
+              'spanning V, once per publication. Bounds cannot establish matching keys or reclaimable bytes. '
+              'Trace overhead precludes performance claims.')
+
+
+def replay(path):
+    digest = hashlib.sha256()
+    trace = Trace()
+    with path.open('rb') as stream:
+        first = stream.readline()
+        digest.update(first)
+        meta = json.loads(first)
+        n, mode, config = meta['rows'], meta['mode'], meta['config']
+        fixture(n, mode, config)
+        require(meta['phase'] == 'start' and meta['format'] == 1 and meta['limit'] == LIMIT
+                and meta['blood'].startswith(('blood 0.0.27 ', 'blood 0.0.28 ')) and re.fullmatch('[a-f0-9]{40}', meta['rev'])
+                and all(re.fullmatch('[a-f0-9]{64}', meta[k]) for k in ('binary_sha256','driver_sha256','lock_sha256'))
+                and all(meta[k] for k in ('kernel', 'cpu', 'affinity', 'fs')), 'missing provenance')
+        progress = [i for i in [1_000_000, *range(10_000_000, n + 1, 10_000_000)] if i <= n]
+        expected = [('progress', i) for i in progress] + [('ingest', n), ('maintained', n)]
+        if mode == 'hot':
+            expected.append(('churn', 100000))
+        if n <= 1000000:
+            expected.append(('inventory', None))
+        expected.extend([('pread', n), ('mapped', n), ('closed', None)])
+        for line in stream:
+            row = json.loads(line)
+            if not expected:
+                require(row == dict(complete=True, sha256=digest.hexdigest()) and not stream.read(1),
+                        'invalid receipt trailer')
+                return meta, trace
+            digest.update(line)
+            phase, count = expected[0]
+            if row['phase'] == 'manifest':
+                require(phase in ('progress', 'ingest', 'maintained', 'churn'), 'unexpected reader mutation')
+                trace.publish(row)
+                continue
+            require((row['phase'], row.get('rows')) == expected.pop(0), 'wrong phase or row count')
+            if phase == 'closed':
+                require(row['process_fds'] == 3 and row['VmHWM'] > 0 and row['write_bytes'] > 0
+                        and row['cancelled_write_bytes'] >= 0, 'invalid process counters or leak')
+            elif phase == 'inventory':
+                require(row['logical']['current'] > 0 and row['logical']['journal'] > 0, 'invalid inventory')
+            else:
+                props = properties(count, mode, n)
+                if phase == 'churn':
+                    props = 100 * (properties(n + 1000, mode) - properties(n, mode))
+                if phase in ('pread', 'mapped'):
+                    props = 0
+                require(row['props'] == props and row['elapsed_ns'] > 0, 'invalid logical bytes or timing')
+                trace.sample(row, config.get('descriptor_budget', 32))
+    raise ValueError('incomplete trace')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('file', type=Path)
+    parser.add_argument('--rows', type=int, default=100000)
+    parser.add_argument('--mode', choices=MODES, default='sequential')
+    parser.add_argument('--config', type=json.loads, default={})
+    parser.add_argument('--pilot', type=Path, default=ROOT/'vein-pilot')
+    parser.add_argument('--replay', action='store_true')
+    args = parser.parse_args()
+    if not args.replay:
+        record(args.file, args.pilot.resolve(), args.rows, args.config, args.mode)
+    meta, trace = replay(args.file)
+    trace.report(meta)
+
+
+if __name__ == '__main__':
+    main()

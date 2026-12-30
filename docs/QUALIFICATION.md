@@ -125,3 +125,121 @@ in the [storage gates](SCALE.md) does not apply to a full historical image.
   a separate optional tier. Live level bytes describe occupancy. Rewrite
   counters describe engine traffic. Linux write bytes do not measure internal
   SSD writes. Exact overlap per compaction requires additional KV telemetry.
+
+## Supplemental storage and latency trials
+
+Build a release pilot from a clean checkout before recording results. All outputs
+below must be new paths. Keep the compiler, lock, commits, binaries, environment,
+raw measurements and failed attempts together. These commands do not change
+the sample counts of the original paired suite.
+
+```sh
+out=$(mktemp -d)
+scripts/compaction-trace-test
+scripts/compaction-trace "$out/trace.jsonl" --rows 10000000
+scripts/compaction-trace "$out/trace.jsonl" --replay
+scripts/compaction-recovery "$out/cuts.jsonl"
+scripts/compaction-recovery "$out/cuts.jsonl" --replay
+scripts/latency "$out/latency.jsonl"
+scripts/latency "$out/latency.jsonl" --replay
+```
+
+The diagnostic pilot observes the pinned KV's CURRENT replacements after
+directory sync. It streams file additions, retirements, level changes and
+complete key bounds for synthetic fixtures only. Replay reconciles changes
+with the live file sets and writer counters. Cross-V bytes count selected
+destination files intersecting inputs that span the vertex prefix. Bounds
+cannot tell which individual keys were overwritten or how much space can
+be reclaimed. Tracing adds work, so use separate untraced comparisons for
+performance. The process recovery supplement checks both sides of CURRENT
+replacement, directory sync and retirement across a level promotion and a
+compression rewrite. Keep the original process and archive suite as well.
+
+The latency driver checks 100,000 indexed records, 2,000 mapped opens, 1,000
+first and repeated reads in each of two locality groups, 2,000 selective
+queries and 1,000 stable updates followed by reopen. The OS page cache is
+available. Report p50, p95, p99 and the maximum separately for each operation.
+
+Use `scripts/capacity-pairs smoke FILE` for the 100K harness check and
+`scripts/capacity-pairs tune FILE` for individual 10M settings. The
+`compare` suite runs three untraced 40M pairs against v0.2.0 in alternating
+order. It requires a full checkout, both locked packages available offline
+and a 64-descriptor process limit for both children. Each trial runs a
+separate mapped scan checking every generated cell after measuring the
+writer and its ordinary and mapped reopen checks. The comparison requires
+a median write reduction of at least 15% with throughput, retained bytes
+and whole-process peak RSS within 10% of the release. Use
+`scripts/capacity-pairs replay FILE` to recheck the full observations.
+Inspect L0 backlog, descriptor growth and the separate ingest-only memory
+gate before accepting a result. v0.2.0 selects Blood 0.0.27, so the pairs
+work only on commits up to v0.2.1.
+
+For an independently admitted 100M trial, run the existing
+`scripts/storage-lab 100m FILE` once. Run `scripts/capacity-report FILE --gate`
+to require the new full-scan receipt and absolute targets of 12 kernel bytes
+per property byte and 150,000 rows/s through maintenance. Without the flag
+the report remains compatible with older diagnostic receipts.
+
+### Branch and retrieval comparisons
+
+Build the release shared library with Blood 0.0.27 in a separate clean v0.2.0
+worktree and
+the candidate library in the current checkout. Run
+`scripts/history-pairs FILE --release RELEASE_WORKTREE --rows 100000`
+and repeat with 1000000. Every pair uses the same seed and copy pilot and
+the respective engine library. The six full qualification transcripts are
+embedded in the result. Run `scripts/history-pairs FILE --replay` to check
+the model and compare timings. High-water marks through deletion and
+through setup are cumulative. They do not measure allocations by an
+individual call. Keep the full 10M indexed preflight separate.
+
+Use `scripts/retrieval FILE --cost-aware` and replay with the same flag
+plus `--verify`. This offline diagnostic chooses a raw configuration on
+tuning inputs and evaluates it on a separate uniform holdout. Both k values
+must reach 99% recall and 5× overall and matched p95 speedup on tuning and
+evaluation before recommending raw approximate search. Report packed rerank,
+audit and fallback costs separately. The diagnostic leaves the runtime
+policy unchanged. Use `scripts/quality-report --matched FILE` for the
+additional matched timing check on both standard raw controls.
+
+## Isolated KV boundary experiment
+
+The normal build uses the official Blood 0.0.28 KV package, whose content is the same as in 0.0.27. A separate
+experiment splits a merged table at the first key whose leading byte is
+at least `V`. This keeps small journal ranges from sharing a file with
+the next range of vertex IDs. KV can then move disjoint tables without
+rewriting earlier vertices. Arbitrary IDs and updates can still overlap.
+The experiment preserves the initial flush, MVCC filtering and atomic
+manifest installation. Extra tables can cost space and read work.
+
+Run from a clean Git checkout with Blood 0.0.28. Put the trial outside
+the source tree. The preparation step creates a detached worktree, a
+local Git repository for KV and a separate package cache. It verifies
+both package hashes and the patched revision. The private lock contains
+an absolute path, so the trial commit depends on the destination. Never
+push that generated commit or use its lock in a distribution.
+
+```sh
+blood pkg fetch
+trial=$(mktemp -d)
+experiments/kv-boundary/prepare "$trial/run"
+(
+    cd "$trial/run/workspace" || exit 1
+    export BLOOD_PKG_CACHE="$trial/run/pkgs"
+    blood --frozen test graph/merge_boundary_tests.blood graph/failure_multilevel_tests.blood &&
+    blood --frozen build pilot.main --release -o ./vein-pilot &&
+    scripts/compaction-trace-test &&
+    scripts/compaction-recovery "$trial/cuts.jsonl" &&
+    scripts/compaction-trace "$trial/trace.jsonl" --rows 10000000
+)
+```
+
+The trial enables the split by default only in its detached worktree.
+Its controls require two final L3 tables, both retirements and zero
+vertex-only overlap in the forced L1-to-L2 fixture. Use that worktree's
+replay scripts for its process receipts. Run the official checks in the
+original checkout as well. After preserving any evidence, use
+`git worktree remove "$trial/run/workspace"` to unregister the disposable
+worktree. The local dependency and isolated cache remain under the trial
+directory. Adoption requires a separate dependency decision and a new
+qualification of the accepted pin.

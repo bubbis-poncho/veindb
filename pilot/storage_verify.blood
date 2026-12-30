@@ -1,0 +1,27 @@
+namespace pilot
+
+// Run in a fresh process outside storage-lab's timers, descriptor and IO samples.
+// Regenerate every expected cell independently of the fixture builder.
+priv fn verify_sequential(path: str, rows: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let n = std.num.parse_u64(rows) catch { _ => fail Failure.Usage }
+    if n < 100 || n > 100000000 { fail Failure.Usage }
+    let db = vein.Database.open_mapped(path)?
+    {
+        errdefer db.close_quiet()
+        let next: u64 = 0
+        let stats = db.query_each(vein.Query { kind: "Note" },
+            vein.QueryBudget { max_examined: n, max_bytes: 34359738368 }, { row =>
+                if row.len() != 4 || row[0] != .UInt(next) || row[1] != .Text("Note") ||
+                    row[2] != .Text("") || row[3] != .Text("{\"project\":1,\"stamp\":$next}") { return false }
+                next += 1
+                true
+            })?
+        if next != n || stats.stopped || stats.examined != n || stats.returned != n ||
+            db.revision()? != 1 + (n + 1999) / 2000 || db.history_start()? != 1 {
+            fail Failure.WrongResult
+        }
+    }
+    db.close()?
+    std.sys.Stdio.write_out("verified $n\n")?
+}

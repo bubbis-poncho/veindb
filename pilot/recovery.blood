@@ -222,6 +222,7 @@ pub fn recovery(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
     let n = std.num.parse_u64(args[5]) catch { _ => fail Failure.Usage }
     let mapped = args[4] == "mapped"
     match args[1] {
+        "multilevel" => compaction_writer(args[2], mapped, n)?
         "write" => recovery_writer(args[2], args[3], mapped, n)?
         "read" => recovery_observe(args[2], args[3], mapped, n)?
         "archive" => recovery_archive(args[2], args[3] == "04", n)?

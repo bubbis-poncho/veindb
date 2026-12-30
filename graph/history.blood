@@ -286,7 +286,9 @@ priv fn inspect_branch(mut db: Database, mark: Reference) -> BranchInspection
     }
     if extended(mark) {
         let head = db.revision()?
-        let main = db.as_of(head)?
+        let main = if head == mark.base && mark.schema.is_none() && pinned == current {
+            deletion_base(mut db, mark, [], current)?
+        } else { db.as_of(head)? }
         if !mark.deleted.is_empty() && head != mark.base {
             let base = db.as_of(mark.base)?
             deletion_conflicts(base, main, mark, mut conflicts)?

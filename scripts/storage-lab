@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import resource
 import runpy
 import subprocess as sp
@@ -16,12 +17,12 @@ pilot = ROOT / 'vein-pilot'
 MiB = 1 << 20
 
 
-def run(out, n, config, mode='sequential', limit=64):
+def run(out, n, config, mode='sequential', limit=64, *, binary=pilot, observe=None, verify=False):
     def bound():
         resource.setrlimit(resource.RLIMIT_NOFILE,(limit,limit))
     with tempfile.TemporaryDirectory() as work:
         store = Path(work) / 'data'
-        with sp.Popen([pilot,'storage-lab',store,str(n),json.dumps(config),mode],stdin=sp.PIPE,
+        with sp.Popen([binary,'storage-lab',store,str(n),json.dumps(config),mode],stdin=sp.PIPE,
                       stdout=sp.PIPE,text=True,preexec_fn=bound) as proc:
             samples = []
             try:
@@ -29,6 +30,7 @@ def run(out, n, config, mode='sequential', limit=64):
                     row = json.loads(line)
                     row['process_fds'] = len(os.listdir(f'/proc/{proc.pid}/fd'))
                     samples.append(row)
+                    if observe: observe(row)
                     if row['phase'] == 'closed': break
                 else:
                     raise RuntimeError(f'{config} {mode} exited {proc.wait()} without final marker')
@@ -43,6 +45,12 @@ def run(out, n, config, mode='sequential', limit=64):
                       write_ratio=round(info['write_bytes']/props,4),
                       rows_s=round(n*1e9/maintained['elapsed_ns']),
                       peak_db_fds=max(s['stats']['peak_descriptors'] for s in samples if 'stats' in s))
+        if verify:
+            if mode != 'sequential': raise ValueError('only sequential stores can be regenerated')
+            print(json.dumps(dict(pre_verification=result)),flush=True)
+            answer = sp.check_output([binary,'storage-verify',store,str(n)],text=True,preexec_fn=bound)
+            if answer != f'verified {n}\n': raise RuntimeError('missing validation receipt')
+            result['verified'] = n
         print(json.dumps(result),flush=True)
         print(json.dumps(dict(**result,samples=samples)),file=out,flush=True)
         for s in samples:
@@ -60,7 +68,12 @@ def main():
     args = parser.parse_args()
     with args.output.open('x') as out:
         capture = scale['capture']
-        print(json.dumps(dict(rev=capture('git','rev-parse','HEAD'),cpu=capture('lscpu'),suite=args.suite,
+        with tempfile.TemporaryDirectory() as work:
+            environment = dict(kernel=platform.release(), fs=capture('stat','-f','-c','%T',work),
+                               cgroup={f: Path('/sys/fs/cgroup',f).read_text().strip() for f in ('cpu.max','memory.max')
+                                       if Path('/sys/fs/cgroup',f).exists()},
+                               lock_sha256=hashlib.sha256((ROOT/'package.lock').read_bytes()).hexdigest())
+        print(json.dumps(dict(**environment,rev=capture('git','rev-parse','HEAD'),cpu=capture('lscpu'),suite=args.suite,
                     blood=capture('blood','--version'),binary_sha256=hashlib.sha256(pilot.read_bytes()).hexdigest())),file=out,flush=True)
         if args.suite == 'tune':
             for mb in (2,4,8,16,32):
@@ -69,7 +82,8 @@ def main():
                 run(out,1000000,dict(memtable_bytes=8*MiB,l0_trigger=trigger,target_file_bytes=target*MiB,
                                     l1_max_bytes=level*MiB,level_ratio=64,blob_threshold=blob))
         elif args.suite == '100m':
-            run(out,100000000,{})
+            # Stream to the log as well, so an interrupted job retains progress.
+            run(out,100000000,{},verify=True,observe=lambda row: print(json.dumps(row),flush=True))
         elif args.suite == 'qualify':
             for mode in ('random','hot','group','large'):
                 run(out,10000 if mode=='large' else 1000000,{},mode)

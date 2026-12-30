@@ -8,6 +8,12 @@ All notable changes to **VeinDB** are documented here.
 - **The key behind a duplicate.** After a commit, merge or migration fails with `Error.Duplicate`, [`db.last_clash()`](docs/catalog.md#which-key-was-taken) gives the index or name, the rejected row and the stored owner. `Error` itself is unchanged.
 - Upgraded the workspace, CI and locked `kv` to [Blood 0.0.28](docs/BLOOD-0.0.28.md). `kv` has the same content as in 0.0.27, so the compiler upgrade alone needs no store rebuild.
 
+## [0.2.1](https://github.com/bubbis-poncho/veindb/releases/tag/v0.2.1) — Alpha
+
+- Reduced memory use and latency for branch search, deletion and merge when the branch base and catalog still match the current store. See [measurements and limits](docs/RELEASE-0.2.1.md).
+- Added regression coverage for deletion restrictions, missing records, ownership changes and graph traversal across record kinds.
+- Added compaction tracing, recovery checks and paired performance tools. The release keeps the official KV dependency, Blood 0.0.27 and the `vein/4` format.
+
 ## [0.2.0](https://github.com/bubbis-poncho/veindb/releases/tag/v0.2.0) — Alpha
 
 - Added [release measurements and upgrade guidance](docs/RELEASE-0.2.0.md) and a [reproducible qualification suite](docs/QUALIFICATION.md) for indexed workloads, process interruption, archive restore and retrieval.

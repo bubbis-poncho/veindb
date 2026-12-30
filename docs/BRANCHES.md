@@ -132,7 +132,12 @@ including edits that leave the main revision unchanged, dropping and
 recreating a name, and unrelated main writes. Inspect `cache.stats()`
 or evict with `cache.clear()`.
 
-The first search reconstructs the full view. `max_examined` covers the
+For a branch pinned at the current head with an unchanged catalog, the first
+search scans the primary rows and outgoing edges. The projection retains
+the requested kind, graph endpoints, and records needed to validate the
+overlay. An isolated root of another kind is fetched from the same branch
+on demand. A divergent head or a pending schema change requires full
+reconstruction. `max_examined` covers the
 combined vertex and edge count, `max_buffered_rows` bounds eligible IDs
 and the requested limit, and `max_bytes` bounds the estimated view and
 index and separately bounds projected SQL cells. These checks also apply
@@ -148,9 +153,11 @@ edge that a cascade would erase, incompatible catalog changes, and current
 main data that would violate the proposed schema. Matching changes can
 converge. A conflict leaves both main and branch work intact.
 
-A merge with deletions or a new catalog materializes the main image and
-rebuilds names and derived index keys. This takes memory proportional to
-the state and rebuilt keys. One stable write publishes all changes, consumes
+For deletions at a matching head and catalog, edits and merges scan the
+forward edges for both endpoints. They materialize touched rows, affected
+owners, overlay records and incident edges. Divergent deletions and catalog
+changes can still require a full image. Schema changes rebuild names and
+derived keys. One stable write publishes all changes, consumes
 the branch reference and records exactly one main revision. Existing
 upsert-only merges check pinned values through version lookups and
 publish just the changed records. Consumers of

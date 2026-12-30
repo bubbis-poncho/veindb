@@ -22,6 +22,7 @@ p95 = REPORT['p95']
 # including the training points, the queries and the original seed-zero case.
 TUNE, HOLDOUT = 200003, 400009
 TARGET = 0.95
+COST_HOLDOUT = 600011
 
 
 def header(pilot):
@@ -136,17 +137,29 @@ def run(args, tmp, oracle):
             for ef in beams:
                 rows = trial(['uniform', n, dims, tune, m, 128, ef, TUNE])['raw']
                 recall = min(r['recall'] for r in rows[:2])
-                # Lowest beam, then lowest degree meeting both targets. If
-                # all fail, show the highest tuning recall as a diagnostic.
-                candidates.append((recall < TARGET, -recall if recall < TARGET else 0, ef, m))
-        missed, _, ef, m = min(candidates)
+                if args.cost_aware:
+                    # The slower k and slower timing comparison govern admission.
+                    speed = min(min(r['paired_speedup'],r['speedup']) for r in rows[:2])
+                    candidates.append((recall < .99 or speed < 5, -recall if recall < .99 else -1.0,
+                                       -speed, ef, m))
+                else:
+                    candidates.append((recall < TARGET, -recall if recall < TARGET else 0, ef, m))
+        missed, *_, ef, m = min(candidates)
         for shape, cap in [('uniform-packed', 16), ('uniform-packed', 32), ('uniform-audit', 512)]:
             trial([shape, n, dims, min(64, tune), m, 128, cap, TUNE])
-        selected = ['uniform', n, dims, evaluate, m, 128, ef, HOLDOUT]
+        seed = COST_HOLDOUT if args.cost_aware else HOLDOUT
+        selected = ['uniform', n, dims, evaluate, m, 128, ef, seed]
         held = trial(selected)['raw']
         final = dict(selected=selected, target=TARGET, tuning_met=not missed,
                      holdout_met=all(r['recall'] >= TARGET for r in held[:2]),
                      complete=True, qualified=False)
+        if args.cost_aware:
+            # Always evaluate one frozen diagnostic candidate. A tuning refusal
+            # cannot be reversed by looking at the evaluation answers.
+            met = all(r['recall'] >= .99 and min(r['speedup'], r['paired_speedup']) >= 5
+                      for r in held[:2])
+            final.update(target=.99, min_speedup=5, holdout_met=met,
+                         recommendation='exact' if args.smoke or missed or not met else 'raw-hnsw')
         require(record(lambda: final) == final and (not args.verify or not stream.read()), 'invalid decision')
         print(json.dumps(final))
 
@@ -156,6 +169,8 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--verify', action='store_true', help='replay a receipt with a fresh oracle')
     parser.add_argument('--smoke', action='store_true', help='use smaller disjoint test fixtures')
+    parser.add_argument('--cost-aware', action='store_true',
+                        help='require recall and matched speed on tuning and a separate uniform holdout')
     parser.add_argument('--pilot', type=Path, default=QUALITY['PILOT'])
     args = parser.parse_args()
     args.pilot = args.pilot.resolve()

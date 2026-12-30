@@ -45,7 +45,7 @@ def read_receipt(path, suites):
     groups = []
     for suite in suites:
         header = next(stream)
-        require(header['suite'] == suite and header['blood'].startswith('blood 0.0.27 '),
+        require(header['suite'] == suite and header['blood'].startswith(('blood 0.0.27 ', 'blood 0.0.28 ')),
                 f'wrong suite or compiler for {suite}')
         require(header['platform'] and header['cpu'] and re.fullmatch('[a-f0-9]{40}', header['rev'])
                 and re.fullmatch('[a-f0-9]{64}', header['binary_sha256']), 'missing provenance')
@@ -161,6 +161,7 @@ def verify(groups, oracle):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('receipt', type=Path)
+    parser.add_argument('--matched', action='store_true', help='also require 5x speedup on the matched timing subset')
     parser.add_argument('--suite', choices=SUITES, default='gate',
                         help='gate requires cluster followed by overlap, diagnostics requires tune then stress')
     args = parser.parse_args()
@@ -177,6 +178,8 @@ def main():
         print('| ' + ' '.join(map(str, config)) + ' | {k} | {exact} | {ann} | {recall:.6%} | '
               '{exact_p95_ns} | {ann_p95_ns} | {speedup:.3f}× | {paired_speedup:.3f}× |'.format(**r))
     if args.suite == 'gate':
+        if args.matched and any(r['paired_speedup'] < 5 for _,r in rows if r['k']<=10):
+            raise SystemExit('Matched raw ANN gate failed')
         if not passed:
             raise SystemExit('Raw ANN gate failed')
         print('\nBoth raw ANN fixtures qualified at k=5 and k=10.')

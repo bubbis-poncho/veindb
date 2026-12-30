@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Check manifest replay and re-sealed corruptions against an actual pilot."""
+import argparse
+import copy
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+
+SCRIPTS = Path(__file__).resolve().parent
+LAB = runpy.run_path(str(SCRIPTS / 'compaction-trace'))
+
+
+class TraceTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.path = Path(tmp.name) / 'trace.jsonl'
+        config = dict(l0_trigger=2, memtable_bytes=65536, target_file_bytes=32768,
+                      l1_max_bytes=65536, level_ratio=4)
+        LAB['record'](cls.path, pilot, 24000, config, 'sequential')
+        cls.raw = cls.path.read_bytes()
+        cls.rows = [json.loads(line) for line in cls.raw.splitlines()]
+
+    def reject(self, rows):
+        # Even with an updated checksum, inconsistent evidence must fail replay.
+        body = b''.join(json.dumps(row).encode() + b'\n' for row in rows[:-1])
+        trailer = dict(complete=True, sha256=hashlib.sha256(body).hexdigest())
+        self.path.write_bytes(body + json.dumps(trailer).encode() + b'\n')
+        with self.assertRaises(ValueError):
+            LAB['replay'](self.path)
+
+    def test_accounting(self):
+        self.path.write_bytes(self.raw)
+        meta, trace = LAB['replay'](self.path)
+        self.assertEqual(meta['rows'], 24000)
+        self.assertGreater(trace.by_level[1, 2]['moved'], 0)
+        self.assertGreater(trace.by_level[2, 3]['output'], 0)
+        self.assertGreater(trace.by_level[1, 2]['vertex'], 0)
+        self.assertEqual(sum(v['output'] for v in trace.by_level.values()) + trace.total['gc_rewrite'],
+                         trace.total['rewritten_table_bytes'])
+
+    def test_truncated_duplicated_and_reordered(self):
+        for raw in (self.raw.rsplit(b'\n', 2)[0] + b'\n', self.raw + self.raw,
+                    self.raw.replace(b'"dirty":', b'"dirty": ', 1)):
+            self.path.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                LAB['replay'](self.path)
+        self.reject(self.rows[:5] + self.rows[6:])
+        self.reject(self.rows[:6] + self.rows[5:])
+        self.reject(self.rows[:5] + self.rows[5:7][::-1] + self.rows[7:])
+
+    def test_false_manifest(self):
+        for field in ('bytes', 'min_key', 'max_seq'):
+            rows = copy.deepcopy(self.rows)
+            removed = next(r['removed'] for r in rows if r.get('removed'))
+            removed[0][field] = '00' if field == 'min_key' else 0
+            self.reject(rows)
+        rows = copy.deepcopy(self.rows)
+        move = next(r for r in rows if r.get('removed') and r['added'][0]['id'] == r['removed'][0]['id'])
+        move['added'][0]['bytes'] += 1
+        self.reject(rows)
+
+    def test_false_stats(self):
+        for field in ('rewritten_table_bytes', 'flush_table_bytes', 'blob_write_bytes', 'budget_exhaustions',
+                      'auto_compact_faults', 'table_files', 'blob_files'):
+            rows = copy.deepcopy(self.rows)
+            next(r for r in rows if r['phase'] == 'maintained')['stats'][field] += 1
+            self.reject(rows)
+        rows = copy.deepcopy(self.rows)
+        next(r for r in rows if r['phase'] == 'ingest')['props'] += 1
+        self.reject(rows)
+        rows = copy.deepcopy(self.rows)
+        rows[-2]['process_fds'] += 1
+        self.reject(rows)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--pilot', type=Path, default=SCRIPTS.parent/'vein-pilot')
+    pilot = parser.parse_args().pilot.resolve()
+    unittest.main(argv=[__file__])

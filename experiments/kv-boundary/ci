@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Only used inside a disposable Poncho container on explicitly experimental refs.
+set -euo pipefail
+[[ "$GITHUB_REF" == refs/heads/ci/kv-* && "$GITHUB_SHA" == "$(git rev-parse HEAD)" ]]
+# Keep the lock and detached commit identical across all jobs on the same input.
+root=/tmp/veindb-boundary
+experiments/kv-boundary/prepare "$root"
+git switch --detach "$(git -C "$root/workspace" rev-parse HEAD)"
+echo "BLOOD_PKG_CACHE=$root/pkgs" >> "$GITHUB_ENV"
+sha256sum package.lock

@@ -1,0 +1,147 @@
+namespace pilot
+
+// Trace runs only use synthetic fixtures. Bounds are complete byte strings in
+// hexadecimal so the reader can replay the engine's inclusive range checks.
+@derive(std.Json)
+priv struct TraceTable {
+    id: u32,
+    level: u8,
+    bytes: u64,
+    entries: u64,
+    min_seq: u64,
+    max_seq: u64,
+    min_key: str,
+    max_key: str,
+}
+
+@derive(std.Json, Copy)
+priv struct TraceBlob {
+    id: u32,
+    bytes: u64,
+    records: u64,
+    value_bytes: u64,
+}
+
+@derive(std.Json)
+priv struct ManifestDelta {
+    phase: str = "manifest",
+    previous: u32,
+    version: u32,
+    wal_id: u32,
+    flushed_seq: u64,
+    added: Vec<TraceTable>,
+    removed: Vec<TraceTable>,
+    blobs_added: Vec<TraceBlob>,
+    blobs_removed: Vec<TraceBlob>,
+}
+
+// File ids identify immutable contents. Including the level makes a promotion
+// visible on both sides of the diff with the same id and no rewritten bytes.
+priv fn table_changes(state: kv.ManifestState, other: kv.ManifestState) -> Vec<TraceTable> {
+    let changes: Vec<TraceTable> = []
+    for i in 0..state.levels.len() {
+        let known: Set<u32> = Set.new()
+        for file in other.levels[i] { let _ = known.insert(file.id) }
+        for file in state.levels[i] {
+            if known.contains(file.id) { continue }
+            changes.push(TraceTable {
+                id: file.id, level: file.level, bytes: file.file_size, entries: file.entries,
+                min_seq: file.min_seq, max_seq: file.max_seq,
+                min_key: std.enc.hex_str(file.min_key), max_key: std.enc.hex_str(file.max_key),
+            })
+        }
+    }
+    changes
+}
+
+priv fn blob_changes(state: kv.ManifestState, other: kv.ManifestState) -> Vec<TraceBlob> {
+    let known: Set<u32> = Set.new()
+    for file in other.blobs { let _ = known.insert(file.id) }
+    let changes: Vec<TraceBlob> = []
+    for file in state.blobs {
+        if !known.contains(file.id) {
+            changes.push(TraceBlob {
+                id: file.id, bytes: file.file_size, records: file.record_count, value_bytes: file.total_val_bytes,
+            })
+        }
+    }
+    changes
+}
+
+priv fn manifest_delta(before: kv.ManifestState, after: kv.ManifestState) -> ManifestDelta {
+    ManifestDelta {
+        previous: before.version_id, version: after.version_id,
+        wal_id: after.wal_id, flushed_seq: after.flushed_seq,
+        added: table_changes(after, before), removed: table_changes(before, after),
+        blobs_added: blob_changes(after, before), blobs_removed: blob_changes(before, after),
+    }
+}
+
+priv struct TraceState {
+    last: kv.ManifestState = kv.ManifestState.bootstrap(),
+    pending: bool = false,
+    fault: Option<kv.Error> = .None,
+}
+
+priv fn observe_manifest(mut state: TraceState, root: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { kv.Error } {
+    // The pinned loader can clean bootstrap temps if CURRENT is absent.
+    // Only read right after publication under the synthetic store's lock.
+    let current = std.sys.Fs.exists(std.path.join(root, "CURRENT")) catch { _ => fail kv.Error.Io }
+    if !current { fail kv.Error.Corrupt }
+    let .Some(next) = kv.internal.manifest_load(root)? else { fail kv.Error.Corrupt }
+    if next.version_id <= state.last.version_id { fail kv.Error.Corrupt }
+    let event = manifest_delta(state.last, next)
+    std.sys.Stdio.write_out("${std.json.encode(event)}\n") catch { _ => fail kv.Error.Io }
+    state.last = move next
+}
+
+// KV can perform many compaction steps inside a single flush. Each step
+// publishes CURRENT by rename followed by a sync of the containing directory.
+// Keep failures of these calls intact. A failed observation invalidates the
+// trace after the workload without turning a successful publication into a
+// storage error or altering the engine's cleanup path.
+priv layer TraceFs(root: str, move trace: std.sync.Shared<std.sync.Mutex<TraceState>>): std.sys.Fs
+    needs { std.sys.Fs, std.sys.Stdio } {
+    fn rename(src: str, dst: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(src, dst)?
+        if dst == std.path.join(root, "CURRENT") {
+            std.sync.Shared.with_mutex<TraceState, ()>(trace) { mut state =>
+                if state.pending { state.fault = .Some(kv.Error.Corrupt) }
+                state.pending = true
+            }
+        }
+    }
+
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir) catch { e => {
+            std.sync.Shared.with_mutex<TraceState, ()>(trace) { mut state => state.fault = .Some(kv.Error.Io) }
+            fail e
+        } }
+        if dir.eq_bytes(root) {
+            std.sync.Shared.with_mutex<TraceState, ()>(trace) { mut state =>
+                if state.pending && state.fault.is_none() {
+                    if (try observe_manifest(mut state, root)) is .Err(e) { state.fault = .Some(e) }
+                }
+                state.pending = false
+            }
+        }
+    }
+    ..
+}
+
+pub fn storage_trace(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    if args.len() != 5 { fail Failure.Usage }
+    match args[4] {
+        "sequential" | "random" | "hot" | "large" | "group" => ()
+        _ => fail Failure.Usage
+    }
+    let trace = std.sync.Shared.new_mutex<TraceState>(TraceState {})
+    defer trace.release_mutex()
+    provide { TraceFs(args[1], trace.share()) } { storage_lab(args)? }
+    std.sync.Shared.with_mutex<TraceState, ()>(trace) { mut state =>
+        if state.fault is .Some(e) { fail e }
+        if state.pending || state.last.flushed_seq == 0 { fail Failure.WrongResult }
+    }
+}

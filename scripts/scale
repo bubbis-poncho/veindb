@@ -24,7 +24,7 @@ def capture(*args, cwd=ROOT):
     return sp.check_output(args, cwd=cwd, text=True).strip()
 
 
-def build(path, rev, stretch=False, *, count_allocations=False, overlays=()):
+def build(path, rev, stretch=False, *, count_allocations=False, overlays=(), storage=False):
     path.mkdir()
     with tempfile.TemporaryFile() as archive:
         sp.run(["git", "archive", rev, "workspace.blood", "package.lock", "graph", "pilot",
@@ -60,6 +60,13 @@ pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     if stretch:
         main = path / 'pilot/main.blood'
         main.write_text(main.read_text().replace('scale()?', 'let a = std.os.args(); if a[0] == "quality" { quality(a)? } else { scale()? }'))
+    if storage:
+        main = path / 'pilot/main.blood'
+        main.write_text(main.read_text().replace('scale()?', """
+            let args = std.os.args()
+            if args[0] == "storage-verify" { verify_sequential(args[1], args[2])? }
+            else { storage_lab(args)? }
+        """))
     if count_allocations:
         main = path / 'pilot/main.blood'
         main.write_text(main.read_text().replace('scale()?', r"""
