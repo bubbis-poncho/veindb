@@ -21,12 +21,18 @@ Say you want to find articles about energy, filter them by vector similarity, an
 within two hops of a collaborator. [One SQL query](#one-engine-every-model) can do all three
 against the same snapshot. You can also branch the store, try an edit, and inspect the diff before merging.
 
-> **[v0.2.1 alpha](https://github.com/bubbis-poncho/veindb/releases/tag/v0.2.1)** · One process owns each store on a trusted local filesystem. The disk format can still change.
+> **[v0.3.0 alpha](https://github.com/bubbis-poncho/veindb/releases/tag/v0.3.0)** · One process owns each store on a trusted local filesystem. The disk format can still change.
 > See the [current limits](#honest-boundaries-alpha) before using VeinDB with data you need to keep.
 >
 > **Upgrading from Blood 0.0.25?** Keep your old directories untouched. Rebuild stores and disk projections from source data in fresh directories. The [new `kv` table format](https://github.com/anomalyco/blood/releases/tag/v0.0.26) rejects SST v3 tables with `Error.Corrupt`.
 
 ## The Receipts
+
+**VeinDB 0.3.0.** In a 10-million-item preflight, peak worker memory through
+a head checkpoint fell from 4.56 GiB to 3.21 GiB against the preceding
+Blood 0.0.28 implementation. The checkpoint took 33.82 seconds, down from
+48.85 seconds. Small checkpoints can take longer. See the [measurements
+and upgrade guide](docs/RELEASE-0.3.0.md).
 
 **VeinDB 0.2.1.** On a branch pinned at the current revision with one million
 indexed items, median cold search fell from 687 ms to 99 ms. Worker peak

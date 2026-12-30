@@ -1,6 +1,6 @@
 Package {
     name: "profiles"
-    version: "0.2.1"
+    version: "0.3.0"
     entry: "profiles.minimal.main"
     caps: [.Fs, .Env, .Stdio]
     deps: [

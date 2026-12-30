@@ -2,7 +2,9 @@
 
 All notable changes to **VeinDB** are documented here.
 
-## Unreleased
+## [0.3.0](https://github.com/bubbis-poncho/veindb/releases/tag/v0.3.0) — Alpha
+
+- [Release measurements and upgrade guide](docs/RELEASE-0.3.0.md). Secondary index scans reuse lookup buffers and preserve the point cache.
 
 - [Head checkpoints](docs/history.md#memory-during-retention) verify and stream live vertices in order, preserving the existing journal format and atomic publication.
 - Paired benchmarks record the compiler and locked KV separately for each side. Frozen baselines keep their original compiler.

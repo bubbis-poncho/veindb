@@ -1,6 +1,6 @@
 Package {
     name: "vein_abi"
-    version: "0.2.1"
+    version: "0.3.0"
     caps: [.Fs]
     ffi: Ffi {
         symbols: ["vein_v1_*", "vein_v2_*", "vein_link_*"]
