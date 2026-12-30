@@ -198,3 +198,45 @@ evaluation before recommending raw approximate search. Report packed rerank,
 audit and fallback costs separately. The diagnostic leaves the runtime
 policy unchanged. Use `scripts/quality-report --matched FILE` for the
 additional matched timing check on both standard raw controls.
+
+## Isolated KV boundary experiment
+
+The normal build uses the official Blood 0.0.27 KV package. A separate
+experiment splits a merged table at the first key whose leading byte is
+at least `V`. This keeps small journal ranges from sharing a file with
+the next range of vertex IDs. KV can then move disjoint tables without
+rewriting earlier vertices. Arbitrary IDs and updates can still overlap.
+The experiment preserves the initial flush, MVCC filtering and atomic
+manifest installation. Extra tables can cost space and read work.
+
+Run from a clean Git checkout with Blood 0.0.27. Put the trial outside
+the source tree. The preparation step creates a detached worktree, a
+local Git repository for KV and a separate package cache. It verifies
+both package hashes and the patched revision. The private lock contains
+an absolute path, so the trial commit depends on the destination. Never
+push that generated commit or use its lock in a distribution.
+
+```sh
+blood pkg fetch
+trial=$(mktemp -d)
+experiments/kv-boundary/prepare "$trial/run"
+(
+    cd "$trial/run/workspace" || exit 1
+    export BLOOD_PKG_CACHE="$trial/run/pkgs"
+    blood --frozen test graph/merge_boundary_tests.blood graph/failure_multilevel_tests.blood &&
+    blood --frozen build pilot.main --release -o ./vein-pilot &&
+    scripts/compaction-trace-test &&
+    scripts/compaction-recovery "$trial/cuts.jsonl" &&
+    scripts/compaction-trace "$trial/trace.jsonl" --rows 10000000
+)
+```
+
+The trial enables the split by default only in its detached worktree.
+Its controls require two final L3 tables, both retirements and zero
+vertex-only overlap in the forced L1-to-L2 fixture. Use that worktree's
+replay scripts for its process receipts. Run the official checks in the
+original checkout as well. After preserving any evidence, use
+`git worktree remove "$trial/run/workspace"` to unregister the disposable
+worktree. The local dependency and isolated cache remain under the trial
+directory. Adoption requires a separate dependency decision and a new
+qualification of the accepted pin.

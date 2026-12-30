@@ -92,8 +92,10 @@ def main():
     require(not target.exists(), 'existing boundary test')
     shutil.copyfile(BASE/'merge_boundary_tests.blood.in', target)
     result = commit(pilot, f'Experiment at {rev} with KV {revision}')
-    # Keep the official lock resolvable for the archived comparison builds.
-    require((cache/HASH).is_dir(), 'missing stock KV in isolated cache')
+    # The .Git lock verifies identical bytes, but archived .Blood builds
+    # also need the official workspace receipt in this cache.
+    sp.run(['blood', 'pkg', 'fetch'], cwd=root, check=True,
+           env=dict(os.environ, BLOOD_PKG_CACHE=str(cache)))
     print(f'Vein {rev}\nExperiment {result}\nKV {revision}\nBLOOD_PKG_CACHE={cache}\nWorkspace {pilot}')
 
 
