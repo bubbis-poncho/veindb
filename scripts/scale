@@ -69,12 +69,15 @@ def distribution(values):
     return {f"p{p}_ns": ordered[math.ceil(p * len(values) / 100) - 1] for p in (50, 95, 99)}
 
 
-def phase(binary, store, name, count):
+def phase(binary, store, name, count, limit=None):
+    def constrain():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
     raw = collections.defaultdict(list)
     answers = collections.defaultdict(list)
     progress = []
     start = time.monotonic_ns()
-    with sp.Popen([binary, name, store, str(count)], stdin=sp.PIPE, stdout=sp.PIPE, text=True) as proc:
+    with sp.Popen([binary, name, store, str(count)], stdin=sp.PIPE, stdout=sp.PIPE, text=True,
+                  preexec_fn=constrain if limit else None) as proc:
         try:
             for line in proc.stdout:
                 if line.strip() == "done":

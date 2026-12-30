@@ -1,7 +1,7 @@
 name: VeinDB scale
 on:
   push:
-    branches: [ci/scale, ci/baseline, ci/quality, ci/stress]
+    branches: [ci/scale, ci/baseline, ci/quality, ci/stress, ci/storage, ci/100m, ci/pair1, ci/pair2, ci/pair3]
   workflow_dispatch:
 
 permissions:
@@ -50,6 +50,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/ci/pair* ]]; then
+            scripts/paired scale.jsonl --pair "${GITHUB_REF: -1}"
+            exit 0
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/ci/storage || "$GITHUB_REF" == refs/heads/ci/100m ]]; then
+            blood --frozen build pilot.main --release -o ./vein-pilot
+            suite=qualify
+            if [[ "$GITHUB_REF" == refs/heads/ci/100m ]]; then suite=100m; fi
+            scripts/storage-lab "$suite" scale.jsonl
+            exit 0
+          fi
           if [[ "$GITHUB_REF" == refs/heads/ci/quality || "$GITHUB_REF" == refs/heads/ci/stress ]]; then
             blood --frozen build pilot.main --release -o ./vein-pilot
             if [[ "$GITHUB_REF" == refs/heads/ci/stress ]]; then

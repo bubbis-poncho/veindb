@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Measure a fresh pair against pre-qualification VeinDB on one Linux host."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import resource
+import runpy
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+scale = runpy.run_path(str(ROOT / 'scripts/scale'))
+base = 'b265f6bf1df0625a38c64314d28eb4ce96ea13cb'
+capture = scale['capture']
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output',type=Path)
+    parser.add_argument('--pair',type=int,choices=(1,2,3),required=True)
+    args = parser.parse_args()
+    head = capture('git','rev-parse','HEAD')
+    versions = [base,head] if args.pair != 2 else [head,base]
+    with args.output.open('x') as out, tempfile.TemporaryDirectory() as work:
+        def save(**fields):
+            print(json.dumps(dict(pair=args.pair,**fields)),file=out,flush=True)
+        root = Path(work)
+        save(baseline=base,candidate=head,blood=capture('blood','--version'),cpu=capture('lscpu'),
+             cgroup={f:Path('/sys/fs/cgroup',f).read_text().strip() for f in ('cpu.max','memory.max')
+                     if Path('/sys/fs/cgroup',f).exists()},fs=capture('stat','-f','-c','%T',work),
+             order=versions,seed=7919,source_hash=hashlib.sha256((ROOT/'pilot/scale.blood').read_bytes()).hexdigest())
+        builds = {}
+        for version in versions:
+            binary = scale['build'](root/version,version)
+            builds[version] = binary
+            save(rev=version,binary=hashlib.sha256(binary.read_bytes()).hexdigest())
+        for n in (4096,100000,1000000,10000000):
+            checks = {}
+            for version in versions:
+                # The old executable requires >1024. The candidate must fit in 64.
+                limit = 8192 if version == base else 64
+                with tempfile.TemporaryDirectory(dir=root) as fixture:
+                    phases = ('ingest','pin','retain','restore') if n == 4096 else ('ingest','reads','updates')
+                    for phase in phases:
+                        result = scale['phase'](builds[version],Path(fixture)/'data',phase,n,limit)
+                        save(n=n,rev=version,limit=limit,**result)
+                        if checks.setdefault(phase,result['result_sha256']) != result['result_sha256']:
+                            raise RuntimeError(f'mismatch {n} {phase}')
+                        print(version[:7],n,phase,result.get('written_per_props_byte'),result.get('ops_per_second'),
+                              result['store_bytes'],result['peak_rss_kib'],flush=True)
+        save(complete=True)
+
+
+if __name__ == '__main__':
+    main()
