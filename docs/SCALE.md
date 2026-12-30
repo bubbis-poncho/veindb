@@ -96,3 +96,97 @@ filesystem, cgroup budget, compiler version, pinned engine hashes and
 binary hashes together. Use [the selective check](../scripts/selective)
 for deterministic per-change regressions. Run this longer experiment
 separately before making latency or capacity claims.
+
+## Testing the current engine
+
+The original experiment above remains pinned to its original revisions.
+The following commands compare a committed candidate with the last
+`vein/3` workflow revision, `b265f6b`. Use a full checkout, Blood 0.0.27,
+the frozen KV package, Linux process accounting, Python 3 and a C++17
+compiler. Run each large experiment on the same runner class with an
+isolated working directory and a fresh output filename.
+
+```sh
+blood pkg fetch
+blood --frozen build pilot.main --release -o ./vein-pilot
+scripts/descriptor-check
+scripts/storage-lab qualify storage.jsonl
+scripts/paired pair1.jsonl --pair 1
+scripts/paired pair2.jsonl --pair 2
+scripts/paired pair3.jsonl --pair 3
+scripts/paired-report storage.jsonl pair1.jsonl pair2.jsonl pair3.jsonl
+```
+
+The paired driver builds both revisions from Git, including a common
+consumer. Save the exact commit ID of the working checkout before
+building the separate pilot for storage and retrieval. Both builds in a pair use
+the same input and runner. Pair two reverses execution
+order. The older engine needs a process limit of 8,192. Each paired candidate
+process runs with a hard and soft limit of 64. The report checks answer
+digests, row counts, work, latency distributions, throughput and resource
+limits. It compares medians across the three runs, including the median
+of each run's p95. History and latest-first samples are small enough that
+their p95 is the slowest observation.
+
+The storage suite includes random-order inserts, hot rewrites, grouped
+appends, larger values and a 10M sequential fixture. Its throughput counts
+the initial load plus explicit maintenance. In the hot workload the write
+ratio also includes the subsequent churn. Its process high-water mark
+includes repeated opens and a complete mapped scan. The paired driver's
+separate ingest process measures ingest peak RSS. The full-pass inventory
+reports logical key/value sizes. Read [storage budgets](STORAGE.md) for
+counter definitions. Run `scripts/storage-lab tune sweep.jsonl` for a
+settings sweep and `scripts/storage-lab 100m large.jsonl` for the separate
+100M-row experiment.
+
+Run `scripts/allocations allocations.jsonl` separately to compare per-thread
+Blood heap allocations, cumulative bytes allocated and buffer copies.
+Both drivers measure the entire command including fixture construction,
+validation and output. The default uses 100,000 indexed records for
+ingest, reads and updates. Use `--rows 1000000` for the larger unindexed
+fixture. The vector command always builds a separate 4,096-row store.
+Compare these counters within a phase. Peak RSS measures a different cost.
+
+### Synthetic retrieval
+
+```sh
+scripts/quality smoke small.jsonl
+scripts/quality-report --suite smoke small.jsonl
+scripts/quality-report-test
+scripts/quality cluster cluster.jsonl
+scripts/quality overlap overlap.jsonl
+cat cluster.jsonl overlap.jsonl > retrieval.jsonl
+scripts/quality-report retrieval.jsonl
+```
+
+Each large fixture contains 100,000 384-dimensional vectors in 512 topics
+and 10,000 held-out queries. The overlap generator adds a second center.
+A separate C++ implementation regenerates integer vectors and evaluates
+all cosine rankings using 64-bit dot products. The engine executes raw
+HNSW with a beam of 128, without policy fallback or audit correction.
+For k=5 and 10 the driver measures every approximate query and takes
+a deterministic stride sample of exact timings. It samples k=100 in both
+modes. Recall is the mean fraction of reference neighbors present.
+The report gives speedups for all observations and the matching subset.
+It also verifies exact answers, raw IDs, sample counts, timing summaries
+and oracle digests. Both fixtures must independently meet 99% recall
+and 5× p95 speedup at k=5 and 10.
+
+The `tune` suite uses a different seed. Run `stress` for uniform, skewed
+and near-duplicate data at multiple dimensions. Concatenate tune then
+stress output and use `scripts/quality-report --suite diagnostics`.
+The pilot memory field is per invocation for records with
+`memory_scope=pilot`. Older records include the maximum across prior child
+processes. Synthetic recall alone cannot establish application relevance.
+
+### Unchanged data and retrieval misses
+
+`scripts/stretch stretch.jsonl` compares both versions with the same
+uniform queries at ef=32. It also checks 1,024 unchanged primary keys
+distributed across a million rows, after each of 128 hot update and flush
+rounds. It counts the sampled values found in newly installed SSTs and
+verifies the live values. Tables created and replaced within one flush
+are outside this observation. A zero count means zero witnessed copies.
+Replay with `scripts/stretch-report stretch.jsonl` to verify the sample
+counts, rebuild the independent oracle, and see the combined cost of
+loading and updating the database, including initial consolidation.

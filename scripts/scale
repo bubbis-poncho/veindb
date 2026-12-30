@@ -24,7 +24,7 @@ def capture(*args, cwd=ROOT):
     return sp.check_output(args, cwd=cwd, text=True).strip()
 
 
-def build(path, rev, stretch=False):
+def build(path, rev, stretch=False, *, count_allocations=False):
     path.mkdir()
     with tempfile.TemporaryFile() as archive:
         sp.run(["git", "archive", rev, "workspace.blood", "package.lock", "graph", "pilot",
@@ -58,6 +58,18 @@ pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     if stretch:
         main = path / 'pilot/main.blood'
         main.write_text(main.read_text().replace('scale()?', 'let a = std.os.args(); if a[0] == "quality" { quality(a)? } else { scale()? }'))
+    if count_allocations:
+        main = path / 'pilot/main.blood'
+        main.write_text(main.read_text().replace('scale()?', r"""
+        let count = std.perf.heap_allocs()
+        let bytes = std.perf.heap_bytes()
+        let copies = std.perf.buffer_copies()
+        scale()?
+        let a = std.perf.heap_allocs() - count
+        let b = std.perf.heap_bytes() - bytes
+        let c = std.perf.buffer_copies() - copies
+        std.sys.Stdio.write_out("allocations $a $b $c\n")?
+    """))
     binary = path / "scale"
     sp.run(["blood", "--frozen", "build", "pilot.main", "--release", "-o", str(binary)],
            cwd=path, check=True)

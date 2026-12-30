@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Measure per-thread heap counter deltas on the common scale consumer."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import subprocess as sp
+import tempfile
+
+scripts = Path(__file__).resolve().parent
+scale = runpy.run_path(str(scripts / 'scale'))
+base = runpy.run_path(str(scripts / 'paired-report'))['BASE']
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--rows', type=int, default=100000, choices=[100000, 1000000])
+    args = parser.parse_args()
+    version = scale['capture']('blood', '--version')
+    head = scale['capture']('git', 'rev-parse', 'HEAD')
+    with args.output.open('x') as out, tempfile.TemporaryDirectory() as work:
+        for rev in (base, head):
+            path = Path(work) / rev
+            pilot = scale['build'](path, rev, count_allocations=True)
+            binary = hashlib.sha256(pilot.read_bytes()).hexdigest()
+            for phase in ('ingest', 'reads', 'updates', 'vectors'):
+                n = 4096 if phase == 'vectors' else args.rows
+                store = path / ('vectors' if phase == 'vectors' else 'store')
+                lines = sp.check_output([pilot, phase, store, str(n)], text=True, input='').splitlines()
+                if lines[-2] != 'done' or not lines[-1].startswith('allocations '):
+                    raise RuntimeError(f'missing counters for {rev} {phase}')
+                count, size, copies = map(int, lines[-1].split()[1:])
+                if min(count, size) <= 0 or copies < 0:
+                    raise RuntimeError(f'unavailable counters for {rev} {phase}')
+                row = dict(rev=rev, blood=version, binary=binary, phase=phase, n=n,
+                           heap_allocs=count, heap_bytes=size, buffer_copies=copies)
+                print(json.dumps(row), file=out, flush=True)
+                print(rev[:7], phase, count, size, copies)
+        print(json.dumps(dict(complete=True)), file=out)
+
+
+if __name__ == '__main__':
+    main()
