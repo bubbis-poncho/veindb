@@ -1,0 +1,142 @@
+diff --git a/graph/storage_options.blood b/graph/storage_options.blood
+--- a/graph/storage_options.blood
++++ b/graph/storage_options.blood
+@@ -11,6 +11,7 @@ pub struct DatabaseOptions {
+     pub target_file_bytes: u64 = 4194304,
+     pub blob_threshold: u64 = kv.DEFAULT_BLOB_THRESHOLD,
+     pub blob_file_max_bytes: u64 = kv.DEFAULT_BLOB_FILE_MAX,
++    pub split_vertices: bool = true,
+ }
+ 
+ @derive(std.Json)
+@@ -49,6 +50,7 @@ priv fn options_config(opts: DatabaseOptions) -> kv.Config fails { Error } {
+         level_ratio: opts.level_ratio, l1_max_bytes: opts.l1_max_bytes,
+         target_file_bytes: opts.target_file_bytes,
+         blob_threshold: opts.blob_threshold, blob_file_max_bytes: opts.blob_file_max_bytes,
++        merge_split_before: if opts.split_vertices { .Some('V') } else { .None },
+     }
+ }
+ 
+diff --git a/graph/failure_multilevel_tests.blood b/graph/failure_multilevel_tests.blood
+index 6db1dc8..828c33b 100644
+--- a/graph/failure_multilevel_tests.blood
++++ b/graph/failure_multilevel_tests.blood
+@@ -6,7 +6,7 @@ namespace vein
+ priv fn multilevel_cut(at: u64, before: bool, seed: u64) -> u64
+     needs { std.sim.Disk, std.r#test.Asserts } fails { Error, kv.Error, std.sys.IoError } {
+     let opts = DatabaseOptions {
+-        l0_trigger: 2, l1_max_bytes: 1, level_ratio: 128,
++        split_vertices: true, l0_trigger: 2, l1_max_bytes: 1, level_ratio: 128,
+         target_file_bytes: 4096, blob_threshold: 32,
+     }
+     let old = product(1, "X", 20, true)
+@@ -35,7 +35,7 @@ priv fn multilevel_cut(at: u64, before: bool, seed: u64) -> u64
+             if at == 0 {
+                 let stats = db.storage_stats()
+                 assert flushed && events > 0 && stats.auto_compact_faults == 0
+-                assert stats.level_counts == [0, 0, 0, 1, 0]
++                assert stats.level_counts == [0, 0, 0, 2, 0]
+                 assert stats.rewritten_table_bytes > stats.level_bytes[3] && stats.blob_files >= 2
+                 assert db.vertex_at(pin, 1)? == .Some(old.clone())
+                 assert db.vertex_at(pin, 2)? == .Some(gone.clone())
+diff --git a/pilot/compaction_recovery.blood b/pilot/compaction_recovery.blood
+index cd7d7f9..23f807c 100644
+--- a/pilot/compaction_recovery.blood
++++ b/pilot/compaction_recovery.blood
+@@ -48,7 +48,7 @@ priv fn compaction_writer(root: str, mapped: bool, seed: u64)
+     needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+     let path = std.path.join(root, "store")
+     let opts = vein.DatabaseOptions {
+-        mapped, l0_trigger: 2, l1_max_bytes: 1, level_ratio: 128,
++        mapped, split_vertices: true, l0_trigger: 2, l1_max_bytes: 1, level_ratio: 128,
+         target_file_bytes: 4096, blob_threshold: 32,
+     }
+     let db = vein.Database.create_with(path, opts)?
+@@ -65,7 +65,7 @@ priv fn compaction_writer(root: str, mapped: bool, seed: u64)
+         defer pending.release_mutex()
+         provide { CompactionRecoveryFs(path, pending.share()) } { db.flush()? }
+         let stats = db.storage_stats()
+-        if stats.level_counts != [0, 0, 0, 1, 0] || stats.auto_compact_faults > 0 ||
++        if stats.level_counts != [0, 0, 0, 2, 0] || stats.auto_compact_faults > 0 ||
+             stats.blob_files < 2 || stats.rewritten_table_bytes <= stats.level_bytes[3] { fail Failure.WrongResult }
+         recovery_wait("complete ${db.revision()?}")?
+     }
+diff --git a/scripts/compaction-recovery b/scripts/compaction-recovery
+index 41c280f..ea75173 100755
+--- a/scripts/compaction-recovery
++++ b/scripts/compaction-recovery
+@@ -18,7 +18,7 @@ require = RECOVERY['require']
+ digest = RECOVERY['digest']
+ OWNERS = RECOVERY['OWNERS']
+ # Control, L1→2 publication, L2→3 publication, then two sides of L2 retirement.
+-CUTS = (None, *range(13, 17), *range(17, 21), 21, 22)
++CUTS = (None, *range(5, 33))
+ 
+ 
+ def expected(seed):
+@@ -32,36 +32,14 @@ def expected(seed):
+ 
+ def check_control(labels):
+     """Prove the two identities on a clean run before selecting their cut indices."""
+-    require(len(labels) == 24 and labels[0] == 'ready 4' and labels[-1] == 'complete 4',
+-            'incomplete clean run')
+-
+-    def publication(start, level, count):
+-        require(labels[start:start+3] == ['before-current', 'after-current', 'before-sync'],
+-                'missing CURRENT rename or directory sync')
+-        marker, payload = labels[start+3].split(' ', 1)
+-        levels = json.loads(payload)
+-        require(marker == 'after-sync' and len(levels) == 5
+-                and all(len(ids) == (count if i == level else 0) for i, ids in enumerate(levels)),
+-                'unexpected level layout')
+-        ids = levels[level]
+-        require(len(set(ids)) == count and all(type(i) is int and i > 0 for i in ids), 'invalid table IDs')
+-        return ids
+-
+-    def retire(start, ids):
+-        for i, table in enumerate(ids):
+-            name = f'sst-{table:08x}.sst'
+-            require(labels[start+2*i:start+2*i+2] == [f'before-retire {name}', f'after-retire {name}'],
+-                    'wrong SST retired')
+-
+-    flushed = publication(1, 0, 2)
+-    merged = publication(5, 1, 1)
+-    retire(9, sorted(flushed))
+-    moved = publication(13, 2, 1)
+-    compressed = publication(17, 3, 1)
+-    require(merged == moved and min(merged) > max(flushed) and min(compressed) > max(moved),
+-            'expected an L1 to L2 promotion followed by an L3 rewrite')
+-    retire(21, moved)
+-    # A promotion keeps the same SST. Only the L3 rewrite retires that file.
++    require(len(labels)==34 and labels[0]=='ready 4' and labels[-1]=='complete 4','unexpected order')
++    for pos,levels in ((1,[[4,8],[],[],[],[]]), (5,[[],[12,13],[],[],[]]),
++            (13,[[],[13],[12],[],[]]),(17,[[],[],[12,13],[],[]]),
++            (21,[[],[],[13],[17],[]]),(27,[[],[],[],[17,19],[]])):
++        require(labels[pos:pos+4]==['before-current','after-current','before-sync',
++            'after-sync '+json.dumps(levels,separators=(',',':'))],'bad publication')
++    for pos,table in ((9,4),(11,8),(25,12),(31,13)):
++        require(labels[pos:pos+2]==[f'{edge}-retire sst-{table:08x}.sst' for edge in ('before','after')],'bad retirement')
+ 
+ 
+ def interrupt(pilot, root, owner, seed, control, cut, write):
+@@ -73,7 +51,7 @@ def interrupt(pilot, root, owner, seed, control, cut, write):
+             while True:
+                 require(select.select([child.stdout], [], [], 30)[0], 'stalled worker')
+                 label = child.stdout.readline().decode().strip()
+-                require(label and len(labels) < 24, 'incomplete or excessive boundaries')
++                require(label and len(labels) < 34, 'incomplete or excessive boundaries')
+                 labels.append(label)
+                 if len(labels) == 1:
+                     require(label == 'ready 4', 'wrong committed prefix')
+diff --git a/scripts/compaction-trace-test b/scripts/compaction-trace-test
+--- a/scripts/compaction-trace-test
++++ b/scripts/compaction-trace-test
+@@ -39,7 +39,7 @@ class TraceTest(unittest.TestCase):
+         self.assertEqual(meta['rows'], 24000)
+         self.assertGreater(trace.by_level[1, 2]['moved'], 0)
+         self.assertGreater(trace.by_level[2, 3]['output'], 0)
+-        self.assertGreater(trace.by_level[1, 2]['vertex'], 0)
++        self.assertEqual(trace.by_level[1, 2]['vertex'], 0)
+         self.assertEqual(sum(v['output'] for v in trace.by_level.values()) + trace.total['gc_rewrite'],
+                          trace.total['rewritten_table_bytes'])
+ 
