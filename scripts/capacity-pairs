@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Independent sequential comparison with the released engine. Never starts the 100M trial."""
+import argparse
+import hashlib
+import json
+import platform
+import re
+import runpy
+import statistics
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LAB = runpy.run_path(str(ROOT/'scripts/storage-lab'))
+SCALE = LAB['scale']
+capture = SCALE['capture']
+BASE = 'befe7c5cee95396b5c4ed76f407fc323d10a6722'
+FILES = ('pilot/scale.blood', 'pilot/storage_lab.blood', 'pilot/storage_verify.blood')
+SIZES = {'smoke': 100000, 'tune': 10000000, 'compare': 40000000}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def cases(suite):
+    if suite == 'tune':
+        # Isolate frequency from table granularity. Retain the final L0 backlog.
+        for cfg in ({}, {'l0_trigger': 64}, {'target_file_bytes': 2097152}):
+            yield 0, 'candidate', cfg
+    else:
+        for i in [1, 2, 3]:
+            for role in (['candidate', 'release'] if i == 2 else ['release', 'candidate']):
+                yield i, role, {}
+
+
+def measure(suite, path):
+    with path.open('x') as out, tempfile.TemporaryDirectory() as work:
+        def save(row):
+            print(json.dumps(row), file=out, flush=True)
+        head = capture('git', 'rev-parse', 'HEAD')
+        root = Path(work)
+        sources = {f: digest(ROOT/f) for f in FILES}
+        save(dict(suite=suite, release=BASE, candidate=head, sources=sources,
+                  blood=capture('blood','--version'), kernel=platform.release(), cpu=capture('lscpu'),
+                  fs=capture('stat','-f','-c','%T',work),
+                  cgroup={f: Path('/sys/fs/cgroup',f).read_text().strip() for f in ('cpu.max','memory.max')
+                          if Path('/sys/fs/cgroup',f).exists()}))
+        binaries = {}
+        for role, rev in [('release',BASE), ('candidate',head)]:
+            if suite == 'tune' and role == 'release':
+                continue
+            binary = SCALE['build'](root/role,rev,overlays=FILES,storage=True)
+            require(all(digest(binary.parent/f)==value for f,value in sources.items()), 'consumer mismatch')
+            save(dict(role=role, rev=rev, binary=digest(binary), lock=digest(binary.parent/'package.lock')))
+            binaries[role] = binary
+        for pair, role, config in cases(suite):
+            save(dict(pair=pair,role=role,config=config))
+            LAB['run'](out,SIZES[suite],config,binary=binaries[role],observe=save,verify=True)
+        save(dict(complete=True))
+
+
+def props(n):
+    return n*len('{"project":1,"stamp":0}') + sum(max(0,n-10**i) for i in range(1,9))
+
+
+def check_result(row, samples, n, config):
+    require(row['samples']==samples and row['n']==row['verified']==n and row['mode']=='sequential'
+            and row['limit']==64 and row['config']==config, 'wrong fixture or incomplete scan')
+    samples = [s for s in samples if s['phase']!='inventory']
+    require(samples[-1]==dict(phase='closed',process_fds=3), 'process descriptor leak')
+    for s in samples[:-1]:
+        t = s['stats']
+        require(0 < s['process_fds'] <= 64 and 0 < t['peak_descriptors'] <= t['descriptor_budget']==32
+                and t['budget_exhaustions']==t['auto_compact_faults']==0, 'resource breach')
+        require(t['table_write_bytes']==t['flush_table_bytes']+t['rewritten_table_bytes']
+                and sum(t['level_bytes'])==t['table_bytes'], 'inconsistent table accounting')
+    require(max(s['stats']['peak_descriptors'] for s in samples[:-1])==row['peak_db_fds'], 'wrong peak')
+    writer = samples[:-3]
+    for s in writer:
+        require(s['props']==props(s['rows']), 'logical bytes mismatch')
+    for a,b in zip(writer, writer[1:]):
+        require(a['elapsed_ns'] <= b['elapsed_ns'] and all(a['stats'][key]<=b['stats'][key] for key in
+                ('wal_write_bytes','flush_table_bytes','rewritten_table_bytes','blob_write_bytes',
+                 'metadata_write_bytes','reopens','peak_descriptors')), 'non-monotone writer')
+    if n >= 1000000:
+        require(row['peak_db_fds']-samples[0]['stats']['peak_descriptors']<=4,'descriptor growth')
+    last = writer[-1]
+    require(row['rows_s']==round(n*1e9/last['elapsed_ns']) and row['write_bytes']>0
+            and row['write_ratio']==round(row['write_bytes']/props(n),4)
+            and row['store_bytes']>0 and row['peak_rss_kib']>0, 'invalid metrics')
+    return last['stats']
+
+
+def replay(path):
+    records = iter(json.loads(line) for line in path.read_text().splitlines())
+    meta = next(records)
+    suite = meta['suite']
+    n = SIZES[suite]
+    require(meta['blood'].startswith('blood 0.0.27 ') and meta['release']==BASE
+            and re.fullmatch('[a-f0-9]{40}',meta['candidate']) and meta['cpu'] and meta['kernel']
+            and meta['fs'] and set(meta['sources'])==set(FILES), 'invalid provenance')
+    for role in (['candidate'] if suite=='tune' else ['release','candidate']):
+        build = next(records)
+        require(build['role']==role and build['rev']==meta[role] and all(re.fullmatch('[a-f0-9]{64}',v)
+                for v in [build['binary'],build['lock'],*meta['sources'].values()]),'build mismatch')
+    results = {}
+    progress = [1000000] + list(range(10000000,n+1,10000000)) if n >= 1000000 else []
+    phases = [('progress',k) for k in progress] + [('ingest',n),('maintained',n)]
+    if n<=1000000:
+        phases.append(('inventory',None))
+    phases += [('pread',n),('mapped',n),('closed',None)]
+    for pair,role,cfg in cases(suite):
+        require(next(records)==dict(pair=pair,role=role,config=cfg), 'wrong order')
+        samples = [next(records) for _ in phases]
+        require([(s['phase'],s.get('rows')) for s in samples]==phases,'invalid phase order')
+        row = next(records)
+        stats = check_result(row,samples,n,cfg)
+        results[pair,role] = row
+        print(pair,role,cfg,row['write_ratio'],row['rows_s'],'L0 bytes',stats['level_bytes'][0],
+              'rewritten',stats['rewritten_table_bytes'])
+    require(next(records)==dict(complete=True) and next(records,None) is None,'invalid trailer')
+    if suite != 'tune':
+        ratios = {key: statistics.median(results[i,'candidate'][key]/results[i,'release'][key] for i in (1,2,3))
+                  for key in ('write_bytes','rows_s','store_bytes','peak_rss_kib')}
+        print('Median candidate/release',ratios)
+        if suite == 'compare':
+            require(meta['candidate'] != BASE and ratios['write_bytes'] <= .85 and ratios['rows_s'] >= .90
+                    and ratios['store_bytes'] <= 1.10 and ratios['peak_rss_kib'] <= 1.10,
+                    '40M comparison missed target')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('suite',choices=[*SIZES,'replay'])
+    parser.add_argument('file',type=Path)
+    args = parser.parse_args()
+    if args.suite != 'replay':
+        measure(args.suite,args.file)
+    replay(args.file)
