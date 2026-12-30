@@ -1,0 +1,117 @@
+namespace vein
+
+priv fn checkpoint_oracle(mut db: Database) -> Vec<u8> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let revision = db.revision()?
+    let h = db.as_of(revision)?
+    let batch = Batch {}
+    h.rows.for_each { _, v => batch.vertices.push(v.clone()) }
+    h.links.for_each { _, e => batch.edges.push(e.clone()) }
+    sort_records(mut batch)?
+    encode_change(Change { revision, schema: .Some(h.catalog), batch })
+}
+
+test "head checkpoint matches replay across reordered keys, cascades and surviving old stamps" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("head-checkpoint")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch {
+                vertices: [named(8, "eight"), named(0, "zero"), named(2, "two"), named(1, "one")],
+                edges: [imports(1, 2), imports(1, 1), imports(0, 8)],
+            })?
+            db.flush()?
+            db.commit_with(Batch {
+                vertices: [named(8, "eight-updated"), named(3, "three")],
+                edges: [imports(2, 8), imports(3, 0)],
+            }, [1], .Cascade)?
+            db.commit(Batch { vertices: [named(1, "again")] })?
+            db.migrate(Catalog { version: 1 })?
+            let head = db.revision()?
+            let before = checkpoint_oracle(mut db)?
+            db.name_snapshot("at-head")?
+            db.retain_from(head)?
+            assert db.raw.get(journal_key(head))? == .Some(before)
+            db.drop_reference("at-head")?
+            db.commit(Batch { vertices: [named(3, "updated")], unlinks: [imports(0, 8)] })?
+            let next = checkpoint_oracle(mut db)?
+            db.retain_from(head + 1)?
+            assert db.raw.get(journal_key(head + 1))? == .Some(next)
+        }
+        db.close()?
+        let reopened = Database.open_mapped(path)?
+        defer reopened.close_quiet()
+        assert reopened.verify()? == Counts { vertices: 5, edges: 2 }
+        let copy = Database.restore(tmp.join("restored")?, reopened.backup()?)?
+        defer copy.close_quiet()
+        assert copy.backup()? == reopened.backup()?
+    }
+}
+
+test "head retention refuses corrupt, absent, substituted or unjournaled primaries without advancing" {
+    for mode in 0..5 {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("checkpoint-damage")?
+            defer tmp.close_quiet()
+            let db = Database.create(tmp.join("db")?)?
+            defer db.close_quiet()
+            db.commit(Batch { vertices: [named(1, "one"), named(2, "two")], edges: [imports(1,2)] })?
+            db.commit(Batch { vertices: [named(2, "updated")] })?
+            let event = db.raw.get(journal_key(2))?
+            if mode == 0 { db.raw.put(vertex_key(1), b"bad")? }
+            if mode == 1 { db.raw.delete(vertex_key(1))? }
+            if mode == 2 { db.raw.put(vertex_key(1), encode_at(named(1, "other"), 2)?)? }
+            if mode == 3 { db.raw.put(vertex_key(3), encode_at(named(3, "extra"), 2)?)? }
+            if mode == 4 { db.raw.delete(edge_key(imports(1,2), .Out)?)? }
+            let refused = try { db.retain_from(3)?; false } catch {
+                Error.Corrupt => true
+                e => fail e
+            }
+            assert refused && db.history_start()? == 1
+            assert db.raw.get(journal_key(2))? == event
+            assert db.raw.contains(revision_key(vertex_key(2), 2))?
+        }
+    }
+}
+
+test "atomic head retention survives write and sync faults with the original journal or the full checkpoint" {
+    for step in 0..3 {
+        provide { WitnessDisk } {
+            let previous: Vec<u8> = []
+            let expected: Vec<u8> = []
+            provide { std.sys.SimFs } {
+                let db = Database.create("/head")?
+                {
+                    errdefer db.close_quiet()
+                    db.commit(Batch { vertices: [named(1,"a"), named(2,"b")], edges: [imports(1,2)] })?
+                    db.flush()?
+                    db.commit_with(Batch { vertices: [named(1, "new")] }, [2], .Cascade)?
+                    previous = db.backup()?
+                    expected = checkpoint_oracle(mut db)?
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: step, space: 0, drop_dirty_on_sync_eio: true })
+                let result: Option<()> = try db.retain_from(3)
+                let report = FaultLog.report()
+                std.sim.Disk.crash(900 + step)
+                db.close_quiet()
+                if step == 0 { assert result.is_some() && report.eio == 0 }
+                else if step == 1 { assert result.is_none() && report.write_errors == 1 }
+                else { assert result.is_none() && report.sync_errors == 1 }
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            provide { std.sys.SimFs } {
+                let db = Database.open("/head")?
+                defer db.close_quiet()
+                if step == 0 {
+                    assert db.history_start()? == 3 && db.raw.get(journal_key(3))? == .Some(expected)
+                    assert !db.raw.contains(journal_key(2))?
+                } else {
+                    assert db.history_start()? == 1 && db.backup()? == previous
+                }
+                assert db.verify()? == Counts { vertices: 1, edges: 0 }
+            }
+        }
+    }
+}

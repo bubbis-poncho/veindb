@@ -20,6 +20,12 @@ pub fn Historical.counts(h: Historical) -> Counts {
 }
 
 priv fn Historical.apply(mut h: Historical, change: Change) fails { Error } {
+    begin_change(mut h, change)?
+    for v in change.batch.vertices { h.rows.insert(v.id, v.clone()) }
+    finish_change(mut h, change)?
+}
+
+priv fn begin_change(mut h: Historical, change: Change) fails { Error } {
     if change.schema is .Some(c) { h.catalog = c.clone() }
     if change.merge_deletes is .Some(ids) {
         if change.removed.is_some() || (ids.is_empty() && change.schema.is_none()) { fail .Corrupt }
@@ -30,7 +36,9 @@ priv fn Historical.apply(mut h: Historical, change: Change) fails { Error } {
         let _ = deleted.insert(id)
         delete_rows(mut h, deleted, .Cascade)?
     }
-    for v in change.batch.vertices { h.rows.insert(v.id, v.clone()) }
+}
+
+priv fn finish_change(mut h: Historical, change: Change) fails { Error } {
     for edge in change.batch.edges { h.links.insert(overlay_edge_key(edge)?, edge.clone()) }
     for edge in change.batch.unlinks { let _ = h.links.remove(overlay_edge_key(edge)?) }
     h.revision = change.revision
@@ -86,14 +94,9 @@ priv fn replay_prefix(mut db: Database, revision: u64, prune: bool, mut batch: k
         for event in events {
             h.apply(event)?
             if prune {
-                if event.revision < revision { batch.delete(journal_key(event.revision)) }
-                for entry in revision_entries(event, true)? { batch.delete(entry.key) }
+                prune_event(mut db, event, revision, mut batch)?
                 for v in event.batch.vertices {
                     let key = revision_key(vertex_key(v.id), event.revision)
-                    if db.raw.contains(key)? { batch.delete(key) }
-                }
-                for e in event.batch.edges {
-                    let key = revision_key(edge_key(e, .Out)?, event.revision)
                     if db.raw.contains(key)? { batch.delete(key) }
                 }
             }
@@ -333,7 +336,11 @@ pub fn Database.retain_from(mut db: Database, revision: u64) needs { std.sys.Fs 
     // any journal pages or accumulating the prefix's deletion batch.
     let _ = validate_references(mut db, revision, head)?
     let batch = kv.WriteBatch.new()
-    stage_checkpoint(mut db, revision, mut batch)?
+    if revision == head { stage_head(mut db, floor, head, mut batch)? }
+    else { stage_checkpoint(mut db, revision, mut batch)? }
+    let point = std.bytes.Bytes.new()
+    point.push_u64_be(revision)
+    batch.put(b"F", point)
     db.raw.write_batch(batch)?
 }
 
@@ -347,9 +354,7 @@ priv fn stage_checkpoint(mut db: Database, revision: u64, mut batch: kv.WriteBat
         batch.put(revision_key(b"C", revision), std.json.encode(state.catalog))
         Change03 { revision, batch: state.snapshot_batch()?, schema: .Some(state.catalog), removed: .None }
     }
-    let raw = std.json.encode(event)
-    if compress_change(raw) is .Some(bytes) { batch.put(journal_key(revision), bytes) }
-    else { batch.put(journal_key(revision), raw) }
+    put_checkpoint(mut batch, revision, std.json.encode(event))
     // Unchanged rows still witness this checkpoint under their primary
     // key. Only rows displaced after the new floor need an R record.
     for v in event.batch.vertices {
@@ -366,9 +371,6 @@ priv fn stage_checkpoint(mut db: Database, revision: u64, mut batch: kv.WriteBat
         }
         batch.put(revision_key(key, revision), encode_edge_at(e, revision))
     }
-    let point = std.bytes.Bytes.new()
-    point.push_u64_be(revision)
-    batch.put(b"F", point)
 }
 
 priv fn validate_references(mut db: Database, floor: u64, head: u64) -> u64

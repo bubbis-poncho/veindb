@@ -1,0 +1,105 @@
+namespace vein
+
+// A head checkpoint can read final vertices in canonical order from V.
+// Prove that scan is the journal image before publishing it. A version
+// displaced by an update or a cascade has an R witness. Only these rows
+// must stay in the replay map until their replacement or deletion.
+priv fn checkpoint_rows(mut db: Database, mut h: Historical, event: Change, floor: u64,
+    mut batch: kv.WriteBatch) -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    let count: u64 = 0
+    let ids: Set<u64> = Set.new()
+    for v in event.batch.vertices {
+        if !ids.insert(v.id) { fail Error.Corrupt }
+        let key = vertex_key(v.id)
+        // A live primary can match just one event, even after the
+        // floor moves over an earlier stamp. Compare the payload too.
+        if db.raw.get(key)? is .Some(data) {
+            let origin = std.num.max(floor, vertex_origin(data)?)
+            if origin < event.revision { fail Error.Corrupt }
+            if origin == event.revision {
+                if decode_vertex(data, v.id)? != v { fail Error.Corrupt }
+                let _ = h.rows.remove(v.id)
+                count += 1
+                continue
+            }
+        }
+        let old = revision_key(key, event.revision)
+        let .Some(data) = db.raw.get(old)? else { fail Error.Corrupt }
+        if std.num.max(floor, vertex_origin(data)?) != event.revision ||
+            decode_vertex(data, v.id)? != v { fail Error.Corrupt }
+        batch.delete(old)
+        h.rows.insert(v.id, v.clone())
+    }
+    count
+}
+
+// Keep the Change03 envelope and row codecs. One borrowed primary and
+// its encoded row are transient. The complete journal value is still
+// required by the vein/4 format and the atomic KV write.
+priv fn encode_head(db: Database, h: Historical, count: u64) -> str
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if !h.rows.is_empty() { fail Error.Corrupt }
+    let raw = "{\"revision\":${h.revision},\"batch\":{\"vertices\":["
+    let good = true
+    let seen: u64 = 0
+    let _ = db.raw.scan_prefix_each_while(b"V", { key, value =>
+        if key.len() != 9 { good = false }
+        else if (try decode_vertex(value, std.bytes.load_u64_be(key, 1))) is .Ok(v) {
+            if seen != 0 { raw.push(",") }
+            raw.push(std.json.encode(v))
+            seen += 1
+        } else { good = false }
+        good
+    })?
+    if !good || seen != count { fail Error.Corrupt }
+    raw.push("],\"edges\":[")
+    seen = 0
+    let _ = db.raw.scan_prefix_each_while(b"O", { key, value =>
+        if (try decode_edge(key, value)) is .Ok(edge) {
+            if h.links.get_view(key.to_vec()) is .Some(expected) {
+                if edge != expected { good = false }
+                if seen != 0 { raw.push(",") }
+                raw.push(std.json.encode(edge))
+                seen += 1
+            } else { good = false }
+        } else { good = false }
+        good
+    })?
+    if !good || seen != h.links.len() { fail Error.Corrupt }
+    raw.push("],\"unlinks\":[]},\"removed\":null,\"schema\":")
+    raw.push(std.json.encode(h.catalog))
+    raw.push("}")
+    raw
+}
+
+priv fn stage_head(mut db: Database, floor: u64, head: u64, mut batch: kv.WriteBatch)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let h = Historical { revision: floor - 1 }
+    let live: u64 = 0
+    while h.revision < head {
+        let events = replay_page(mut db, h.revision, 1)?
+        let event: view Change = events[0]
+        begin_change(mut h, event)?
+        live += checkpoint_rows(mut db, mut h, event, floor, mut batch)?
+        finish_change(mut h, event)?
+        prune_event(mut db, event, head, mut batch)?
+    }
+    if h.catalog != db.catalog()? { fail Error.Corrupt }
+    batch.put(revision_key(b"C", head), std.json.encode(h.catalog))
+    put_checkpoint(mut batch, head, encode_head(db, h, live)?)
+}
+
+priv fn prune_event(mut db: Database, event: Change, revision: u64, mut batch: kv.WriteBatch)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if event.revision < revision { batch.delete(journal_key(event.revision)) }
+    for entry in revision_entries(event, true)? { batch.delete(entry.key) }
+    for e in event.batch.edges {
+        let key = revision_key(edge_key(e, .Out)?, event.revision)
+        if db.raw.contains(key)? { batch.delete(key) }
+    }
+}
+
+priv fn put_checkpoint(mut batch: kv.WriteBatch, revision: u64, raw: str) {
+    if compress_change(raw) is .Some(bytes) { batch.put(journal_key(revision), bytes) }
+    else { batch.put(journal_key(revision), raw) }
+}
