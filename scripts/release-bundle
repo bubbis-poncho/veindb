@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Package the release pilot and the exact library that passed scripts/abi-check.
+set -euo pipefail
+lib=$(realpath "$1")
+out=$(realpath -m "$2")
+cd "$(dirname "$0")/.."
+[[ "$(uname -sm)" == "Linux x86_64" ]]
+mkdir "$out"
+wheel=$(scripts/wheel "$lib" "$out")
+version=$(basename "$wheel" | cut -d- -f2)
+for manifest in graph/package.blood cabi/package.blood pilot/package.blood; do
+    grep -Fqx "    version: \"$version\"" "$manifest"
+done
+grep -Fqx "version = \"$version\"" bindings/rust/Cargo.toml
+stage=$(mktemp -d)
+trap 'rm -r -- "$stage"' EXIT
+name="veindb-$version-linux-x86_64"
+mkdir "$stage/$name"
+cp "$lib" vein-pilot bindings/vein.h bindings/vein.hpp LICENSE-MIT LICENSE-APACHE "$stage/$name/"
+git rev-parse HEAD > "$stage/$name/REVISION"
+blood --version > "$stage/$name/TOOLCHAIN"
+tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner \
+    -C "$stage" -cf - "$name" | gzip -n > "$out/$name.tar.gz"
+(cd "$out" && sha256sum "$name.tar.gz" "$(basename "$wheel")" > SHA256SUMS)

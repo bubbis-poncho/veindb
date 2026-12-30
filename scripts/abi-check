@@ -30,9 +30,11 @@ mkdir "$work/rust"
 cp -R bindings/rust/{Cargo.toml,Cargo.lock,src} "$work/rust/"
 cargo build --manifest-path "$work/rust/Cargo.toml" --locked --offline
 "$work/rust/target/debug/veindb" "$work/rust-db"
-if [[ $# == 2 ]]; then
+if [[ $# == 2 && "$1" == --release ]]; then
+    scripts/release-bundle "$work/libvein.so" "$2"
+elif [[ $# == 2 ]]; then
     "$1" -B scripts/compare ./vein-pilot --abi "$work/libvein.so" > "$2"
 elif [[ $# != 0 ]]; then
-    echo "usage: scripts/abi-check [comparison-python output.json]" >&2
+    echo "usage: scripts/abi-check [comparison-python output.json | --release NEW_DIRECTORY]" >&2
     exit 2
 fi

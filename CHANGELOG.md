@@ -2,13 +2,17 @@
 
 All notable changes to **VeinDB** are documented here.
 
-## Unreleased
+## [0.2.0](https://github.com/bubbis-poncho/veindb/releases/tag/v0.2.0) — Alpha
+
+- Added [release measurements and upgrade guidance](docs/RELEASE-0.2.0.md) and a [reproducible qualification suite](docs/QUALIFICATION.md) for indexed workloads, process interruption, archive restore and retrieval.
+- Flat session indexes now refresh from short retained journal tails. History gaps and incompatible options trigger reconstruction.
+- Pinned references block retention before replay. Deletion merges with an unchanged schema update affected derived keys in the same atomic publication.
+- Extended the [five client bindings](bindings/WORKFLOWS.md) with shared checks for branch search, conflict handling and reactive queries.
 
 - **New store format `vein/4`** uses revision-stamped primary records for [indexed historical point reads](docs/history.md) and preserves [keyed branch overlays](docs/BRANCHES.md). A historical copy is written when a row is displaced. Rebuild `vein/2` and `vein/3` stores in fresh directories.
 - Added [descending scalar index fields](docs/query.md) for early termination of ordered queries, with ascending ID ties.
 - Added [reusable search caches](docs/SEARCH.md), optional persisted HNSW links, incremental posting updates, direct filtered search and [hybrid ID planning](docs/HYBRID.md).
 - Added [incremental watches](docs/WATCH.md) for ordered windows, graph neighbors and exact cosine results.
-
 - Upgraded the workspace, CI and locked `kv` to [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27). Rebuild the pilot and shared library together.
 - **Breaking storage change.** Recreate stores and disk projections in fresh directories from source data. The [SST v4 change in Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) causes `kv` to reject older v3 tables with `Error.Corrupt`. Keep the original directories untouched.
 - Added [paired read and durable write trials](docs/BLOOD-0.0.27.md) and regression tests for ordinary and mapped storage across flush, compaction and reopen.
