@@ -158,11 +158,11 @@ pub fn Database.watch_vector_field(mut db: Database, options: SearchOptions, que
 // scoring or heap update, even after several commits have coalesced.
 priv fn refreshed_score(mut db: Database, w: VectorWatch, v: Vertex, mut out: VectorUpdate)
     -> Option<f64> needs { std.sys.Fs } fails { Error, kv.Error } {
-    if v.kind == w.options.kind && w.scores.contains(v.id) {
+    if v.kind == w.options.kind && w.scores.lookup(v.id) is .Some(prior) {
         let .Some(old) = db.vertex_as_of(v.id, w.revision)? else { fail Error.Corrupt }
         let key = w.options.vector_field
         if property_json(old.props, key)? == property_json(v.props, key)? {
-            return w.scores.lookup(v.id)
+            return .Some(prior)
         }
     }
     changed_vector(w, v, mut out)?

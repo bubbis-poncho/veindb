@@ -30,6 +30,30 @@ def search(db, **settings):
     return db.hybrid(values=f["values"], **{**f["hybrid"], **settings})
 
 
+def check_order(rows):
+    assert [row[:2] for row in rows] == [[102, "corrected"], [101, "original"]]
+    for row, expected in zip(rows, (1.0, 0.8)):
+        assert len(row) == 3 and math.isclose(row[2], expected, rel_tol=0, abs_tol=1e-9)
+
+
+def constrained_poll(db):
+    with db.watch("rows", sql="SELECT name FROM Note WHERE stamp >= 1", max_buffered_rows=1) as watch:
+        assert watch.initial == [] and watch.revision == 1
+        db.begin()
+        db.stage(vertices=f["seed"]["vertices"][:1] + f["edit"]["batch"]["vertices"])
+        db.commit()
+        with status(-12):
+            watch.poll(1)
+        assert watch.revision == 1
+        db.begin()
+        db.stage(vertices=[vertex(101, "outside", 0, [3, 4], 92)])
+        db.commit()
+        page = watch.poll(2)
+        assert page["revision"] == watch.revision == 3
+        assert page["delta"] == [{"id": 102, "before": None, "after": ["corrected"]}]
+        assert watch.poll(1)["delta"] == []
+
+
 def exercise(store, other):
     store.create()
     store.batch(**f["seed"])
@@ -42,16 +66,16 @@ def exercise(store, other):
             search(db, branch="", max_bytes=1)
         assert search(db, branch="")["rows"] == []
         assert search(db, branch="")["cached"]
-        assert search(db)["rows"] == [[102, "corrected", 1.0]]
+        check_order(search(db)["rows"])
         assert search(db)["cached"]
         with status(-1):
             db.hybrid(values={**f["values"], "bogus": 1}, **f["hybrid"])
-        assert db.hybrid(values={**f["values"], "threshold": 0}, **{
+        check_order(db.hybrid(values={**f["values"], "threshold": 0}, **{
             **f["hybrid"], "sql": f["hybrid"]["sql"].replace("0.5", "$threshold")
-        })["rows"] == [[102, "corrected", 1.0]]
+        })["rows"])
         with status(-12):
             search(db, max_examined=1)
-        db.edit_branch("draft", deleted=[102])
+        db.edit_branch("draft", deleted=[101, 102])
         cleared = search(db)
         assert not cleared["cached"] and cleared["rows"] == []
         db.discard("draft")
@@ -62,12 +86,13 @@ def exercise(store, other):
         score = weighted["rows"][0][2]
         assert 0.5 < score < 1 and weighted["revision"] == 2
         report = search(db, sql="EXPLAIN ANALYZE " + f["hybrid"]["sql"])
-        assert dict(zip(report["columns"], report["rows"][0]))["returned"] == 1
+        assert dict(zip(report["columns"], report["rows"][0]))["returned"] == 2
         ranked = stack.enter_context(db.watch(**f["ranked"]))
         assert ranked.initial == [{"id": 101, "row": ["original"]}]
         with other.connect() as foreign, foreign.watch(**f["ranked"]):
             with status(-1):
                 foreign._call(31, ranked.token, b"1")
+            constrained_poll(foreign)
         with db.snapshot() as snap, status(-13):
             snap.head()
         with db.optimistic(), status(-13):

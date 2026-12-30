@@ -79,8 +79,13 @@ removes its edges. A retained revision still sees the former links.
   Raising them is supported up to 65,536 records and 64 MiB. Exceeding
   either budget returns `TooLarge` without partial results. The counters
   exclude the head, optional edge probes and transient allocator overhead.
-  Partition large workloads into bounded streams. Consolidation preserves
-  provenance, so it leaves the chain length intact.
+  The stream head stores the total record count and encoded bytes. Each
+  append checks both totals before publication. Exactly 65,536 records or
+  64 MiB are allowed. Crossing either ceiling returns `TooLarge` without
+  changing the stream or advancing its revision. Choose another stream ID
+  for new claims at that point. Consolidation preserves provenance, so it
+  consumes one additional record. Queries with smaller budgets can fail
+  earlier. Use larger budgets up to both ceilings to recall a full stream.
 
 Reserve the `VeinMemoryStream` and `VeinMemory` vertices for this API.
 Raw updates or deletions of those records can break the chain. Each stored

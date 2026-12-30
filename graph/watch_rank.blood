@@ -70,6 +70,13 @@ pub struct RankedWatch {
 pub fn RankedWatch.ids(w: RankedWatch) -> [u64] { w.visible.view_of() }
 pub fn RankedWatch.revision(w: RankedWatch) -> u64 { w.rows.revision() }
 pub fn RankedWatch.logical_bytes(w: RankedWatch) -> u64 { w.rows.logical_bytes() }
+/// Read by position when iterating the entire visible window.
+pub fn RankedWatch.row_at(w: RankedWatch, rank: u64) -> Option<Vec<SqlValue>> {
+    if rank >= w.visible.len() { return .None }
+    let .Some(row) = w.rows.rows.get_view(w.visible[rank]) else { return .None }
+    .Some(row.slice(0, w.width))
+}
+
 pub fn RankedWatch.row(w: RankedWatch, id: u64) -> Option<Vec<SqlValue>> {
     if !w.visible.contains(id) { return .None }
     let .Some(row) = w.rows.rows.get_view(id) else { return .None }

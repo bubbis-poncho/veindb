@@ -10,6 +10,7 @@ priv struct Live {
     vectors: Vec<vein.VectorWatch> = [],
     groups: Vec<vein.Subscription> = [],
     pending: str = "",
+    oversized: bool = false,
 }
 
 @derive(std.Json)
@@ -79,7 +80,7 @@ priv fn seed_live(mut db: vein.Database, mut w: Live, data: [u8]) -> str
                 for i in 0..ranked.ids().len() {
                     let id = ranked.ids()[i]
                     if i > 0 { out.push(",") }
-                    out.push("{\"id\":$id,\"row\":${row_json(ranked.row(id))}}")
+                    out.push("{\"id\":$id,\"row\":${row_json(ranked.row_at(i))}}")
                 }
                 w.ranked.push(move ranked)
             } else if r.mode == "rows" {
@@ -155,11 +156,18 @@ priv fn live_call(mut db: vein.Database, mut state: WriterState, op: u64, token:
             let _ = Bridge.reply(4, b"true")
             return 0
         }
+        if state.watches[i].oversized { fail vein.Error.TooLarge }
         let n = page_size(data)?
         // Keep a page if C cannot allocate its copy. Retry delivery before
         // asking the engine for more revisions.
         if state.watches[i].pending.is_empty() {
             let page = live_page(mut db, mut state.watches[i], n)?
+            if page.len() > 134217728 {
+                // A smaller caller buffer is recoverable via COPY. A page
+                // beyond the bridge ceiling requires an explicit reseed.
+                state.watches[i] = Live { token, oversized: true }
+                fail vein.Error.TooLarge
+            }
             state.watches[i].pending = move page
         }
         let size = state.watches[i].pending.len()

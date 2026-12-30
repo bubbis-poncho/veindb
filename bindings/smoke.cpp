@@ -30,7 +30,12 @@ static void workflows(const std::string& path, const std::string& root) {
     size_t consumed = 0;
     auto score = std::stod(result.substr(start + prefix.size()), &consumed);
     assert(std::abs(score - 1.0) < 1e-9);
-    assert(result.substr(start + prefix.size() + consumed) == "]]}");
+    const std::string second = R"(],[101,"original",)";
+    auto next = start + prefix.size() + consumed;
+    assert(result.compare(next, second.size(), second) == 0);
+    score = std::stod(result.substr(next + second.size()), &consumed);
+    assert(std::abs(score - 0.8) < 1e-9);
+    assert(result.substr(next + second.size() + consumed) == "]]}");
     auto seed = s.watch(input("ranked"));
     assert(seed.find(R"("initial":[{"id":101,)") != std::string::npos);
     const std::string key = R"({"token":)";

@@ -97,6 +97,7 @@ pub fn Database.search_index_bounded(mut db: Database, options: SearchOptions, b
     if options.kind.is_empty() || (options.text_field.is_empty() && options.vector_field.is_empty()) ||
        options.vector_field.is_empty() != (options.dimensions == 0) { fail Error.InvalidRecord }
     let index = SearchIndex { instance: db.instance, generation: db.revision()?, options: options.clone() }
+    if search_weight(index) > budget.max_bytes { fail Error.TooLarge }
     let left = budget.max_examined
     let fault: Option<Error> = .None
     let _ = db.raw.scan_prefix_each_while(b"V", { k, bytes =>

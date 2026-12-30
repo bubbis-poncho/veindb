@@ -133,9 +133,11 @@ func TestWorkflows(t *testing.T) {
 	check(read(s.Compare("draft")), `"conflicts":[]`)
 	var result struct{ Rows [][]any }
 	must(json.Unmarshal(read(s.Hybrid(input("hybrid"), input("values"))), &result))
-	if len(result.Rows) != 1 || len(result.Rows[0]) != 3 ||
+	if len(result.Rows) != 2 || len(result.Rows[0]) != 3 || len(result.Rows[1]) != 3 ||
 		result.Rows[0][0] != float64(102) || result.Rows[0][1] != "corrected" ||
-		math.Abs(result.Rows[0][2].(float64)-1.0) > 1e-9 {
+		math.Abs(result.Rows[0][2].(float64)-1.0) > 1e-9 ||
+		result.Rows[1][0] != float64(101) || result.Rows[1][1] != "original" ||
+		math.Abs(result.Rows[1][2].(float64)-0.8) > 1e-9 {
 		t.Fatalf("unexpected hybrid rows %v", result.Rows)
 	}
 	var seed struct {

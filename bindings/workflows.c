@@ -45,14 +45,19 @@ int main(int argc, char **argv) {
     fixture("hybrid", a, sizeof a);
     fixture("values", b, sizeof b);
     const char *row = strstr(request(h, VEIN_HYBRID, 0, a, b), "[[102,\"corrected\",");
-    double score;
-    assert(row && sscanf(row, "[[102,\"corrected\",%lf", &score) == 1);
+    double score, second;
+    int consumed = 0;
+    assert(row && sscanf(row, "[[102,\"corrected\",%lf],[101,\"original\",%lf]]}%n",
+                         &score, &second, &consumed) == 2);
+    assert(consumed > 0 && row[consumed] == 0);
     assert(score > 0.999999999 && score < 1.000000001);
+    assert(second > 0.799999999 && second < 0.800000001);
     fixture("ranked", a, sizeof a);
     const char *seed = request(h, VEIN_WATCH, 0, a, "[]");
     uint64_t token;
     assert(strstr(seed, "original") && sscanf(seed, "{\"token\":%" SCNu64, &token) == 1);
     assert(!strcmp(request(h, VEIN_MERGE, 0, "draft", ""), "3"));
+    assert(vein_v2_call(h, VEIN_POLL, token, INPUT("0"), NULL, 0, NULL, 0) == VEIN_INVALID);
     assert(strstr(request(h, VEIN_POLL, token, "1", ""), "corrected"));
     assert(!strcmp(request(h, VEIN_UNWATCH, token, "", ""), "true"));
     assert(vein_v2_call(h, VEIN_POLL, token, INPUT("1"), NULL, 0, NULL, 0) == VEIN_INVALID);
@@ -62,6 +67,14 @@ int main(int argc, char **argv) {
     assert(!strcmp(request(h, VEIN_REMEMBER, 0, a, ""), "4"));
     fixture("recall", a, sizeof a);
     assert(strstr(request(h, VEIN_RECALL, 0, a, ""), "atlas"));
+    assert(vein_v2_call(h, VEIN_CLOSE, 0, NULL, 0, NULL, 0, NULL, 0) == 1);
+    h = vein_v2_open(INPUT(argv[1]));
+    assert(h > 0);
+    assert(strstr(request(h, VEIN_CHANGES, 2, "1", ""), "corrected"));
+    assert(!strcmp(request(h, VEIN_DISCARD, 0, "base", ""), "4"));
+    assert(!strcmp(request(h, VEIN_RETAIN, 3, "", ""), "4"));
+    assert(vein_v2_call(h, VEIN_CHANGES, 2, INPUT("1"), NULL, 0, NULL, 0) == VEIN_CONFLICT);
+    assert(strstr(request(h, VEIN_CHANGES, 3, "1", ""), "atlas"));
     assert(vein_v2_call(h, VEIN_CLOSE, 0, NULL, 0, NULL, 0, NULL, 0) == 1);
     puts("C workflow checks passed");
     return 0;

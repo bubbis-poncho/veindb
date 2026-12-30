@@ -99,4 +99,6 @@ Alternatively, start from a current search index. The watch scores exact cosine 
 
 Each qualifying score and ID costs 16 logical bytes. Every distinct ID in a fixed restriction costs an additional eight bytes, including IDs absent when the watch starts. The seed bounds the candidate count and optional input ID list by `max_examined`. Polls charge vertex edits including overwritten versions. As with row watches, budgets exclude input query storage, journal decoding and container overhead.
 
+Group watches leave the total untouched when the final grouping key and amount match the earlier contribution. Ranked consumers can use `row_at(rank)` to read a visible row by zero-based rank.
+
 All watches and subscriptions are handle-bound. Each successful page advances its revision, including pages that change nothing visible. On error the cursor and materialized state remain intact. Use `db.changes(after, limit)` with a saved revision for a durable change feed across reopens. If retention overtakes the cursor, reseed from current state.

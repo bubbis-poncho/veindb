@@ -83,3 +83,20 @@ test "vector storage, hybrid ranking and stale projection guard" {
         assert db.search_index(search_config(.Flat))?.search(q)?[0].id == 4
     }
 }
+
+test "bounded projection charges fixed overhead and all visited rows even outside the requested kind" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bounded-search")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let options = search_config(.Flat)
+        let small: Option<SearchIndex> = try db.search_index_bounded(options, QueryBudget { max_bytes: 1 })
+        assert small.is_none()
+        assert db.search_index_bounded(options, QueryBudget { max_examined: 0 })?.len() == 0
+        db.commit(search_fixture())?
+        let partial: Option<SearchIndex> = try db.search_index_bounded(options, QueryBudget { max_examined: 5 })
+        assert partial.is_none()
+        assert db.search_index_bounded(options, QueryBudget { max_examined: 6 })?.len() == 5
+    }
+}

@@ -10,6 +10,7 @@ pub struct Difference {
     pub after: Option<Aggregate>,
 }
 
+@derive(std.Eq)
 priv struct Contribution { key: str, amount: i64 }
 
 // Each materialized row holds an ID, a signed amount and a group key.
@@ -151,6 +152,7 @@ pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec
     let left = s.budget.max_examined
     let staged_rows: u64 = 0
     let staged_bytes: u64 = 0
+    let seen: Set<u64> = Set.new()
     let final_rows: Map<u64, Option<Contribution>> = Map.new()
     // Work backwards to keep only the final contribution per edited ID.
     // Validate earlier versions too, as in the original subscription API.
@@ -162,13 +164,16 @@ pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec
         for id in change.deleted_ids() {
             if left == 0 { fail Error.TooLarge }
             left -= 1
-            if !final_rows.contains(id) { final_rows.insert(id, .None) }
+            if seen.insert(id) && s.rows.contains(id) { final_rows.insert(id, .None) }
         }
         for v in change.batch.vertices {
             if left == 0 { fail Error.TooLarge }
             left -= 1
             let value = contribution(s, v)?
-            if final_rows.contains(v.id) { continue }
+            // The final contribution already matches the materialized row
+            // when only unrelated fields changed. In particular removing a
+            // negative contribution from a maximum sum can overflow.
+            if !seen.insert(v.id) || s.rows.lookup(v.id) == value { continue }
             if value is .Some(entry) {
                 if staged_rows == s.budget.max_buffered_rows { fail Error.TooLarge }
                 staged_rows += 1

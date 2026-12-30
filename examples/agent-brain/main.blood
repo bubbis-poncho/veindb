@@ -204,7 +204,12 @@ pub fn handle_mcp_line(mut db: vein.Database, line: str) -> Option<str>
         if name == "hybrid_recall" {
             let q = args.field("query").as_str() catch { std.json.Bad { .. } => "WAL" }
             let root = args.field("root_topic").as_u64() catch { std.json.Bad { .. } => 1 }
-            let branch = args.field("branch").as_str() catch { std.json.Bad { .. } => "" }
+            let field = args.get_field("branch") catch { std.json.Bad { .. } => return .None }
+            let branch = if field is .Some(value) {
+                value.as_str() catch { std.json.Bad { .. } =>
+                    return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32602,\"message\":\"invalid branch name\"}}")
+                }
+            } else { "" }
             let report = recall_view(mut db, branch, q, [0.95, 0.25, 0.10, 0.05], root, 80)?
             let payload = std.json.encode<RecallReport>(report)
             let wrapped = wrap_tool_text(payload)

@@ -47,6 +47,8 @@ test "MCP staging leaves a searchable proposal until explicit merge or discard" 
         let stage = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"branch_stage","arguments":{"branch":"what_if","id":201,"name":"proposal","body":"the team's eclipse note"}}}"#
         let preview = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hybrid_recall","arguments":{"branch":"what_if","query":"eclipse"}}}"#
         let discard = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"branch_finish","arguments":{"branch":"what_if","merge":false}}}"#
+        let invalid = preview.replace("\"what_if\"", "false")
+        assert handle_mcp_line(mut db, invalid)? is .Some(reply) && reply.contains("-32602")
         assert handle_mcp_line(mut db, stage)? is .Some(delta) && delta.contains("About")
         assert handle_mcp_line(mut db, preview)? is .Some(rows) && rows.contains("proposal")
         assert hybrid_recall(mut db, "eclipse", [1.0,0.0,0.0,0.0], 1, 80)?.hits.is_empty()

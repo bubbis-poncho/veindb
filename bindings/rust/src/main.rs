@@ -51,8 +51,10 @@ fn workflows(path: &str, root: &std::path::Path) -> Result<(), Error> {
     assert!(s.compare("draft")?.contains(r#""conflicts":[]"#));
     let result = s.hybrid(&input("hybrid"), &input("values"))?;
     let (_, tail) = result.split_once(r#""rows":[[102,"corrected","#).unwrap();
-    let score: f64 = tail.strip_suffix("]]}").unwrap().parse().unwrap();
-    assert!((score - 1.0).abs() < 1e-9);
+    let (first, second) = tail.split_once(r#"],[101,"original","#).unwrap();
+    assert!((first.parse::<f64>().unwrap() - 1.0).abs() < 1e-9);
+    let score: f64 = second.strip_suffix("]]}").unwrap().parse().unwrap();
+    assert!((score - 0.8).abs() < 1e-9);
     let seed = s.watch(&input("ranked"), "[]")?;
     assert!(seed.contains(r#""initial":[{"id":101,"#));
     let token: u64 = seed

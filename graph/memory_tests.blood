@@ -154,3 +154,43 @@ test "invalid memories and foreign corrections preserve stream heads and revisio
         assert db.revision()? == head && db.vertex(2)?.is_none()
     }
 }
+
+test "memory head accepts each exact recall ceiling and rejects one more claim" {
+    let count = MemoryStream { newest: 1, count: MEMORY_ROWS - 1, bytes: 8000000 }
+    append_memory_head(mut count, 2, 128)?
+    assert count.count == MEMORY_ROWS && count.newest == 2 && count.bytes == 8000128
+    let overflow: Option<()> = try append_memory_head(mut count, 3, 128)
+    assert overflow.is_none() && count.count == MEMORY_ROWS && count.newest == 2
+    let bytes = MemoryStream { newest: 1, count: 100, bytes: MEMORY_BYTES - 128 }
+    let too_large: Option<()> = try append_memory_head(mut bytes, 2, 129)
+    assert too_large.is_none() && bytes.count == 100 && bytes.newest == 1
+    append_memory_head(mut bytes, 2, 128)?
+    assert bytes.bytes == MEMORY_BYTES && bytes.count == 101 && bytes.newest == 2
+    let full: Option<()> = try append_memory_head(mut bytes, 3, 1)
+    assert full.is_none() && bytes.bytes == MEMORY_BYTES && bytes.count == 101
+}
+
+test "a rejected memory append publishes neither claim nor context edge nor new revision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-memory-ceiling")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        // Simulate full heads without writing 65K records or a 64 MiB fixture.
+        for head in [MemoryStream { newest: 1, count: MEMORY_ROWS, bytes: 12000000 },
+                     MemoryStream { newest: 1, count: 100, bytes: MEMORY_BYTES }] {
+            let stream = Vertex { id: 40, kind: "VeinMemoryStream", props: std.json.encode(head) }
+            db.commit(Batch { vertices: [stream.clone(), Vertex { id: 30, kind: "Topic" }] })?
+            let prior = db.revision()?
+            let m = Memory { stream: 40, id: 2, key: "fact", body: "memo", source: "log",
+                valid_from: 0, context: 30 }
+            let revision = db.remember(m) catch {
+                Error.TooLarge => 0
+                e => fail e
+            }
+            assert revision == 0 && db.revision()? == prior
+            assert db.vertex(40)? == .Some(stream) && db.vertex(2)?.is_none()
+            assert db.edge(2, "MemoryContext", 30)?.is_none()
+        }
+    }
+}

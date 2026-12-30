@@ -105,3 +105,20 @@ test "group bytes match a fresh seed across filtered edits and changing UTF-8 ke
         }
     }
 }
+
+test "group polling skips unrelated edits at the signed sum boundary" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("group-dependency")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            product(1,"x",std.i64.MAX,true), product(2,"x",-1,true), product(3,"x",1,true),
+        ] })?
+        let s = db.subscribe("SUBSCRIBE SELECT sku, SUM(price) FROM Product GROUP BY sku")?
+        db.commit(Batch { vertices: [product(2,"x",-1,false)] })?
+        let prior = s.revision()
+        assert db.poll(mut s, 1)?.is_empty() && s.revision() == prior + 1
+        assert s.total("x") == .Some(Aggregate { count: 3, sum: std.i64.MAX })
+    }
+}

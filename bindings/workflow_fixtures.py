@@ -14,7 +14,9 @@ def link(identifier):
 
 
 fixtures = {
-    "seed": dict(vertices=[vertex(101, "original", 1, [0, 1], 91),
+    # Author 92 becomes reachable only in the proposal. The existing note
+    # has the smaller ID but ranks second with cosine 3/5 and score 0.8.
+    "seed": dict(vertices=[vertex(101, "original", 1, [3, 4], 92),
                            dict(id=90, name="root", kind="Topic", props="{}"),
                            dict(id=91, name="east", kind="Author", props="{}"),
                            dict(id=92, name="west", kind="Author", props="{}")],
