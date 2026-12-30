@@ -1,6 +1,9 @@
 package vein
 
 import (
+	"encoding/json"
+	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -85,4 +88,89 @@ func TestBindings(t *testing.T) {
 	if old, err := r.Get(7); err != nil || !strings.Contains(string(old), "book") {
 		t.Fatal(string(old), err)
 	}
+}
+
+func TestWorkflows(t *testing.T) {
+	root := os.Getenv("VEIN_FIXTURES")
+	if root == "" {
+		t.Skip("run scripts/abi-check to prepare the shared workflow inputs")
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(b []byte, err error) []byte {
+		t.Helper()
+		must(err)
+		if !json.Valid(b) {
+			t.Fatalf("invalid JSON %s", b)
+		}
+		return b
+	}
+	input := func(name string) []byte {
+		return read(os.ReadFile(filepath.Join(root, name+".json")))
+	}
+	check := func(b []byte, expected string) {
+		t.Helper()
+		if !strings.Contains(string(b), expected) {
+			t.Fatalf("missing %s in %s", expected, b)
+		}
+	}
+	store, err := New(filepath.Join(t.TempDir(), "workflow"))
+	must(err)
+	must(store.Create())
+	must(store.Batch(input("seed")))
+	s, err := store.Connect()
+	must(err)
+	defer s.Close()
+	check(read(s.Head()), `"revision":2`)
+	read(s.NameSnapshot("base"))
+	read(s.Branch("draft", "base"))
+	read(s.EditBranch("draft", input("edit"), false))
+	check(read(s.Diff("draft")), "corrected")
+	check(read(s.Compare("draft")), `"conflicts":[]`)
+	var result struct{ Rows [][]any }
+	must(json.Unmarshal(read(s.Hybrid(input("hybrid"), input("values"))), &result))
+	if len(result.Rows) != 1 || len(result.Rows[0]) != 3 ||
+		result.Rows[0][0] != float64(102) || result.Rows[0][1] != "corrected" ||
+		math.Abs(result.Rows[0][2].(float64)-1.0) > 1e-9 {
+		t.Fatalf("unexpected hybrid rows %v", result.Rows)
+	}
+	var seed struct {
+		Token   uint64
+		Initial []struct{ ID uint64 }
+	}
+	must(json.Unmarshal(read(s.Watch(input("ranked"), []byte("[]"))), &seed))
+	if len(seed.Initial) != 1 || seed.Initial[0].ID != 101 {
+		t.Fatalf("bad watch %v", seed)
+	}
+	if string(read(s.Merge("draft"))) != "3" {
+		t.Fatal("wrong merge revision")
+	}
+	if _, err := s.Poll(seed.Token, 0); err != Error(-1) {
+		t.Fatalf("bad count: %v", err)
+	}
+	check(read(s.Poll(seed.Token, 1)), `"id":102`)
+	read(s.Unwatch(seed.Token))
+	if _, err := s.Poll(seed.Token, 1); err != Error(-1) {
+		t.Fatalf("stale watch: %v", err)
+	}
+	check(read(s.AsOf(101, 2)), "original")
+	if string(read(s.Remember(input("memory")))) != "4" {
+		t.Fatal("wrong memory revision")
+	}
+	check(read(s.Recall(input("recall"))), "atlas")
+	must(s.Close())
+	reopened, err := store.Connect()
+	must(err)
+	defer reopened.Close()
+	check(read(reopened.Changes(2, 1)), "corrected")
+	read(reopened.Discard("base"))
+	read(reopened.RetainFrom(3))
+	if _, err := reopened.Changes(2, 1); err != Error(-13) {
+		t.Fatalf("expired feed: %v", err)
+	}
+	check(read(reopened.Changes(3, 1)), "atlas")
 }

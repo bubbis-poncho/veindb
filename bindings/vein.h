@@ -65,7 +65,14 @@ enum vein_op {
     VEIN_ROLLBACK=7, VEIN_GET=8, VEIN_QUERY=9, VEIN_CURSOR=10,
     VEIN_NEXT=11, VEIN_SNAPSHOT=12, VEIN_COPY=13,
     VEIN_TX_BEGIN=14, VEIN_TX_GET=15, VEIN_TX_STAGE=16,
-    VEIN_TX_COMMIT=17, VEIN_TX_ROLLBACK=18, VEIN_RESERVE_WRITES=19
+    VEIN_TX_COMMIT=17, VEIN_TX_ROLLBACK=18, VEIN_RESERVE_WRITES=19,
+    /* Idle writer operations return JSON using the same COPY protocol as GET.
+       See bindings/WORKFLOWS.md for request and response schemas. */
+    VEIN_HEAD=20, VEIN_NAME_SNAPSHOT=21, VEIN_BRANCH=22,
+    VEIN_EDIT_BRANCH=23, VEIN_DIFF=24, VEIN_COMPARE=25,
+    VEIN_MERGE=26, VEIN_DISCARD=27, VEIN_HYBRID=28,
+    VEIN_CHANGES=29, VEIN_WATCH=30, VEIN_POLL=31, VEIN_UNWATCH=32,
+    VEIN_REMEMBER=33, VEIN_RECALL=34, VEIN_RETAIN=35, VEIN_AS_OF=36
 };
 int64_t vein_v2_open(const uint8_t *path, size_t path_len);
 int64_t vein_v2_call(uint64_t handle, uint64_t op, uint64_t arg,

@@ -193,7 +193,7 @@ provide { WitnessDisk } {
 - **JSON properties:** `Vertex.props` and `Edge.props` must be valid JSON object strings (default `"{}"`).
 - **Temporal suffix order:** `VALID AT ... USING (...) AS OF ...` always goes **after** `WHERE`, `ORDER BY`, and `LIMIT`.
 - **SQL grammar bounds:** Supports 1 inner equi-`JOIN`, 1 `GROUP BY` key, 1 uncorrelated `IN (SELECT ...)` subquery, and `ROW_NUMBER`/`RANK`/`DENSE_RANK`. For multi-hop graph queries use `MATCH` or `db.walk`/`proj.walk_into`.
-- **C ABI scope:** `libvein.so` exposes CRUD, batch/session transactions, optimistic concurrent transactions, cursors, snapshots, and `SELECT`/`MATCH`/`EXPLAIN` queries. Branches, bitemporal views, HNSW/hybrid SQL, columnar cache, and `SUBSCRIBE` are Blood-native APIs.
+- **C ABI scope:** `libvein.so` exposes CRUD, batch/session transactions, optimistic concurrent transactions, cursors, snapshots, and `SELECT`/`MATCH`/`EXPLAIN` queries. Use idle v2 writers for named snapshots, branch preview and merge, hybrid SQL, temporal reads, five live query modes, resumable feeds and agent memory. See `bindings/WORKFLOWS.md` and the installed Python example in `bindings/python/proposal.py`. Use native Blood for direct HNSW configuration and columnar caches.
 
 ## Reference Map
 

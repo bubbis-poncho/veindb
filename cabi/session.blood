@@ -29,6 +29,8 @@ priv fn incoming(i: u64) -> Vec<u8> needs { Bridge } {
 }
 
 priv struct WriterState {
+    priv search: SessionSearch = SessionSearch {},
+    priv watches: Vec<Live> = [],
     priv active: bool = false,
     priv staged_bytes: u64 = 0,
     priv staged_ops: u64 = 0,
@@ -111,6 +113,7 @@ priv fn reader() -> i64 needs { Bridge } fails { vein.Error, kv.Error } {
 
 priv fn dispatch(mut tx: vein.Transaction, mut state: WriterState, op: u64)
     -> i64 needs { Bridge, std.sys.Fs } fails { vein.Error, kv.Error } {
+    if op >= 20 { fail vein.Error.Conflict }
     if op == 19 {
         if state.active { fail vein.Error.Conflict }
         tx.reserve_writes(Bridge.arg())?
@@ -175,29 +178,60 @@ priv fn serve() -> i64 needs { Bridge, std.sys.Fs } fails { vein.Error, kv.Error
     loop {
         let op = Bridge.wait()
         if op == 3 { break }
-        let status = dispatch(mut tx, mut state, op) catch {
-            vein.Error.AlreadyExists => -2
-            vein.Error.MissingStore => -3
-            vein.Error.WrongFormat => -4
-            kv.Error.NotFound => -5
-            vein.Error.Duplicate => -6
-            vein.Error.MissingVertex => -7
-            kv.Error.Locked => -8
-            kv.Error.Corrupt => -9
-            vein.Error.Corrupt => -9
-            kv.Error.CommitUnknown => -10
-            kv.Error.Poisoned => -11
-            vein.Error.TooLarge => -12
-            kv.Error.Exhausted => -12
-            vein.Error.Conflict => -13
-            vein.Error.InvalidRecord => -1
-            vein.Error.InvalidLimit => -1
-            vein.Error.HasEdges => -13
-            kv.Error.Io => -14
-            kv.Error.KeyOutOfOrder => -1
-            kv.Error.KeyTooLarge => -12
-            kv.Error.InvalidOption => -1
-            kv.Error.Usage => -1
+        let status: i64 = if op >= 20 && !state.active && tx.active_optimistic() == 0 {
+            // Only a completely idle writer may temporarily yield its owner.
+            let owner = tx.rollback()
+            let reply: i64 = workflow(mut owner, mut state, op) catch {
+                vein.Error.AlreadyExists => -2
+                vein.Error.MissingStore => -3
+                vein.Error.WrongFormat => -4
+                kv.Error.NotFound => -5
+                vein.Error.Duplicate => -6
+                vein.Error.MissingVertex => -7
+                kv.Error.Locked => -8
+                kv.Error.Corrupt => -9
+                vein.Error.Corrupt => -9
+                kv.Error.CommitUnknown => -10
+                kv.Error.Poisoned => -11
+                vein.Error.TooLarge => -12
+                kv.Error.Exhausted => -12
+                vein.Error.Conflict => -13
+                vein.Error.InvalidRecord => -1
+                vein.Error.InvalidLimit => -1
+                vein.Error.HasEdges => -13
+                kv.Error.Io => -14
+                kv.Error.KeyOutOfOrder => -1
+                kv.Error.KeyTooLarge => -12
+                kv.Error.InvalidOption => -1
+                kv.Error.Usage => -1
+            }
+            tx = owner.begin()
+            reply
+        } else {
+            dispatch(mut tx, mut state, op) catch {
+                vein.Error.AlreadyExists => -2
+                vein.Error.MissingStore => -3
+                vein.Error.WrongFormat => -4
+                kv.Error.NotFound => -5
+                vein.Error.Duplicate => -6
+                vein.Error.MissingVertex => -7
+                kv.Error.Locked => -8
+                kv.Error.Corrupt => -9
+                vein.Error.Corrupt => -9
+                kv.Error.CommitUnknown => -10
+                kv.Error.Poisoned => -11
+                vein.Error.TooLarge => -12
+                kv.Error.Exhausted => -12
+                vein.Error.Conflict => -13
+                vein.Error.InvalidRecord => -1
+                vein.Error.InvalidLimit => -1
+                vein.Error.HasEdges => -13
+                kv.Error.Io => -14
+                kv.Error.KeyOutOfOrder => -1
+                kv.Error.KeyTooLarge => -12
+                kv.Error.InvalidOption => -1
+                kv.Error.Usage => -1
+            }
         }
         if status != 0 { let _ = Bridge.reply(status, b"") }
     }

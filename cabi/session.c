@@ -136,7 +136,7 @@ static void deliver(Session *s, uint8_t *out, size_t capacity) {
 
 int64_t vein_link_call(uint64_t id, uint64_t op, uint64_t arg, const uint8_t *input,
     size_t n, const uint8_t *args, size_t m, uint8_t *out, size_t capacity) {
-    if (op<3 || op>19 || n>(64u<<20) || m>(8u<<20)) return -1;
+    if (op<3 || op>36 || n>(64u<<20) || m>(8u<<20)) return -1;
     pthread_mutex_lock(&lock);
     Session *s=*slot(id);
     if (!s || s->busy) { int status=s ? -8 : -1; pthread_mutex_unlock(&lock); return status; }

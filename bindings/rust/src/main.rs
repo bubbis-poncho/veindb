@@ -29,6 +29,54 @@ fn main() -> Result<(), Error> {
     writer.close()?;
     assert!(snapshot.get(7)?.contains("book"));
     snapshot.close()?;
+    if let Some(root) = std::env::var_os("VEIN_FIXTURES") {
+        let path = format!("{}-flow", std::env::args().nth(1).unwrap());
+        workflows(&path, std::path::Path::new(&root))?;
+    }
     println!("Rust ABI v2 checks passed");
     Ok(())
+}
+
+fn workflows(path: &str, root: &std::path::Path) -> Result<(), Error> {
+    let input = |name| std::fs::read_to_string(root.join(format!("{name}.json"))).unwrap();
+    let db = Store::new(path)?;
+    db.create()?;
+    db.batch(&input("seed"))?;
+    let mut s = db.connect()?;
+    assert!(s.head()?.contains(r#""revision":2"#));
+    s.name_snapshot("base")?;
+    s.branch("draft", "base")?;
+    s.edit_branch("draft", &input("edit"), false)?;
+    assert!(s.diff("draft")?.contains("corrected"));
+    assert!(s.compare("draft")?.contains(r#""conflicts":[]"#));
+    let result = s.hybrid(&input("hybrid"), &input("values"))?;
+    let (_, tail) = result.split_once(r#""rows":[[102,"corrected","#).unwrap();
+    let score: f64 = tail.strip_suffix("]]}").unwrap().parse().unwrap();
+    assert!((score - 1.0).abs() < 1e-9);
+    let seed = s.watch(&input("ranked"), "[]")?;
+    assert!(seed.contains(r#""initial":[{"id":101,"#));
+    let token: u64 = seed
+        .strip_prefix(r#"{"token":"#)
+        .unwrap()
+        .split_once(',')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    assert_eq!(s.merge("draft")?, "3");
+    assert_eq!(s.poll(token, 0), Err(Error(-1)));
+    assert!(s.poll(token, 1)?.contains(r#""id":102,"#));
+    s.unwatch(token)?;
+    assert_eq!(s.poll(token, 1), Err(Error(-1)));
+    assert!(s.as_of(101, 2)?.contains("original"));
+    assert_eq!(s.remember(&input("memory"))?, "4");
+    assert!(s.recall(&input("recall"))?.contains("atlas"));
+    s.close()?;
+    let mut reopened = db.connect()?;
+    assert!(reopened.changes(2, 1)?.contains("corrected"));
+    reopened.discard("base")?;
+    reopened.retain_from(3)?;
+    assert_eq!(reopened.changes(2, 1), Err(Error(-13)));
+    assert!(reopened.changes(3, 1)?.contains("atlas"));
+    reopened.close()
 }

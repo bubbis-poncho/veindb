@@ -1,0 +1,124 @@
+# Branches, retrieval and live results from an embedded session
+
+The C API, C++17, Go, Python and Rust clients share the same session operations.
+The [Python proposal](python/proposal.py) changes a location and a relationship on
+a branch, searches the proposed graph and observes the merge. The
+[memory example](python/recall.py) looks up a correction at two revisions.
+Both run from an [offline wheel](python/README.md).
+
+## One writer and explicit publication
+
+Use a connected writer with no active transaction. A detached snapshot reader,
+a staged transaction or any outstanding optimistic transaction returns
+`VEIN_CONFLICT` for operations 20–36. Ordinary queries retain their existing
+rules. Each session owns its caches and at most 64 live watches. Closing a
+session drops these resources. Named references survive close and reopen.
+
+Take a named snapshot of main, fork from it, then edit and query the branch.
+`diff` describes its delta from the pinned base. `compare` also reports
+main-side changes and conflict details. A clean comparison is advisory.
+The merge checks again, consumes the branch on success and publishes the
+change as one revision. A conflict preserves both views for inspection.
+Discard drops the named reference. Use the same call to drop an obsolete
+snapshot once its branches are dealt with. See [branch storage and merge
+rules](../docs/BRANCHES.md) for costs and validation.
+
+## Wire contract
+
+Call `vein_v2_call` using [vein.h](vein.h). The table omits the `VEIN_`
+prefix. A dash means zero or an empty byte span. Send names and decimal
+numbers directly as UTF-8 bytes, without JSON quotes. Structured values use
+UTF-8 JSON. C++ and Rust accept JSON strings, Go accepts byte slices, and
+Python encodes and decodes objects. All operations below return JSON byte
+counts on success, including those returning a revision or a boolean.
+
+| Operation | arg | input | args | JSON result |
+|---|---|---|---|---|
+| HEAD | — | — | — | Current revision and retained floor |
+| NAME_SNAPSHOT | — | name | — | Main revision |
+| BRANCH | — | new name | source reference | Main revision |
+| EDIT_BRANCH | 0 restrict, 1 cascade | name | delta | Main revision |
+| DIFF | — | name | — | Delta from base |
+| COMPARE | — | name | — | named, main, schema_changed, conflicts |
+| MERGE | — | name | — | Published revision |
+| DISCARD | — | name | — | Main revision |
+| HYBRID | — | request | named parameters | cached, revision, candidates, start, columns, rows |
+| CHANGES | after revision | count | — | Array of complete changes |
+| WATCH | — | request | positional SQL arguments | token, revision, initial |
+| POLL | token | count | — | revision and delta, plus hits and cosines for vectors |
+| UNWATCH | token | — | — | true |
+| REMEMBER | — | memory | — | Published revision |
+| RECALL | — | query | — | [Memory report](../docs/MEMORY.md) |
+| RETAIN | new floor | — | — | Main revision |
+| AS_OF | revision | vertex ID | — | Vertex, or status `VEIN_NOT_FOUND` |
+
+A branch delta has a `batch` with vertices, edges and unlinks, a sorted
+`deleted` array of distinct vertex IDs, and a nullable proposed `schema`.
+Python's `edit_branch` takes these as individual keyword arguments.
+Use `query` for [valid time and transaction time](../docs/BITEMPORAL.md),
+including `SELECT name FROM Note ORDER BY id VALID AT ? AS OF REVISION ?`.
+
+The input and args limits are 64 and 8 MiB respectively. Memory operations
+accept at most 1 MiB. Output is limited to 128 MiB per reply. When the
+returned count exceeds capacity, immediately use `VEIN_COPY` on the same
+session with a larger buffer. Serialize this pair. Repeating the original
+operation can publish twice or skip a page. Reconcile a storage or ambiguous
+write failure against the database before retrying. Never share handles
+across a process fork or unload the library while sessions are open.
+
+## Search and explain
+
+Send an object with `sql`, `label`, and `options` containing `kind`,
+`text_field`, `vector_field` and `dimensions`. Use `branch` for a named
+snapshot or proposed state. Omit it for main. The default traversal is
+inbound. Set `outgoing` to true for outbound edges. `text_weight` defaults
+to 0.5. Pass exactly the named SQL parameters in a second object, e.g.
+`{"q":[1,0],"root":90}`. See the [complete fixtures](workflow_fixtures.py).
+
+Use `EXPLAIN ANALYZE` before the same statement to inspect graph visits,
+filtering, scores and returned rows. The reported revision of a branch is its
+base. Branch edits invalidate cached results without advancing main. A
+session keeps separate projections for one main search and one named view.
+The first main request scans stored vertices and charges each against
+`max_examined`. Named search builds an exact flat projection of the
+reconstructed view. Replay and temporary allocations can exceed the
+retained byte estimate. See [branch search](../docs/BRANCHES.md).
+
+## Watching changes
+
+Open a watch once, consume its initial state, and poll pages of 1–1,024
+complete journal revisions. Python exposes a context manager.
+
+```python
+with db.watch("ranked", sql="SELECT name FROM Note ORDER BY stamp DESC LIMIT 10") as w:
+    print(w.initial)
+    # Publish a batch or merge a branch using the same writer.
+    page = w.poll(16)
+    print(page["revision"], page["delta"])
+```
+
+| mode | Request fields | Initial result and incremental updates |
+|---|---|---|
+| rows | sql | ID and row pairs, then before and after rows |
+| ranked | sql with ORDER BY and LIMIT | Ordered pairs, then row changes with old and new zero-based ranks |
+| groups | SUBSCRIBE sql with GROUP BY and SUM | Group totals, then before and after sums and counts |
+| neighbors | root, label, optional incoming | Sorted single-hop IDs, then added and removed IDs |
+| vectors | kind, field, vector, optional ids, limit and min_cosine | Exact cosine hits, then changed IDs, current hits and cosine count |
+
+SQL modes accept positional arguments. Search and watch budgets default to
+1,000,000 examinations, 10,000 buffered rows and 64 MiB of logical data.
+Set `max_examined`, `max_buffered_rows` and `max_bytes` on the request.
+A tiny visible window can still need many candidates. See [watch costs](../docs/WATCH.md).
+The vector seed uses direct ID probes when restricted. A poll can advance
+without a visible change. Invalid counts and budget errors preserve the
+cursor. If a single result cannot fit in the transfer limit, close the
+watch and reseed with a narrower query. Stale and foreign tokens return
+`VEIN_INVALID`.
+
+To resume a feed across reopen, save the last processed revision alongside
+the database identity. Call `changes(after, count)` and advance only after
+processing the entire change. An empty page means the feed is caught up.
+When retention overtakes a saved position the call returns `VEIN_CONFLICT`.
+Reseed from current state and save its revision. Watch tokens are process
+local and cannot be resumed after close. Retaining a newer floor can
+permanently remove older history and may conflict with pinned references.

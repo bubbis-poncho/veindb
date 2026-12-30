@@ -116,6 +116,38 @@ public:
     std::string query(std::string_view sql, std::string_view args="[]") { return read(VEIN_QUERY,0,sql,args); }
     void cursor(std::string_view sql, std::string_view args="[]") { call(VEIN_CURSOR,0,sql,args); }
     std::string next(uint64_t count) { return read(VEIN_NEXT,count); }
+    // Workflow replies are JSON. A watch token belongs to this writer.
+    std::string head() { return read(VEIN_HEAD,0); }
+    std::string name_snapshot(std::string_view name) { return read(VEIN_NAME_SNAPSHOT,0,name); }
+    std::string branch(std::string_view name, std::string_view from) {
+        return read(VEIN_BRANCH,0,name,from);
+    }
+    std::string edit_branch(std::string_view name, std::string_view delta, bool cascade=false) {
+        return read(VEIN_EDIT_BRANCH,cascade,name,delta);
+    }
+    std::string diff(std::string_view name) { return read(VEIN_DIFF,0,name); }
+    std::string compare(std::string_view name) { return read(VEIN_COMPARE,0,name); }
+    std::string merge(std::string_view name) { return read(VEIN_MERGE,0,name); }
+    std::string discard(std::string_view name) { return read(VEIN_DISCARD,0,name); }
+    std::string hybrid(std::string_view request, std::string_view values) {
+        return read(VEIN_HYBRID,0,request,values);
+    }
+    std::string changes(uint64_t after, uint64_t count) {
+        return read(VEIN_CHANGES,after,std::to_string(count));
+    }
+    std::string watch(std::string_view request, std::string_view args="[]") {
+        return read(VEIN_WATCH,0,request,args);
+    }
+    std::string poll(uint64_t token, uint64_t count) {
+        return read(VEIN_POLL,token,std::to_string(count));
+    }
+    std::string unwatch(uint64_t token) { return read(VEIN_UNWATCH,token); }
+    std::string remember(std::string_view memory) { return read(VEIN_REMEMBER,0,memory); }
+    std::string recall(std::string_view query) { return read(VEIN_RECALL,0,query); }
+    std::string retain_from(uint64_t revision) { return read(VEIN_RETAIN,revision); }
+    std::string as_of(uint64_t id, uint64_t revision) {
+        return read(VEIN_AS_OF,revision,std::to_string(id));
+    }
 };
 }
 #endif

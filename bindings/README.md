@@ -1,5 +1,9 @@
 # VeinDB embedded bindings
 
+Use the [session workflow guide](WORKFLOWS.md) for branch previews, hybrid SQL,
+temporal reads, live queries, change feeds and agent memory in all five
+languages. The [Linux Python wheel](python/README.md) bundles the shared library.
+
 ## ABI v1
 
 The [public header](vein.h) declares six versioned C symbols. These calls use the native Blood database in the application process. Each call opens a database owner, executes one operation and closes it. This keeps ownership unambiguous in languages with different memory management. It also incurs the cost of opening the store on every call. There are no persistent handles, cursors, or multi-call transaction sessions in v1.

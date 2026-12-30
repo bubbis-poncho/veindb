@@ -1,0 +1,153 @@
+"""Cross-language contract plus Python lifecycle, error and isolation checks."""
+from contextlib import contextmanager, ExitStack
+from pathlib import Path
+import math
+import sys
+import tempfile
+
+from vein import Error, Store
+from workflow_fixtures import fixtures as f, vertex
+
+
+@contextmanager
+def status(expected):
+    try:
+        yield
+    except Error as exc:
+        assert exc.status == expected, exc
+    else:
+        raise AssertionError(f"expected VeinDB status {expected}")
+
+
+def propose(db):
+    db.branch("draft", "base")
+    db.edit_branch("draft", **f["edit"]["batch"])
+    assert db.diff("draft")["batch"]["vertices"][0]["id"] == 102
+    assert db.compare("draft")["conflicts"] == []
+
+
+def search(db, **settings):
+    return db.hybrid(values=f["values"], **{**f["hybrid"], **settings})
+
+
+def exercise(store, other):
+    store.create()
+    store.batch(**f["seed"])
+    other.create()
+    with store.connect() as db:
+        assert db.head() == {"revision": 2, "floor": 1}
+        db.name_snapshot("base")
+        propose(db)
+        with status(-12):
+            search(db, branch="", max_bytes=1)
+        assert search(db, branch="")["rows"] == []
+        assert search(db, branch="")["cached"]
+        assert search(db)["rows"] == [[102, "corrected", 1.0]]
+        assert search(db)["cached"]
+        with status(-1):
+            db.hybrid(values={**f["values"], "bogus": 1}, **f["hybrid"])
+        assert db.hybrid(values={**f["values"], "threshold": 0}, **{
+            **f["hybrid"], "sql": f["hybrid"]["sql"].replace("0.5", "$threshold")
+        })["rows"] == [[102, "corrected", 1.0]]
+        with status(-12):
+            search(db, max_examined=1)
+        db.edit_branch("draft", deleted=[102])
+        cleared = search(db)
+        assert not cleared["cached"] and cleared["rows"] == []
+        db.discard("draft")
+        assert db.head()["revision"] == 2
+        propose(db)
+    with store.connect() as db, ExitStack() as stack:
+        weighted = search(db, text_weight=0.5)
+        score = weighted["rows"][0][2]
+        assert 0.5 < score < 1 and weighted["revision"] == 2
+        report = search(db, sql="EXPLAIN ANALYZE " + f["hybrid"]["sql"])
+        assert dict(zip(report["columns"], report["rows"][0]))["returned"] == 1
+        ranked = stack.enter_context(db.watch(**f["ranked"]))
+        assert ranked.initial == [{"id": 101, "row": ["original"]}]
+        with other.connect() as foreign, foreign.watch(**f["ranked"]):
+            with status(-1):
+                foreign._call(31, ranked.token, b"1")
+        with db.snapshot() as snap, status(-13):
+            snap.head()
+        with db.optimistic(), status(-13):
+            db.merge("draft")
+        db.begin()
+        with status(-13):
+            db.merge("draft")
+        db.rollback()
+        with status(-12):
+            db.watch(**f["ranked"], max_bytes=1)
+        vectors = stack.enter_context(db.watch("vectors", kind="Note", field="vec",
+                                               vector=[1, 0], limit=1))
+        rows = stack.enter_context(db.watch("rows", sql="SELECT name FROM Note WHERE stamp >= ?", args=[2]))
+        graph = stack.enter_context(db.watch("neighbors", root=90, label="PartOf", incoming=True))
+        groups = stack.enter_context(db.watch("groups", sql="SUBSCRIBE SELECT category, SUM(stamp) "
+                                              "FROM Note GROUP BY category"))
+        assert rows.initial == [] and graph.initial == [91]
+        assert groups.initial[0]["total"]["sum"] == 1
+        assert vectors.initial[0]["id"] == 101
+        assert db.merge("draft") == 3
+        assert math.isclose(search(db, branch="", text_weight=0.5)["rows"][0][2], score)
+        assert db.as_of(101, 2)["name"] == "original"
+        temporal = "SELECT id FROM Note ORDER BY id VALID AT ? AS OF REVISION ?"
+        assert db.query(temporal, [2, 2])["rows"] == [[101]]
+        assert db.query(temporal, [2, 3])["rows"] == [[101], [102]]
+        assert db.query(temporal, [10, 3])["rows"] == []
+        with status(-1):
+            ranked.poll(0)
+        assert ranked.revision == 2
+        delta = ranked.poll(1)["delta"]
+        assert [d["id"] for d in delta] == [101, 102]
+        assert delta[1]["new_rank"] == 0 and delta[0]["new_rank"] is None
+        assert rows.poll()["delta"] == [{"id": 102, "before": None, "after": ["corrected"]}]
+        assert graph.poll()["delta"] == {"added": [92], "removed": [91]}
+        assert groups.poll()["delta"][0]["after"] == {"sum": 3, "count": 2}
+        vector_page = vectors.poll()
+        assert vector_page["hits"][0]["id"] == 102 and vector_page["cosines"] == 1
+        assert ranked.poll()["delta"] == []
+        ranked.close()
+        with status(-1):
+            ranked.poll()
+        assert db.remember(**f["memory"]) == 4
+        assert db.recall(**f["recall"])["hits"][0]["source"] == "atlas"
+        assert vectors.poll()["cosines"] == 0
+        with status(-12):
+            db.watch("groups", sql="SUBSCRIBE SELECT category, SUM(stamp) FROM Note GROUP BY category",
+                     max_buffered_rows=1)
+        assert db.changes(2, 1)[0]["batch"]["vertices"][0]["name"] == "corrected"
+        old = rows.token
+    with store.connect() as db:
+        with status(-1):
+            db._call(31, old, b"1")
+        assert [event["revision"] for event in db.changes(3)] == [4]
+        db.branch("reject", "base")
+        db.edit_branch("reject", vertices=[vertex(101, "draft", 3, [0, 1], 91)])
+        db.begin()
+        db.stage(vertices=[vertex(101, "main", 4, [1, 0], 91)])
+        db.commit()
+        assert db.compare("reject")["conflicts"]
+        with status(-13):
+            db.merge("reject")
+        assert db.diff("reject")["batch"]["vertices"][0]["name"] == "draft"
+        assert db.get(101)["name"] == "main"
+        db.discard("reject")
+        db.discard("base")
+        db.retain_from(5)
+        with status(-13):
+            db.changes(3)
+        with db.watch(**f["ranked"]) as fresh:
+            assert fresh.revision == 5 and fresh.initial[0]["id"] == 101
+        watches = [db.watch(**f["ranked"]) for _ in range(64)]
+        with status(-12):
+            db.watch(**f["ranked"])
+        for w in watches:
+            w.close()
+    with status(-1):
+        db.head()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as work:
+        exercise(Store(sys.argv[1], Path(work) / "notes"), Store(sys.argv[1], Path(work) / "other"))
+    print("Branch search, conflict, retention, memory and five live modes passed")

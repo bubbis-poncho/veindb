@@ -1,0 +1,171 @@
+namespace vein_abi
+
+// Operations 20+ share the writer's COPY protocol, including scalar replies.
+// Raw names use input, complex values use JSON. No implicit retries on writes.
+priv fn workflow(mut db: vein.Database, mut state: WriterState, op: u64) -> i64
+    needs { Bridge, std.sys.Fs } fails { vein.Error, kv.Error } {
+    let arg = Bridge.arg()
+    let data = incoming(0)
+    if op >= 30 && op <= 32 { return live_call(mut db, mut state, op, arg, data)? }
+    let answer = workflow_json(mut db, mut state.search, op, arg, data, incoming(1))?
+    if answer.len() > 134217728 { fail vein.Error.TooLarge }
+    let _ = Bridge.reply(answer.len().to_i64(), answer)
+    0
+}
+
+priv fn workflow_json(mut db: vein.Database, mut cache: SessionSearch, op: u64, arg: u64, input: [u8], args: [u8]) -> str
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let name = text(input)?
+    if op == 20 {
+        return "{\"revision\":${db.revision()?},\"floor\":${db.history_start()?}}"
+    }
+    if op == 21 { db.name_snapshot(name)? }
+    else if op == 22 { db.branch(name, text(args)?)? }
+    else if op == 23 {
+        if arg > 1 { fail vein.Error.InvalidRecord }
+        let edit = std.json.decode<vein.BranchDelta>(text(args)?) catch { _ => fail vein.Error.InvalidRecord }
+        db.revise_branch(name, edit, if arg == 1 { .Cascade } else { .Restrict })?
+    }
+    else if op == 24 { return std.json.encode(db.branch_delta(name)?) }
+    else if op == 25 { return std.json.encode(db.compare_main(name)?) }
+    else if op == 26 { db.merge(name)? }
+    else if op == 27 { db.drop_reference(name)? }
+    else if op == 28 { return hybrid_call(mut db, mut cache, name, args)? }
+    else if op == 29 {
+        let n = page_size(input)?
+        // Encode one complete revision at a time. Never split a commit,
+        // silently truncate it, or materialize 1024 large events together.
+        let out = "["
+        let after = arg
+        for i in 0..n {
+            let events = db.changes(after, 1)?
+            if events.is_empty() { break }
+            let event = std.json.encode(events[0])
+            if out.len() + event.len() + 2 > 134217728 { fail vein.Error.TooLarge }
+            if i > 0 { out.push(",") }
+            out.push(event)
+            after = events[0].revision
+        }
+        out.push("]")
+        return out
+    }
+    else if op == 33 || op == 34 { return memory_call(mut db, op == 33, input)? }
+    else if op == 35 { db.retain_from(arg)? }
+    else if op == 36 {
+        let .Some(v) = db.vertex_as_of(decimal_id(name)?, arg)? else { fail kv.Error.NotFound }
+        return std.json.encode(v)
+    }
+    else { fail vein.Error.InvalidRecord }
+    std.json.encode(db.revision()?)
+}
+
+priv fn decimal_id(value: str) -> u64 fails { vein.Error } {
+    std.num.parse_u64(value) catch { _ => fail vein.Error.InvalidRecord }
+}
+
+priv fn page_size(data: [u8]) -> u64 fails { vein.Error } {
+    let n = decimal_id(text(data)?)?
+    if n == 0 || n > 1024 { fail vein.Error.InvalidLimit }
+    n
+}
+
+priv fn cell_json(cell: vein.SqlValue) -> str {
+    match cell {
+        .Null => "null"
+        .Param => "null"
+        .Bool(v) => std.json.encode(v)
+        .UInt(v) => std.json.encode(v)
+        .Int(v) => std.json.encode(v)
+        .Text(v) => std.json.encode(v)
+    }
+}
+
+@derive(std.Json)
+priv struct HybridRequest {
+    sql: str,
+    options: vein.SearchOptions,
+    label: str,
+    branch: str = "",
+    outgoing: bool = false,
+    text_weight: f64 = 0.5,
+    max_examined: u64 = 1000000,
+    max_buffered_rows: u64 = 10000,
+    max_bytes: u64 = 67108864,
+}
+
+priv fn hybrid_value(v: std.json.Cursor) -> vein.HybridValue fails { vein.Error } {
+    if (try v.as_null()).is_ok() { return .Scalar(.Null) }
+    if (try v.as_bool()) is .Ok(b) { return .Scalar(.Bool(b)) }
+    if (try v.as_u64()) is .Ok(n) { return .Scalar(.UInt(n)) }
+    if (try v.as_i64()) is .Ok(i) { return .Scalar(.Int(i)) }
+    if (try v.as_str()) is .Ok(s) { return .Scalar(.Text(s)) }
+    if (try v.as_f64()) is .Ok(x) { return .Score(x) }
+    let raw = v.raw() catch { _ => fail vein.Error.InvalidRecord }
+    let vector = std.json.decode<Vec<f64>>(text(raw)?) catch { _ => fail vein.Error.InvalidRecord }
+    .Vector(vector)
+}
+
+// A session is already bound to one database. Separate caches ensure that
+// the pinned branch view cannot replace or satisfy a main query.
+priv struct SessionSearch {
+    main: Vec<vein.SearchIndex> = [],
+    options: Option<vein.SearchOptions> = .None,
+    budget: u64 = 0,
+    branch: vein.BranchSearchCache = vein.BranchSearchCache.new(67108864),
+}
+
+priv fn hybrid_call(mut db: vein.Database, mut cache: SessionSearch, input: str, values: [u8]) -> str
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let r = std.json.decode<HybridRequest>(input) catch { _ => fail vein.Error.InvalidRecord }
+    let stmt = vein.HybridSql.prepare(r.sql)?
+    let a = vein.HybridArgs { values: Map.new(), label: r.label.clone(),
+        direction: if r.outgoing { .Out } else { .In }, text_weight: r.text_weight }
+    let root = std.json.Cursor.new(values)
+    loop {
+        let next = root.next_field() catch { _ => fail vein.Error.InvalidRecord }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail vein.Error.InvalidRecord }
+        if a.values.contains(key) { fail vein.Error.InvalidRecord }
+        a.values.insert(move key, hybrid_value(field.value)?)
+    }
+    if !root.at_end() { fail vein.Error.InvalidRecord }
+    let budget = vein.QueryBudget { max_examined: r.max_examined, max_buffered_rows: r.max_buffered_rows,
+        max_bytes: r.max_bytes }
+    let cached = false
+    let result = if r.branch.is_empty() {
+        let head = db.revision()?
+        if cache.main.is_empty() || cache.main[0].revision() != head ||
+            cache.options != .Some(r.options.clone()) || cache.budget != budget.max_bytes {
+            cache.main.clear()
+            let index = db.search_index_bounded(r.options, budget)?
+            cache.main.push(move index)
+            cache.options = .Some(r.options.clone())
+            cache.budget = budget.max_bytes
+        } else { cached = true }
+        db.hybrid_sql(cache.main[0], stmt, a, budget)?
+    } else {
+        let hits = cache.branch.stats().hits
+        let result = db.cached_branch_hybrid_sql(mut cache.branch, r.branch, r.options, stmt, a, budget)?
+        cached = cache.branch.stats().hits > hits
+        result
+    }
+    let out = "{\"cached\":${std.json.encode(cached)},\"revision\":${result.revision},\"candidates\":${result.candidates},\"start\":"
+    out.push(std.json.encode(std.text.show(result.start)))
+    out.push(",\"columns\":${std.json.encode(result.columns)},\"rows\":[")
+    for i in 0..result.rows.len() {
+        if i > 0 { out.push(",") }
+        out.push("[")
+        for j in 0..result.rows[i].len() {
+            if j > 0 { out.push(",") }
+            match result.rows[i][j] {
+                .Scalar(v) => out.push(cell_json(v))
+                .Score(x) => out.push(std.json.encode(x))
+                .Vector(_) => fail vein.Error.Corrupt
+            }
+        }
+        out.push("]")
+        if out.len() > 134217728 { fail vein.Error.TooLarge }
+    }
+    out.push("]}")
+    out
+}

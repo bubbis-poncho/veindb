@@ -1,0 +1,172 @@
+namespace vein_abi
+
+// One populated slot per handle. Keep the actual materialization in place
+// across polls. Copying a full heap or map would defeat incremental updates.
+priv struct Live {
+    token: u64,
+    rows: Vec<vein.RowWatch> = [],
+    ranked: Vec<vein.RankedWatch> = [],
+    neighbors: Vec<vein.NeighborWatch> = [],
+    vectors: Vec<vein.VectorWatch> = [],
+    groups: Vec<vein.Subscription> = [],
+    pending: str = "",
+}
+
+@derive(std.Json)
+priv struct WatchRequest {
+    mode: str,
+    sql: str = "",
+    root: u64 = 0,
+    label: str = "",
+    incoming: bool = false,
+    kind: str = "",
+    field: str = "",
+    vector: Vec<f64> = [],
+    ids: Option<Vec<u64>> = .None,
+    limit: u64 = 10,
+    min_cosine: f64 = -1.0,
+    max_examined: u64 = 1000000,
+    max_buffered_rows: u64 = 10000,
+    max_bytes: u64 = 67108864,
+}
+
+priv fn row_json(row: Option<Vec<vein.SqlValue>>) -> str {
+    let .Some(cells) = row else { return "null" }
+    let out = "["
+    for i in 0..cells.len() {
+        if i > 0 { out.push(",") }
+        out.push(cell_json(cells[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn seed_live(mut db: vein.Database, mut w: Live, data: [u8]) -> str
+    needs { Bridge, std.sys.Fs } fails { vein.Error, kv.Error } {
+    let r = std.json.decode<WatchRequest>(text(data)?) catch { _ => fail vein.Error.InvalidRecord }
+    let budget = vein.QueryBudget { max_buffered_rows: r.max_buffered_rows,
+        max_examined: r.max_examined, max_bytes: r.max_bytes }
+    let out = "{\"token\":${w.token},\"revision\":${db.revision()?},\"initial\":"
+    if r.mode == "neighbors" {
+        let n = db.watch_neighbors(r.root, r.label, if r.incoming { .In } else { .Out }, budget)?
+        let ids = n.ids().to_vec()
+        ids.sort()
+        out.push(std.json.encode(ids))
+        w.neighbors.push(move n)
+    } else if r.mode == "vectors" {
+        let options = vein.SearchOptions { kind: r.kind.clone(), vector_field: r.field.clone(),
+            dimensions: r.vector.len() }
+        let v = db.watch_vector_field(options, vein.SearchQuery { vector: r.vector.clone(), limit: r.limit,
+            ids: r.ids.clone(), min_cosine: r.min_cosine }, budget)?
+        out.push(std.json.encode(v.hits().to_vec()))
+        w.vectors.push(move v)
+    } else {
+        let args = if Bridge.size(1) == 0 { [] } else { parameters(incoming(1))? }
+        out.push("[")
+        if r.mode == "groups" {
+            let g = db.subscribe_budget(r.sql, args, budget)?
+            let keys = g.keys().to_vec()
+            keys.sort()
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                out.push("{\"key\":${std.json.encode(keys[i])},\"total\":${std.json.encode(g.total(keys[i]))}}")
+            }
+            w.groups.push(move g)
+        } else {
+            let query = vein.Query.prepare(r.sql)?.bind(args)?
+            if r.mode == "ranked" {
+                let ranked = db.watch_ranked(query, budget)?
+                for i in 0..ranked.ids().len() {
+                    let id = ranked.ids()[i]
+                    if i > 0 { out.push(",") }
+                    out.push("{\"id\":$id,\"row\":${row_json(ranked.row(id))}}")
+                }
+                w.ranked.push(move ranked)
+            } else if r.mode == "rows" {
+                let rows = db.watch(query, budget)?
+                let ids = rows.ids().to_vec()
+                ids.sort()
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    if i > 0 { out.push(",") }
+                    out.push("{\"id\":$id,\"row\":${row_json(rows.row(id))}}")
+                }
+                w.rows.push(move rows)
+            } else { fail vein.Error.InvalidRecord }
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn live_page(mut db: vein.Database, mut w: Live, count: u64) -> str
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    if !w.neighbors.is_empty() {
+        let delta = db.poll_neighbors(mut w.neighbors[0], count)?
+        return "{\"revision\":${w.neighbors[0].revision()},\"delta\":${std.json.encode(delta)}}"
+    }
+    if !w.vectors.is_empty() {
+        let delta = db.poll_vectors(mut w.vectors[0], count)?
+        let hits = w.vectors[0].hits().to_vec()
+        return "{\"revision\":${w.vectors[0].revision()},\"delta\":${std.json.encode(delta.changed)},\"cosines\":${delta.cosines},\"hits\":${std.json.encode(hits)}}"
+    }
+    if !w.groups.is_empty() {
+        let delta = db.poll(mut w.groups[0], count)?
+        return "{\"revision\":${w.groups[0].revision()},\"delta\":${std.json.encode(delta)}}"
+    }
+    let out = "{\"delta\":["
+    let revision: u64 = 0
+    if !w.ranked.is_empty() {
+        let delta = db.poll_ranked(mut w.ranked[0], count)?
+        revision = w.ranked[0].revision()
+        for i in 0..delta.len() {
+            if i > 0 { out.push(",") }
+            let d: view vein.RankedDifference = delta[i]
+            out.push("{\"id\":${d.id},\"before\":${row_json(d.before)},\"after\":${row_json(d.after)},")
+            out.push("\"old_rank\":${std.json.encode(d.old_rank)},\"new_rank\":${std.json.encode(d.new_rank)}}")
+        }
+    } else {
+        let delta = db.poll_rows(mut w.rows[0], count)?
+        revision = w.rows[0].revision()
+        for i in 0..delta.len() {
+            if i > 0 { out.push(",") }
+            let d: view vein.RowDifference = delta[i]
+            out.push("{\"id\":${d.id},\"before\":${row_json(d.before)},\"after\":${row_json(d.after)}}")
+        }
+    }
+    out.push("],\"revision\":$revision}")
+    out
+}
+
+priv fn live_call(mut db: vein.Database, mut state: WriterState, op: u64, token: u64, data: [u8])
+    -> i64 needs { Bridge, std.sys.Fs } fails { vein.Error, kv.Error } {
+    if op == 30 {
+        if state.watches.len() >= 64 { fail vein.Error.TooLarge }
+        let live = Live { token: std.sync.next_unique_id() }
+        let answer = seed_live(mut db, mut live, data)?
+        if Bridge.reply(answer.len().to_i64(), answer) == 1 { state.watches.push(move live) }
+        return 0
+    }
+    for i in 0..state.watches.len() {
+        if state.watches[i].token != token { continue }
+        if op == 32 {
+            let _ = state.watches.swap_remove(i) catch { _ => fail vein.Error.Corrupt }
+            let _ = Bridge.reply(4, b"true")
+            return 0
+        }
+        let n = page_size(data)?
+        // Keep a page if C cannot allocate its copy. Retry delivery before
+        // asking the engine for more revisions.
+        if state.watches[i].pending.is_empty() {
+            let page = live_page(mut db, mut state.watches[i], n)?
+            state.watches[i].pending = move page
+        }
+        let size = state.watches[i].pending.len()
+        if Bridge.reply(size.to_i64(), state.watches[i].pending) == 1 {
+            state.watches[i].pending = ""
+        }
+        return 0
+    }
+    fail vein.Error.InvalidRecord
+}

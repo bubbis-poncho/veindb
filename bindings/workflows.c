@@ -1,0 +1,68 @@
+#include "vein.h"
+#include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define INPUT(x) (const uint8_t *)(x), strlen(x)
+static void fixture(const char *name, char *out, size_t size) {
+    char path[4096];
+    int n = snprintf(path, sizeof path, "%s/%s.json", getenv("VEIN_FIXTURES"), name);
+    assert(n > 0 && n < (int)sizeof path);
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    size_t bytes = fread(out, 1, size, f);
+    assert(bytes > 0 && bytes < size && feof(f));
+    out[bytes] = 0;
+    fclose(f);
+}
+
+// Always exercise the size/COPY sequence, including for mutating requests.
+static const char *request(uint64_t h, uint64_t op, uint64_t arg,
+                           const char *input, const char *args) {
+    static uint8_t result[8192];
+    int64_t n = vein_v2_call(h, op, arg, INPUT(input), INPUT(args), NULL, 0);
+    assert(n > 0 && (size_t)n < sizeof result);
+    assert(vein_v2_call(h, VEIN_COPY, 0, NULL, 0, NULL, 0, result, sizeof result) == n);
+    result[n] = 0;
+    return (const char *)result;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2 && getenv("VEIN_FIXTURES"));
+    char a[4096], b[4096];
+    fixture("seed", a, sizeof a);
+    assert(vein_v1_create(INPUT(argv[1])) == VEIN_OK);
+    assert(vein_v1_batch(INPUT(argv[1]), INPUT(a)) == VEIN_OK);
+    int64_t h = vein_v2_open(INPUT(argv[1]));
+    assert(h > 0);
+    assert(!strcmp(request(h, VEIN_NAME_SNAPSHOT, 0, "base", ""), "2"));
+    assert(!strcmp(request(h, VEIN_BRANCH, 0, "draft", "base"), "2"));
+    fixture("edit", a, sizeof a);
+    assert(!strcmp(request(h, VEIN_EDIT_BRANCH, 0, "draft", a), "2"));
+    assert(strstr(request(h, VEIN_DIFF, 0, "draft", ""), "corrected"));
+    fixture("hybrid", a, sizeof a);
+    fixture("values", b, sizeof b);
+    const char *row = strstr(request(h, VEIN_HYBRID, 0, a, b), "[[102,\"corrected\",");
+    double score;
+    assert(row && sscanf(row, "[[102,\"corrected\",%lf", &score) == 1);
+    assert(score > 0.999999999 && score < 1.000000001);
+    fixture("ranked", a, sizeof a);
+    const char *seed = request(h, VEIN_WATCH, 0, a, "[]");
+    uint64_t token;
+    assert(strstr(seed, "original") && sscanf(seed, "{\"token\":%" SCNu64, &token) == 1);
+    assert(!strcmp(request(h, VEIN_MERGE, 0, "draft", ""), "3"));
+    assert(strstr(request(h, VEIN_POLL, token, "1", ""), "corrected"));
+    assert(!strcmp(request(h, VEIN_UNWATCH, token, "", ""), "true"));
+    assert(vein_v2_call(h, VEIN_POLL, token, INPUT("1"), NULL, 0, NULL, 0) == VEIN_INVALID);
+    assert(strstr(request(h, VEIN_CHANGES, 2, "1", ""), "corrected"));
+    assert(strstr(request(h, VEIN_AS_OF, 2, "101", ""), "original"));
+    fixture("memory", a, sizeof a);
+    assert(!strcmp(request(h, VEIN_REMEMBER, 0, a, ""), "4"));
+    fixture("recall", a, sizeof a);
+    assert(strstr(request(h, VEIN_RECALL, 0, a, ""), "atlas"));
+    assert(vein_v2_call(h, VEIN_CLOSE, 0, NULL, 0, NULL, 0, NULL, 0) == 1);
+    puts("C workflow checks passed");
+    return 0;
+}
