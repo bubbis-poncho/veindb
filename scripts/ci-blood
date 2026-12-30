@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Run in distinct CI steps. Experimental jobs set BLOOD_PKG_CACHE for the
+# next step, so the historical fetch populates the cache used by the builds.
+set -euo pipefail
+
+case "$1" in
+  candidate)
+    version=0.0.28
+    digest=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+    compiler="$PWD/.blood/compiler" ;;
+  baseline)
+    version=0.0.27
+    digest=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+    compiler="$PWD/.blood/compiler-027" ;;
+  *) exit 2 ;;
+esac
+archive="blood-$version-linux-x86_64.tar.gz"
+file=".blood/archives/$archive"
+mkdir -p .blood/archives "$compiler"
+if [[ ! -f "$file" ]]; then
+  curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$file"
+fi
+printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
+tar -xzf "$file" -C "$compiler"
+export PATH="$compiler:$PATH"
+
+if [[ "$1" == baseline ]]; then
+  # The historical scale, history and retention revisions share this lock.
+  echo "VEIN_BLOOD_027_DIR=$compiler" >> "$GITHUB_ENV"
+  base=$(mktemp -d)
+  trap 'rm -r -- "$base"' EXIT
+  git archive b265f6bf1df0625a38c64314d28eb4ce96ea13cb \
+    workspace.blood package.lock graph pilot profiles examples cabi | tar -xf - -C "$base"
+  cd "$base"
+else
+  echo "$compiler" >> "$GITHUB_PATH"
+fi
+blood --version | grep -F "blood $version "
+blood pkg fetch
+if [[ "$1" == candidate && "$GITHUB_REF" == refs/heads/ci/kv-* ]]; then
+  experiments/kv-boundary/ci
+fi
