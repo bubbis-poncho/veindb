@@ -161,6 +161,7 @@ def verify(groups, oracle):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('receipt', type=Path)
+    parser.add_argument('--matched', action='store_true', help='also require 5x speedup on the matched timing subset')
     parser.add_argument('--suite', choices=SUITES, default='gate',
                         help='gate requires cluster followed by overlap, diagnostics requires tune then stress')
     args = parser.parse_args()
@@ -177,6 +178,8 @@ def main():
         print('| ' + ' '.join(map(str, config)) + ' | {k} | {exact} | {ann} | {recall:.6%} | '
               '{exact_p95_ns} | {ann_p95_ns} | {speedup:.3f}× | {paired_speedup:.3f}× |'.format(**r))
     if args.suite == 'gate':
+        if args.matched and any(r['paired_speedup'] < 5 for _,r in rows if r['k']<=10):
+            raise SystemExit('Matched raw ANN gate failed')
         if not passed:
             raise SystemExit('Raw ANN gate failed')
         print('\nBoth raw ANN fixtures qualified at k=5 and k=10.')
