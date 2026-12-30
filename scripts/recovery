@@ -218,12 +218,12 @@ def archive(pilot, root, kind, rows, write, case):
 
 def cut_at(i, labels):
     # The first interruption follows a persisted ACK. Later cases rotate through
-    # actual I/O boundaries, starting immediately after the first write.
+    # actual I/O boundaries, starting immediately before the first write.
     if not i:
         return None
     if i == 1:
         return len(labels) - 1
-    return 1 + (i - 1) % (len(labels) - 2)
+    return 1 + (i - 2) % (len(labels) - 2)
 
 
 def replay(path):

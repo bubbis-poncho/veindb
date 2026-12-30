@@ -162,9 +162,14 @@ priv fn recovery_observe(root: str, op: str, mapped: bool, rows: u64)
     let path = std.path.join(root, op)
     let start = std.perf.now_ns()
     let db = vein.Database.open_with(path, vein.DatabaseOptions { mapped }) catch {
-        vein.Error.MissingStore | vein.Error.WrongFormat => {
+        vein.Error.MissingStore => {
             if op != "copy" { fail Failure.WrongResult }
             std.sys.Stdio.write_out("absent\n")?
+            return
+        }
+        vein.Error.WrongFormat => {
+            if op != "copy" { fail Failure.WrongResult }
+            std.sys.Stdio.write_out("unpublished\n")?
             return
         }
         e => fail e
@@ -174,7 +179,12 @@ priv fn recovery_observe(root: str, op: str, mapped: bool, rows: u64)
         let elapsed = std.perf.now_ns() - start
         let head = db.revision()?
         let floor = db.history_start()?
+        let first = std.perf.now_ns()
+        if db.vertex(1)?.is_none() { fail Failure.WrongResult }
+        let query_ns = std.perf.now_ns() - first
+        let checking = std.perf.now_ns()
         let counts = db.verify()?
+        let verify_ns = std.perf.now_ns() - checking
         for rev in floor..=head {
             let at = db.as_of(rev)?
             if db.catalog_as_of(rev)? != at.catalog { fail Failure.WrongResult }
@@ -199,7 +209,7 @@ priv fn recovery_observe(root: str, op: str, mapped: bool, rows: u64)
             if db.branch_vertex("pending", 2)? != db.vertex(2)? { fail Failure.WrongResult }
         }
         std.sys.Fs.write(std.path.join(root, "export"), db.backup()?)?
-        std.sys.Stdio.write_out("$head $floor ${counts.vertices} ${counts.edges} $elapsed ")?
+        std.sys.Stdio.write_out("$head $floor ${counts.vertices} ${counts.edges} $elapsed $query_ns $verify_ns ")?
     }
     let closing = std.perf.now_ns()
     db.close()?

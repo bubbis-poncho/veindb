@@ -48,21 +48,32 @@ def packed(pilot, tmp, config):
 
 
 def replay_packed(record, rankings):
-    shape, _, _, probes, _, _, cap, _ = record['config']
+    shape, n, _, probes, _, _, cap, _ = record['config']
     require(len(record['samples']) == probes, 'incomplete packed trial')
     groups = defaultdict(list)
     rejected = False
+    beam = min(64 if shape == 'uniform-audit' else 32, cap)
     for i, sample in enumerate(record['samples']):
         ids, truth = sample['ids'], rankings[i][:5]
-        require(sample['probe'] == i and type(sample['ns']) is int and sample['ns'] > 0, 'bad packed observation')
-        require(len(ids) == len(set(ids)) == 5 and all(type(x) is int and 0 <= x < record['config'][1]
+        require(all(type(sample[k]) is int and sample[k] >= 0 for k in ('probe', 'ns', 'reranked',
+                'beam', 'expansions')) and sample['probe'] == i and sample['ns'] > 0, 'bad packed observation')
+        require(len(ids) == len(set(ids)) == 5 and all(type(x) is int and 0 <= x < n
                 for x in ids), 'invalid packed IDs')
         audit = shape == 'uniform-audit' and not rejected and i % 16 == 0
         fallback = sample['fallback']
         require(sample['audited'] is audit and type(fallback) is bool, 'unexpected audit state')
         require(fallback == rejected or (audit and fallback), 'unexpected fallback')
-        require(0 <= sample['beam'] <= cap and (sample['reranked'] > 0) == (not rejected),
-                'invalid packed rerank')
+        reranked = 0 if rejected else min(n, beam)
+        for _ in range(sample['expansions']):
+            require(audit and beam < cap, 'unexpected beam expansion')
+            beam = min(cap, 2 * beam)
+            reranked += min(n, beam)
+        require(sample['beam'] == (0 if rejected else min(n, beam)) and sample['reranked'] == reranked,
+                'invalid packed cost')
+        require(not fallback or beam == cap, 'fallback before exhausting beam budget')
+        ranks = {doc: rank for rank, doc in enumerate(rankings[i])}
+        order = [ranks.get(doc, 100) for doc in ids]
+        require(order == sorted(order), 'unordered packed result')
         if fallback or audit:
             require(ids == truth, 'packed exact or audited answer differs from oracle')
         rejected = fallback

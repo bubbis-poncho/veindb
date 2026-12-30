@@ -43,6 +43,7 @@ priv struct PackedProbe {
     pub ids: Vec<u64>,
     pub ns: u64,
     pub beam: u64,
+    pub expansions: u64,
     pub reranked: u64,
     pub audited: bool,
     pub fallback: bool,
@@ -104,7 +105,8 @@ pub fn quality(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
                 for hit in hits { ids.push(hit.id) }
                 let sample = PackedProbe {
                     probe: i, ids, ns: elapsed, beam: work.effective_ef,
-                    reranked: work.reranked, audited: work.audited, fallback: work.fallback == .Recall,
+                    expansions: work.expansions, reranked: work.reranked,
+                    audited: work.audited, fallback: work.fallback == .Recall,
                 }
                 std.sys.Stdio.write_out("${std.json.encode(sample)}\n")?
                 continue
