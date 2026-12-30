@@ -1,0 +1,58 @@
+namespace pilot
+
+// Count unchanged point values appearing in newly installed SSTs. Check
+// after each flush, so transient tables replaced inside a flush are excluded.
+priv fn cold_witnesses(path: str, mut seen: Set<str>, n: u64) -> u64
+    needs { std.sys.Fs } fails { kv.Error, std.sys.IoError, Failure } {
+    let rewritten: u64 = 0
+    for item in std.sys.Fs.list(path)? {
+        if !item.name.ends_with(".sst") || !seen.insert(item.name.clone()) { continue }
+        let table = kv.SstReader.open_pread(std.path.join(path, item.name), .Fast)?
+        {
+            errdefer table.close() catch { _ => () }
+            let scratch = std.bytes.Bytes.new()
+            let out = std.bytes.Bytes.new()
+            for j in 0..1024 {
+                let key = std.bytes.Bytes.new()
+                key.push_str("V")
+                key.push_u64_be(100 + (n - 100) * j / 1024)
+                let hit = table.get_into(key, std.u64.MAX, mut scratch, mut out)?
+                match hit {
+                    .Missing => ()
+                    .Put { seq: _ } => rewritten += 1
+                    _ => fail Failure.WrongResult
+                }
+            }
+        }
+        table.close()?
+    }
+    rewritten
+}
+
+pub fn cold_updates(path: str, n: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    if n < 2000 { fail Failure.Usage }
+    let db = vein.Database.open(path)?
+    {
+        errdefer db.close_quiet()
+        let seen: Set<str> = Set.new()
+        let before = std.perf.now_ns()
+        let initial = cold_witnesses(path, mut seen, n)?
+        if initial != 1024 { fail Failure.WrongResult }
+        scale_sample("initial",before,initial)?
+        for round in 0..128 {
+            let b = vein.Batch {}
+            for id in 0..100 { b.vertices.push(scale_note(id, n + round)) }
+            db.commit(b)?
+            db.flush()?
+            let start = std.perf.now_ns()
+            let count = cold_witnesses(path, mut seen, n)?
+            scale_sample("cold_rewrites",start,count)?
+        }
+        for j in 0..1024 {
+            let id = 100 + (n - 100) * j / 1024
+            if db.vertex(id)? != .Some(scale_note(id,id)) { fail Failure.WrongResult }
+        }
+    }
+    db.close()?
+}

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PILOT = ROOT / 'vein-pilot'
 
 
-def run(out, oracle, tmp, shape, n, dims, probes, m, construction, ef, seed):
+def run(out, oracle, tmp, shape, n, dims, probes, m, construction, ef, seed, pilot=PILOT):
     config = [shape, n, dims, probes, m, construction, ef, seed]
     with tempfile.TemporaryDirectory(dir=tmp) as store:
         expected = tmp / f'{shape}-{n}-{dims}-{probes}-{seed}'
@@ -26,7 +26,7 @@ def run(out, oracle, tmp, shape, n, dims, probes, m, construction, ef, seed):
         assert len(reference) == probes
         path = Path(store) / 'samples'
         with path.open('w') as samples:
-            sp.run([PILOT, 'quality', Path(store)/'db', *map(str, config)], check=True, stdout=samples)
+            sp.run([pilot, 'quality', Path(store)/'db', *map(str, config)], check=True, stdout=samples)
         timings = defaultdict(list)
         intersections = defaultdict(int)
         seen = set()
@@ -63,7 +63,9 @@ def run(out, oracle, tmp, shape, n, dims, probes, m, construction, ef, seed):
                 return sorted(values)[math.ceil(.95*len(values))-1]
             speed = p95(exact) / p95(raw)
             if k <= 10 and (recall < .99 or speed < 5): ok = False
-            row = dict(config=config,k=k,recall=recall,speedup=speed,exact_p95_ns=p95(exact),ann_p95_ns=p95(raw))
+            paired = raw[::max(1,probes//256)] if k != 100 else raw
+            row = dict(config=config,k=k,recall=recall,speedup=speed,exact_p95_ns=p95(exact),
+                       ann_p95_ns=p95(raw),paired_speedup=p95(exact)/p95(paired))
             print(json.dumps(row),flush=True)
             print(json.dumps(row),file=out,flush=True)
         return ok

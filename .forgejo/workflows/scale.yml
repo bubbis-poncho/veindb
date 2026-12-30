@@ -1,7 +1,7 @@
 name: VeinDB scale
 on:
   push:
-    branches: [ci/scale, ci/baseline, ci/quality, ci/stress, ci/storage, ci/100m, ci/pair1, ci/pair2, ci/pair3]
+    branches: [ci/scale, ci/baseline, ci/quality, ci/stress, ci/storage, ci/100m, ci/pair1, ci/pair2, ci/pair3, ci/stretch]
   workflow_dispatch:
 
 permissions:
@@ -50,6 +50,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/ci/stretch ]]; then
+            scripts/stretch scale.jsonl
+            exit 0
+          fi
           if [[ "$GITHUB_REF" == refs/heads/ci/pair* ]]; then
             scripts/paired scale.jsonl --pair "${GITHUB_REF: -1}"
             exit 0

@@ -24,7 +24,7 @@ def capture(*args, cwd=ROOT):
     return sp.check_output(args, cwd=cwd, text=True).strip()
 
 
-def build(path, rev):
+def build(path, rev, stretch=False):
     path.mkdir()
     with tempfile.TemporaryFile() as archive:
         sp.run(["git", "archive", rev, "workspace.blood", "package.lock", "graph", "pilot",
@@ -38,6 +38,14 @@ def build(path, rev):
         if source.count(direction) != 1:
             raise RuntimeError("expected one directional index")
         source = source.replace(direction, "")
+    if stretch:
+        source = source.replace('            "updates" =>', '            "cold" => cold_updates(path, n)?,\n            "updates" =>')
+        shutil.copyfile(ROOT / "pilot/cold.blood", path / "pilot/cold.blood")
+        quality = (ROOT / 'pilot/quality.blood').read_text()
+        if rev == 'b265f6bf1df0625a38c64314d28eb4ce96ea13cb':
+            # Run the identical generated points with the original fixed topology.
+            quality = '\n'.join(line for line in quality.splitlines() if 'hnsw: vein.HnswOptions' not in line)
+        (path / 'pilot/quality.blood').write_text(quality)
     (path / "pilot/scale.blood").write_text(source)
     # Host can only be provided by a main or a test. Keep unrelated pilot
     # subcommands out of the measured executable in both disposable trees.
@@ -47,6 +55,9 @@ pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     provide { std.sys.Host } { scale()? }
 }
 """)
+    if stretch:
+        main = path / 'pilot/main.blood'
+        main.write_text(main.read_text().replace('scale()?', 'let a = std.os.args(); if a[0] == "quality" { quality(a)? } else { scale()? }'))
     binary = path / "scale"
     sp.run(["blood", "--frozen", "build", "pilot.main", "--release", "-o", str(binary)],
            cwd=path, check=True)
