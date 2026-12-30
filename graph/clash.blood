@@ -1,0 +1,17 @@
+namespace vein
+
+/// The key behind an `Error.Duplicate`. `id` is the rejected row. `owner` is
+/// the stored row that holds the key, or None when both rows are in one batch
+/// or a migration found them.
+@derive(std.Eq, std.Show)
+pub enum Clash {
+    Index { name: str, id: u64, owner: Option<u64> },
+    Name { kind: str, name: str, id: u64, owner: Option<u64> },
+}
+
+/// Names the key after a commit, merge or migration failed with Duplicate.
+/// None for a record or edge listed twice in the input, and for branch edits.
+/// The next such call clears it.
+pub fn Database.last_clash(db: Database) -> Option<Clash> { db.clash.clone() }
+
+pub fn Transaction.last_clash(tx: Transaction) -> Option<Clash> { tx.db.last_clash() }

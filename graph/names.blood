@@ -23,20 +23,26 @@ pub fn Database.resolve(mut db: Database, kind: str, name: str) -> Option<u64>
 // First reserve all final names. A batch can swap two names without an
 // intermediate conflict. Only remove former names that nobody will own.
 priv fn stage_names(mut db: Database, mut batch: kv.WriteBatch, rows: Vec<Vertex>,
-    changed: Set<u64>, fresh: bool) needs { std.sys.Fs } fails { Error, kv.Error } {
+    gone: Vec<Vertex>, changed: Set<u64>, fresh: bool) needs { std.sys.Fs } fails { Error, kv.Error } {
     let reserved: Set<Vec<u8>> = Set.new()
     for v in rows {
         if v.name.is_empty() { continue }
         let key = name_key(v.kind, v.name)?
         if !fresh {
             if db.resolve(v.kind, v.name)? is .Some(owner) {
-                if !changed.contains(owner) { fail Error.Duplicate }
+                if !changed.contains(owner) {
+                    db.clash = .Some(.Name { kind: v.kind.clone(), name: v.name.clone(), id: v.id, owner: .Some(owner) })
+                    fail Error.Duplicate
+                }
             }
         }
         let value = std.bytes.Bytes.new()
         value.push_u64_be(v.id)
         batch.put(key, value)
-        if !reserved.insert(std.bytes.Bytes.into_vec(move key)) { fail Error.Duplicate }
+        if !reserved.insert(std.bytes.Bytes.into_vec(move key)) {
+            db.clash = .Some(.Name { kind: v.kind.clone(), name: v.name.clone(), id: v.id, owner: .None })
+            fail Error.Duplicate
+        }
     }
     if fresh { return }
     for v in rows {
@@ -49,6 +55,11 @@ priv fn stage_names(mut db: Database, mut batch: kv.WriteBatch, rows: Vec<Vertex
         if old.name.is_empty() { continue }
         let key = name_key(old.kind, old.name)?
         let bytes = std.bytes.Bytes.into_vec(move key)
+        if !reserved.contains(bytes) { batch.delete(bytes) }
+    }
+    for old in gone {
+        if old.name.is_empty() { continue }
+        let bytes = name_key(old.kind, old.name)?.into_vec()
         if !reserved.contains(bytes) { batch.delete(bytes) }
     }
 }

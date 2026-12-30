@@ -65,6 +65,7 @@ priv fn validate_branch_rows(h: Historical) fails { Error } {
 /// Passing a new candidate at that version replaces the pending migration.
 pub fn Database.revise_branch(mut db: Database, name: str, edit: BranchDelta, mode: Delete)
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.clash = .None
     let head = reference_header(mut db, name)?
     if !head.writable { fail Error.InvalidRecord }
     if edit.schema.is_none() && edit.deleted.is_empty() && head.schema.is_none() {
@@ -201,8 +202,8 @@ priv fn publish_branch(mut db: Database, mark: Reference)
     for e in patch.delta.unlinks { stage_edge(mut db, mut batch, mut touched, known, e, true)? }
     let _ = db.raw.scan_prefix_each(b"X", { k, _ => batch.delete(k) })?
     let _ = db.raw.scan_prefix_each(b"N", { k, _ => batch.delete(k) })?
-    stage_indexes(mut db, mut batch, main.catalog, rows, known, true)?
-    stage_names(mut db, mut batch, rows, known, true)?
+    stage_indexes(mut db, mut batch, main.catalog, rows, [], known, true)?
+    stage_names(mut db, mut batch, rows, [], known, true)?
     if patch.schema.is_some() { batch.put(b"C", std.json.encode(main.catalog)) }
     erase_reference(mut db, mut batch, patch.name)?
     record_change(mut db, mut batch, Change {

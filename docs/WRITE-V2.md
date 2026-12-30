@@ -18,6 +18,20 @@ The pinned KV writer maintains its logical append position independently of phys
 
 After a successful reservation, a transaction owner can retain one decoded schema with up to 16 KiB of serialized input. A commit reads the current catalog bytes and requires an exact match to reuse the decoded version. Larger catalogs take the ordinary decoding path. A read of an unnamed vertex can also save a second lookup when updating the name index. This hint records one ID and KV sequence. A committed change invalidates the hint. These two optimizations can survive log rotation and never change which synchronization operation is required.
 
+## Deletes in a commit
+
+```blood
+db.commit_with(vein.Batch {
+    vertices: [replacement], edges: [vein.Edge { src: 1, dst: 4, label: "Imports" }],
+}, [2, 3], .Cascade)?
+```
+
+`commit_with` publishes one revision or nothing. A deleted vertex gives up its name and unique keys, so another row in the same call can take them. `.Cascade` removes the incident edges in both directions. `.Restrict` fails with HasEdges if an incident edge would remain. Edges listed in `unlinks` do not count, which differs from `revise_branch`, where restriction is checked before the other edits.
+
+An unknown ID fails with MissingVertex, as does a new edge to a deleted ID. An ID that is listed twice, or both deleted and written, fails with InvalidRecord. With no IDs the call is an ordinary `commit`.
+
+The call makes one pass over all forward edge keys, however many IDs it deletes. The journal entry lists the removed edges and has the form of a branch merge with deletions, so read IDs through `event.deleted_ids()`. Archives that contain it use the B04 and D04 layouts described in [branches](BRANCHES.md#publish-and-recover).
+
 ## Shutdown and recovery
 
 Use a checked close. When closing a prepared handle with a nonempty memtable, V2 flushes to immutable storage and rotates the log to retire unused space. The cost belongs to shutdown. On abrupt termination, quiet error cleanup or an empty memtable the KV recovery scanner can see padding as a torn suffix, retain the suffix in a diagnostic file and truncate the original to the verified prefix. That may temporarily need additional disk space. Keep the diagnostic files for reconciliation. KV refuses interior gaps. Never treat a zero inside an otherwise populated log as permission to discard later writes.

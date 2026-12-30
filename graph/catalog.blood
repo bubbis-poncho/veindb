@@ -115,6 +115,7 @@ priv fn validate_columns(c: Catalog, v: Vertex) fails { Error } {
 /// indexes, catalog and change event in one stable batch.
 pub fn Database.migrate(mut db: Database, next: Catalog)
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.clash = .None
     let current = db.catalog()?
     if current.version == std.u64.MAX || next.version != current.version + 1 { fail Error.InvalidRecord }
     check_catalog(next)?
@@ -123,11 +124,13 @@ pub fn Database.migrate(mut db: Database, next: Catalog)
     let seen: Set<Vec<u8>> = Set.new()
     let totals: Map<str, Corpus> = Map.new()
     let fault: Option<Error> = .None
+    let clash: Option<Clash> = .None
     let _ = db.raw.scan_prefix_each_while(b"V", { k, data =>
-        let outcome = try rebuild_row(next, k, data, mut batch, mut seen, mut totals)
+        let outcome = try rebuild_row(next, k, data, mut batch, mut seen, mut totals, mut clash)
         if outcome is .Err(e) { fault = .Some(e) }
         fault.is_none()
     })?
+    db.clash = clash
     if fault is .Some(e) { fail e }
     stage_corpora(mut db, mut batch, next, totals, Map.new(), true)?
     batch.put(b"C", std.json.encode(next))
@@ -136,7 +139,7 @@ pub fn Database.migrate(mut db: Database, next: Catalog)
 }
 
 priv fn rebuild_row(c: Catalog, k: [u8], data: [u8], mut batch: kv.WriteBatch, mut seen: Set<Vec<u8>>,
-    mut totals: Map<str, Corpus>)
+    mut totals: Map<str, Corpus>, mut clash: Option<Clash>)
     fails { Error } {
     if k.len() != 9 { fail Error.Corrupt }
     let row = decode_vertex(data, std.bytes.load_u64_be(k, 1))?
@@ -144,7 +147,10 @@ priv fn rebuild_row(c: Catalog, k: [u8], data: [u8], mut batch: kv.WriteBatch, m
     for ix in c.indexes {
         for entry in index_entries(ix, row, mut totals)? {
             batch.put(entry.key, entry.value)
-            if ix.unique && !seen.insert(entry.key.clone()) { fail .Duplicate }
+            if ix.unique && !seen.insert(entry.key.clone()) {
+                clash = .Some(.Index { name: ix.name.clone(), id: row.id, owner: .None })
+                fail .Duplicate
+            }
         }
     }
 }

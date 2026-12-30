@@ -33,6 +33,7 @@ pub linear struct Database {
     priv unnamed_seq: u64 = 0,
     priv instance: u64 = std.sync.next_unique_id(),
     priv walk_cache: WalkCache = WalkCache {},
+    priv clash: Option<Clash> = .None,
 }
 
 pub fn Database.close(move db: Database) needs { std.sys.Fs } fails { kv.Error } {

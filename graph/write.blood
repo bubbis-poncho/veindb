@@ -50,28 +50,13 @@ pub fn Database.commit(mut db: Database, changes: Batch)
 
 priv fn publish(mut db: Database, changes: Batch, fresh: bool, c: Catalog, merged: str, saved: Archive)
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.clash = .None
     let batch = kv.WriteBatch.new()
     if fresh {
         check_catalog(c)?
         if c.version > 0 { batch.put(b"C", std.json.encode(c)) }
     }
-    let known: Set<u64> = Set.new()
-    let touched: Set<Vec<u8>> = Set.new()
-    for v in changes.vertices {
-        if !valid_vertex(v) {
-            fail Error.InvalidRecord
-        }
-        if !known.insert(v.id) { fail Error.Duplicate }
-        batch.put(vertex_key(v.id), encode_vertex(v)?)
-    }
-    stage_indexes(mut db, mut batch, c, changes.vertices, known, fresh)?
-    stage_names(mut db, mut batch, changes.vertices, known, fresh)?
-    for e in changes.edges {
-        stage_edge(mut db, mut batch, mut touched, known, e, false)?
-    }
-    for e in changes.unlinks {
-        stage_edge(mut db, mut batch, mut touched, known, e, true)?
-    }
+    stage_changes(mut db, mut batch, changes, [], c, fresh)?
     if !merged.is_empty() { erase_reference(mut db, mut batch, merged)? }
     if !saved.events.is_empty() {
         stage_archive(mut batch, saved)?
@@ -81,6 +66,31 @@ priv fn publish(mut db: Database, changes: Batch, fresh: bool, c: Catalog, merge
         if fresh { event.schema = .Some(c.clone()) }
         record_change(mut db, mut batch, move event)?
         publish_batch(mut db, batch)?
+    }
+}
+
+// Stage the final records, derived keys and links. Callers add the journal.
+priv fn stage_changes(mut db: Database, mut batch: kv.WriteBatch, changes: Batch, gone: Vec<Vertex>,
+    c: Catalog, fresh: bool) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let known: Set<u64> = Set.new()
+    let touched: Set<Vec<u8>> = Set.new()
+    for v in changes.vertices {
+        if !valid_vertex(v) {
+            fail Error.InvalidRecord
+        }
+        if !known.insert(v.id) { fail Error.Duplicate }
+        batch.put(vertex_key(v.id), encode_vertex(v)?)
+    }
+    // A deleted row releases its keys to the rest of the batch. It cannot pass
+    // as an endpoint below: branch_ids has refused edges that name it.
+    for v in gone { let _ = known.insert(v.id) }
+    stage_indexes(mut db, mut batch, c, changes.vertices, gone, known, fresh)?
+    stage_names(mut db, mut batch, changes.vertices, gone, known, fresh)?
+    for e in changes.edges {
+        stage_edge(mut db, mut batch, mut touched, known, e, false)?
+    }
+    for e in changes.unlinks {
+        stage_edge(mut db, mut batch, mut touched, known, e, true)?
     }
 }
 
@@ -154,4 +164,56 @@ pub fn Database.remove(mut db: Database, id: u64, mode: Delete)
     if fault is .Some(e) { fail e }
     record_change(mut db, mut batch, Change { removed: .Some(id) })?
     publish_batch(mut db, batch)?
+}
+
+/// Commit changes and vertex deletions as one revision. A deleted vertex gives
+/// up its name and unique keys to the other rows. An ID cannot be both deleted
+/// and written. Restrict fails while an incident edge would remain, so edges in
+/// `changes.unlinks` do not count. Cascade also removes the remaining edges.
+pub fn Database.commit_with(mut db: Database, changes: Batch, deletes: Vec<u64>, mode: Delete)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if deletes.is_empty() { return db.commit(changes)? }
+    db.clash = .None
+    let order = deletes.clone()
+    order.sort()
+    let ids = branch_ids(order, changes)?
+    let gone: Vec<Vertex> = []
+    for id in order {
+        let .Some(v) = db.vertex(id)? else { fail Error.MissingVertex }
+        gone.push(v)
+    }
+    let final = changes.clone()
+    stage_cascade(mut db, mut final, ids, mode)?
+    let catalog = db.catalog()?
+    let batch = kv.WriteBatch.new()
+    for id in order { batch.delete(vertex_key(id)) }
+    stage_changes(mut db, mut batch, final, gone, catalog, false)?
+    record_change(mut db, mut batch, Change { batch: final, merge_deletes: .Some(order) })?
+    publish_batch(mut db, batch)?
+}
+
+// The journal lists every edge that a deletion removes, as branch merges do.
+// One pass over the forward keys serves all deleted IDs.
+priv fn stage_cascade(mut db: Database, mut changes: Batch, ids: Set<u64>, mode: Delete)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let listed: Set<Vec<u8>> = Set.new()
+    for e in changes.unlinks { let _ = listed.insert(overlay_edge_key(e)?) }
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"O", { k, value =>
+        let size = k.len()
+        if size < 20 || std.bytes.load_u16_be(k, 1).to_u64() + 19 != size {
+            fault = .Some(.Corrupt)
+        } else if (ids.contains(std.bytes.load_u64_be(k, size - 16)) ||
+            ids.contains(std.bytes.load_u64_be(k, size - 8))) && !listed.contains(k.to_vec()) {
+            if mode == .Restrict { fault = .Some(.HasEdges) }
+            else {
+                match try decode_edge(k, value) {
+                    .Ok(e) => changes.unlinks.push(e)
+                    .Err(e) => { fault = .Some(e) }
+                }
+            }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
 }

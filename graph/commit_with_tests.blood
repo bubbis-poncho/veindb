@@ -1,0 +1,267 @@
+namespace vein
+
+// The refusal of a combined commit, or None once it is published.
+priv fn refusal(mut db: Database, changes: Batch, deletes: Vec<u64>, mode: Delete) -> Option<Error>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.commit_with(changes, deletes, mode) catch {
+        Error.Duplicate => return .Some(.Duplicate)
+        Error.HasEdges => return .Some(.HasEdges)
+        Error.MissingVertex => return .Some(.MissingVertex)
+        Error.InvalidRecord => return .Some(.InvalidRecord)
+        e => fail e
+    }
+    .None
+}
+
+test "deletes share one revision with writes and release their name and unique keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("with")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let schema = products()
+        schema.indexes.push(Index { name: "terms", kind: "Product", fields: ["sku"], full_text: true })
+        db.migrate(schema)?
+        let named_product = product(2,"b",15,true)
+        named_product.name = "second"
+        db.commit(Batch {
+            vertices: [product(1,"a",20,true), named_product, product(3,"c",10,true)],
+            edges: [imports(1,2), imports(2,3), imports(3,3)],
+        })?
+        let head = db.revision()?
+        let full = db.backup()?
+        let projected = db.dynamic_project("Imports", .Out)?
+        let watch = db.watch(Query.prepare("SELECT price FROM Product")?, QueryBudget {})?
+        let search = db.search_index(SearchOptions { kind: "Product", text_field: "sku" })?
+        let next = product(4,"b",50,true)
+        next.name = "second"
+        db.commit_with(Batch { vertices: [next.clone()], edges: [imports(1,4)] }, [3,2], .Cascade)?
+
+        assert db.revision()? == head + 1
+        assert db.verify()? == Counts { vertices: 2, edges: 1 }
+        assert scrub_all(mut db)? == db.verify()?
+        assert db.resolve("Product", "second")? == .Some(4)
+        assert db.index_range("sku", [r#""b""#], .None, .None, 2)?[0].id == 4
+        assert db.index_range("sku", [r#""c""#], .None, .None, 2)?.is_empty()
+        assert db.search_postings("terms", SearchQuery { text: "b" })?[0].id == 4
+        // The journal names the cascaded edges, and the past stays readable.
+        let events = db.changes(head, 2)?
+        assert events[0].deleted_ids() == [2,3] && events[0].batch.unlinks.len() == 3
+        assert db.vertex_as_of(3, head)?.is_some() && db.vertex_as_of(3, head + 1)?.is_none()
+        assert db.edge_as_of(2, "Imports", 3, head)?.is_some()
+        assert db.as_of(head)?.counts() == Counts { vertices: 3, edges: 3 }
+        // Incremental readers see one step.
+        let scratch = Scratch.new()
+        assert db.auto_walk(mut projected, mut scratch, [1], 2, 10, 1)?.result.rows[1].id == 4
+        assert db.poll_rows(mut watch, 1)?.len() == 3 && watch.row(4) == .Some([.UInt(50)])
+        assert db.refresh_search(mut search)?.removed == 2
+        // Full and differential archives reproduce the same bytes.
+        let image = db.backup()?
+        let copy = Database.restore(tmp.join("copy")?, image)?
+        defer copy.close_quiet()
+        assert copy.backup()? == image
+        let again = Database.restore_differential(tmp.join("again")?, full, db.differential(head)?)?
+        defer again.close_quiet()
+        assert again.backup()? == image
+        // The new revision can be folded into a checkpoint.
+        db.retain_from(head + 1)?
+        assert scrub_all(mut db)? == Counts { vertices: 2, edges: 1 }
+    }
+}
+
+test "restrict counts only the edges that would remain and a refusal changes nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("with")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a"), named(2,"b"), named(3,"c")], edges: [imports(1,2), imports(3,2)] })?
+        let before = db.backup()?
+        let one = Batch { unlinks: [imports(1,2)] }
+        assert refusal(mut db, one, [2], .Restrict)? == .Some(.HasEdges)
+        assert refusal(mut db, Batch {}, [9], .Cascade)? == .Some(.MissingVertex)
+        assert refusal(mut db, Batch {}, [2,2], .Cascade)? == .Some(.InvalidRecord)
+        assert refusal(mut db, Batch { vertices: [named(2,"z")] }, [2], .Cascade)? == .Some(.InvalidRecord)
+        assert refusal(mut db, Batch { edges: [imports(1,2)] }, [2], .Cascade)? == .Some(.MissingVertex)
+        assert refusal(mut db, Batch { vertices: [named(4,"a")] }, [2], .Cascade)? == .Some(.Duplicate)
+        assert db.last_clash() == .Some(.Name { kind: "File", name: "a", id: 4, owner: .Some(1) })
+        assert db.backup()? == before
+        db.commit_with(Batch { unlinks: [imports(1,2), imports(3,2)] }, [2], .Restrict)?
+        assert db.last_clash().is_none()
+        assert db.verify()? == Counts { vertices: 2, edges: 0 }
+        let head = db.revision()?
+        db.commit_with(Batch { vertices: [named(5,"b")] }, [], .Restrict)?
+        assert db.revision()? == head + 1
+        assert db.changes(head, 1)?[0].merge_deletes.is_none()
+    }
+}
+
+test "a duplicate names its index, the rejected row and the stored owner" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clash")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        defer db.close_quiet()
+        db.migrate(products())?
+        db.commit(Batch { vertices: [product(1,"a",20,true)] })?
+        assert db.last_clash().is_none()
+        assert refusal(mut db, Batch { vertices: [product(2,"a",9,true)] }, [], .Restrict)? == .Some(.Duplicate)
+        assert db.last_clash() == .Some(.Index { name: "sku", id: 2, owner: .Some(1) })
+        assert refusal(mut db, Batch { vertices: [product(2,"x",9,true), product(3,"x",9,true)] }, [], .Restrict)? == .Some(.Duplicate)
+        assert db.last_clash() == .Some(.Index { name: "sku", id: 3, owner: .None })
+        // The same ID twice is a mistake in the input, not a key conflict.
+        assert refusal(mut db, Batch { vertices: [product(2,"x",9,true), product(2,"y",9,true)] }, [], .Restrict)? == .Some(.Duplicate)
+        assert db.last_clash().is_none()
+        db.commit(Batch { vertices: [product(2,"b",20,true)] })?
+        let next = db.catalog()?
+        next.version += 1
+        next.indexes.push(Index { name: "by_price", kind: "Product", fields: ["price"], unique: true })
+        let refused: Option<()> = try db.migrate(next)
+        assert refused.is_none()
+        assert db.last_clash() == .Some(.Index { name: "by_price", id: 2, owner: .None })
+        assert db.catalog()?.version == 1
+    }
+}
+
+test "a transaction reports the key that its commit could not claim" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clash")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("g")?)?
+        let tx = db.begin()
+        defer tx.close_quiet()
+        tx.put_vertex(named(1,"a"))?
+        tx.commit()?
+        tx.put_vertex(named(2,"a"))?
+        let refused: Option<()> = try tx.commit()
+        assert refused.is_none()
+        assert tx.last_clash() == .Some(.Name { kind: "File", name: "a", id: 2, owner: .Some(1) })
+        tx.put_vertex(named(2,"b"))?
+        tx.commit()?
+        assert tx.last_clash().is_none()
+    }
+}
+
+// Compare each combined commit with the same steps taken one at a time.
+test "generated combined commits equal separate removals followed by a commit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("with")?
+        defer tmp.close_quiet()
+        let joined = Database.create(tmp.join("joined")?)?
+        defer joined.close_quiet()
+        let split = Database.create(tmp.join("split")?)?
+        defer split.close_quiet()
+        joined.migrate(products())?
+        split.migrate(products())?
+        let state: u64 = 7
+        for round in 0..60 {
+            let deletes: Vec<u64> = []
+            let changes = Batch {}
+            let live: Vec<u64> = []
+            for id in 0..12 {
+                state = (state * 1103515245 + 12345) % 2147483648
+                let roll = (state / 65536) % 4
+                let present = joined.vertex(id)?.is_some()
+                if roll == 0 && present { deletes.push(id) }
+                else if roll == 1 {
+                    // Reuse a small pool of keys so freed ones are claimed again.
+                    let row = product(id, "k${(id + round) % 12}", round.to_i64(), roll == 1)
+                    row.name = "n${(id + round) % 12}"
+                    changes.vertices.push(row)
+                    live.push(id)
+                } else if present { live.push(id) }
+            }
+            for i in 1..live.len() {
+                state = (state * 1103515245 + 12345) % 2147483648
+                if (state / 65536) % 3 == 0 { changes.edges.push(imports(live[i - 1], live[i])) }
+            }
+            let outcome = refusal(mut joined, changes, deletes, .Cascade)?
+            if outcome == .Some(.Duplicate) {
+                assert joined.last_clash().is_some()
+                continue
+            }
+            assert outcome.is_none()
+            for id in deletes { split.remove(id, .Cascade)? }
+            split.commit(changes)?
+            let a = inspect(mut joined)?
+            let b = inspect(mut split)?
+            assert a.vertices == b.vertices && a.edges == b.edges
+            assert scrub_all(mut joined)? == scrub_all(mut split)?
+        }
+        assert joined.revision()? > 20 && joined.verify()?.vertices > 0
+    }
+}
+
+// Zero runs without a cut and counts the storage mutations of one commit.
+// Returns that count and whether the reopened store holds the commit. None
+// means that kv refused a log with an interior hole.
+priv fn combined_power_case(at: u64, before: bool, seed: u64) -> (u64, Option<bool>)
+    needs { std.sim.Disk, std.r#test.Asserts } fails { Error, kv.Error, std.sys.IoError } {
+    let events: u64 = 0
+    let acknowledged = false
+    let prior: Vec<u8> = []
+    provide { std.sys.SimFs } {
+        let db = Database.create("/db")?
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch {
+                vertices: [named(1,"a"), named(2,"b"), named(3,"c")], edges: [imports(1,2), imports(2,3)],
+            })?
+            db.flush()?
+            prior = db.backup()?
+            let _ = std.sim.Disk.run(.Cut { at, before })?
+            let done: Option<()> = try db.commit_with(
+                Batch { vertices: [named(4,"b")], edges: [imports(1,4)] }, [2], .Cascade)
+            acknowledged = done.is_some()
+            let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.InvalidRecord }
+            events = edges
+            assert hit == (at != 0)
+            if at == 0 { assert acknowledged && events > 0 }
+            let _ = std.sim.Disk.run(.CutCrash { seed })?
+        }
+        db.close_quiet()
+    }
+    provide { std.sys.SimFs } {
+        let db = Database.open("/db") catch {
+            kv.Error.Corrupt => {
+                assert !acknowledged
+                return (events, .None)
+            }
+            e => fail e
+        }
+        defer db.close_quiet()
+        assert scrub_all(mut db)? == db.verify()?
+        if db.vertex(4)?.is_none() {
+            assert !acknowledged && db.backup()? == prior
+            return (events, .Some(false))
+        }
+        assert db.vertex(2)?.is_none() && db.resolve("File", "b")? == .Some(4)
+        assert db.edge(1, "Imports", 4)?.is_some()
+        assert db.verify()? == Counts { vertices: 3, edges: 1 }
+    }
+    (events, .Some(true))
+}
+
+test "a power cut leaves a combined commit entirely absent or entirely present" {
+    let edges: u64 = 0
+    provide { std.sim.SimDisk } {
+        let (n, kept) = combined_power_case(0, false, 1)?
+        assert kept == .Some(true)
+        edges = n
+    }
+    let absent: u64 = 0
+    let present: u64 = 0
+    for at in 1..=edges {
+        for before in [true, false] {
+            for seed in 0..8 {
+                provide { std.sim.SimDisk } {
+                    let (_, kept) = combined_power_case(at, before, seed)?
+                    if kept == .Some(true) { present += 1 }
+                    if kept == .Some(false) { absent += 1 }
+                }
+            }
+        }
+    }
+    // Both outcomes must occur, or the cuts missed the commit.
+    assert absent > 0 && present > 0
+}
