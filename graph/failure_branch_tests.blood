@@ -1,0 +1,38 @@
+namespace vein
+
+test "interrupted branch edit and merge preserve the complete prior overlay" {
+    for merge in [false, true] {
+        for at in 1..=2 {
+            provide { WitnessDisk } {
+                let prior: Vec<u8> = []
+                provide { std.sys.SimFs } {
+                    let db = Database.create("/db")?
+                    {
+                        errdefer db.close_quiet()
+                        db.commit(Batch { vertices: [named(1,"a"),named(2,"b")] })?
+                        db.name_snapshot("pin")?
+                        db.branch("work","pin")?
+                        db.edit_branch("work", Batch { vertices: [named(1,"first")], edges: [imports(1,2)] })?
+                        prior = db.backup()?
+                    }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+                    let attempt: Option<()> = if merge { try db.merge("work") }
+                        else { try db.edit_branch("work", Batch { vertices: [named(1,"second")], unlinks: [imports(1,2)] }) }
+                    let report = FaultLog.report()
+                    std.sim.Disk.crash(200 + at)
+                    db.close_quiet()
+                    assert attempt.is_none() && report.eio == 1
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                provide { std.sys.SimFs } {
+                    let db = Database.open("/db")?
+                    defer db.close_quiet()
+                    assert db.backup()? == prior
+                    assert db.branch_vertex("work", 1)? == .Some(named(1,"first"))
+                    assert db.branch_edge("work", 1, "Imports", 2)? == .Some(imports(1,2))
+                    assert db.vertex(1)? == .Some(named(1,"a"))
+                }
+            }
+        }
+    }
+}

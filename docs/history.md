@@ -20,9 +20,43 @@ if differences.conflicts.is_empty() {
 
 Creating a named snapshot stores a reference to a journal revision. The branch stores the shared base and its own net vertex upserts, edge upserts and unlinks. It supports repeating an experiment without touching main. A [branch delta](BRANCHES.md) can also delete vertices and propose a new catalog. To discard an unmerged import, call `db.drop_reference("experiment")`. Merging consumes the branch in the same publication as its data.
 
-`db.diff("experiment")` shows the staged batch against the base. Use `db.branch_delta("experiment")` for deletions and proposed catalog changes. `DIFF experiment AGAINST main` via `db.control` and `db.compare_main` compare both complete views and expose conflicts. A merge checks concurrent changes to the same identities, endpoints, unique keys, names and catalog. Identical concurrent edits converge. An unresolved conflict leaves both sides untouched. Use `proposed.preview(next_catalog)` to check constraints against an experiment before migrating main.
+`db.diff("experiment")` shows the staged batch against the base. Use `db.branch_delta("experiment")` for deletions and proposed catalog changes. `DIFF experiment AGAINST main` via `db.control` and `db.compare_main` compare the [changed identities](BRANCHES.md) and expose conflicts. A merge checks concurrent changes to the same identities, endpoints, unique keys, names and catalog. Identical concurrent edits converge. An unresolved conflict leaves both sides untouched. Use `proposed.preview(next_catalog)` to check constraints against an experiment before migrating main.
 
 `db.as_of(revision)` returns detached historical rows and edges. For application time, `db.as_of(revision)?.valid_at("Rate", "begin", "end", instant)?` selects signed integer half-open intervals at that transaction revision. These fields are supplied by the application. Changes to past validity intervals become visible only from the revision that recorded the correction.
+
+## Point reads at retained revisions
+
+```blood
+let old = db.vertex_as_of(42, revision)?
+let link = db.edge_as_of(42, "Imports", 51, revision)?
+let schema = db.catalog_as_of(revision)?
+let result = db.read("SELECT price FROM Product WHERE id=? AS OF REVISION ?",
+    [.UInt(42), .UInt(revision)], vein.QueryBudget { max_examined: 1 })?
+```
+
+These lookups work after reopen without rebuilding a detached graph.
+Missing vertices and edges return `.None`. A revision outside the retained
+interval fails with `InvalidRecord`. A scalar SQL ID equality uses a primary
+lookup for plain `AS OF`, including named snapshots and branches. The query
+still evaluates the remaining predicates and charges the normal row budget.
+[Valid-time queries](BITEMPORAL.md) check every interval of the selected kind.
+
+Stores created with this layout carry the `vein/3` marker. Rebuild an older
+`vein/2` store into a new directory. Its disk layout lacks the version index.
+Within the stable journal write, each changed vertex, edge and catalog gains
+a separate version under `R`, keyed by its physical identity and the
+big-endian complement of its revision. A bounded forward seek finds the
+latest version at or before the requested revision. Empty values mark
+deletions. Edge lookups also check deletion boundaries for both endpoints,
+so recreating an ID cannot resurrect a cascaded edge.
+
+This trades additional write traffic and retained data for independent
+record reads, even within a large checkpoint. Retention replaces the old
+index prefix with versions of the checkpoint's live records and preserves
+later versions. Retention derives obsolete keys during replay of the folded prefix.
+The deletes and checkpoint must fit in one write batch. Full and differential restores
+derive the index from journal entries. Both `verify()` and [scrub](SCRUB.md)
+check these entries against the journal and reject orphaned versions.
 
 ## Incremental groups
 
@@ -40,7 +74,7 @@ The initial materialization reads the selected kind. Group keys must be strings 
 - `db.backup()` validates the store, replays its retained history and compares the resulting image to live rows, edges and catalog. VEINDB03 and the [extended VEINDB04](BRANCHES.md) store retained changes, named snapshots and outstanding branch edits with a checksum. The checksum detects accidental damage. Use trusted archives only.
 - Save the full backup and its revision together. Later, `db.differential(base_revision)` creates VEINDD03 or VEINDD04 with subsequent events, the current retention boundary and named heads. The base revision must still be retained. The differential verifies the base revision and logical image, reconstructs the target checkpoint if retention advanced and checks the resulting full archive.
 - Restore into a fresh path via `Database.restore(path, full)` or `Database.restore_differential(path, full, delta)`. Run `verify()`, compare expected counts and important records, close and reopen before adoption. Keep the original and independent backups until the restored store has passed these checks.
-- VEINDB01 and VEINDB02 restore into the current format. Opening an vein/1 store preserves its starting state as a journal checkpoint at its first successful publication. No Rust store is compatible.
+- VEINDB01 and VEINDB02 restore into the current format. Opening a vein/1 store preserves its starting state as a journal checkpoint at its first successful publication. No Rust store is compatible.
 - Large journal events from 4 KiB through 16 MiB use EJZ1 Zstandard frames when compression reduces the value. Decompression verifies a bounded size and checksum. Other events remain plain JSON. The kv layer places large values in separate blob files on flush. A large value still needs to fit the application's record and decoding budgets.
 
-Use [historical spill](HISTORY_SPILL.md) for disk-backed relational replay. Full verification, migration, detached history reconstruction, branch evaluation and archives materialize data in memory. Individual full or differential restore operations need room for a publication batch. For a bounded, same-format database copy use [copy_to](copy.md). The [capacity test](../evidence/README.md) exercises checked pages, streaming reads, independent copies and bounded writes. See [the fault model](FAULTS.md) for what happens when the log itself cannot be read.
+Use [historical spill](HISTORY_SPILL.md) for disk-backed relational replay. Full verification, migration, detached history reconstruction, complex branch changes and archives materialize data in memory. Individual full or differential restore operations need room for a publication batch. For a bounded, same-format database copy use [copy_to](copy.md). The [capacity test](../evidence/README.md) exercises checked pages, streaming reads, independent copies and bounded writes. See [the fault model](FAULTS.md) for what happens when the log itself cannot be read.

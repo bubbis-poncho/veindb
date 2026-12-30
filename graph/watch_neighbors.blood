@@ -1,0 +1,95 @@
+namespace vein
+
+/// The adjacent IDs of a single labeled relation, independent of edge properties.
+pub struct NeighborWatch {
+    priv owner: u64,
+    priv revision: u64,
+    priv root: u64,
+    priv label: str,
+    priv dir: Direction,
+    priv budget: QueryBudget,
+    priv members: Set<u64> = Set.new(),
+}
+
+pub fn NeighborWatch.ids(w: NeighborWatch) -> [u64] { w.members.items_view() }
+pub fn NeighborWatch.revision(w: NeighborWatch) -> u64 { w.revision }
+
+@derive(std.Eq)
+pub struct NeighborDifference {
+    pub added: Vec<u64> = [],
+    pub removed: Vec<u64> = [],
+}
+
+pub fn Database.watch_neighbors(mut db: Database, root: u64, label: str, dir: Direction, budget: QueryBudget)
+    -> NeighborWatch needs { std.sys.Fs } fails { Error, kv.Error } {
+    let prefix = relation(label, dir)?
+    prefix.push_u64_be(root)
+    let w = NeighborWatch { owner: db.instance, revision: db.revision()?, root, label: label.clone(), dir, budget }
+    let limit = std.num.min(budget.max_examined, std.num.min(budget.max_buffered_rows, budget.max_bytes / 8))
+    let error: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(prefix, { key, _ =>
+        if key.len() != prefix.len() + 8 { error = .Some(.Corrupt) }
+        else if w.members.len() == limit { error = .Some(.TooLarge) }
+        else { let _ = w.members.insert(std.bytes.load_u64_be(key, prefix.len())) }
+        error.is_none()
+    })?
+    if error is .Some(e) { fail e }
+    w
+}
+
+priv fn neighbor_edits(w: NeighborWatch, edges: Vec<Edge>, present: bool,
+    mut pending: Map<u64, bool>, mut left: u64) fails { Error } {
+    if edges.len() > left { fail Error.TooLarge }
+    left -= edges.len()
+    for e in edges {
+        if e.label != w.label { continue }
+        if w.dir == .Out && e.src == w.root { pending.insert(e.dst, present) }
+        if w.dir == .In && e.dst == w.root { pending.insert(e.src, present) }
+    }
+}
+
+pub fn Database.poll_neighbors(mut db: Database, mut w: NeighborWatch, commits: u64)
+    -> NeighborDifference needs { std.sys.Fs } fails { Error, kv.Error } {
+    let end = watch_end(mut db, w.owner, w.revision, commits)?
+    let pending: Map<u64, bool> = Map.new()
+    let left = w.budget.max_examined
+    let pos = w.revision
+    let cleared = false
+    while pos < end {
+        let changes = db.changes(pos, 1)?
+        if changes.len() != 1 { fail Error.Corrupt }
+        let event: view Change = changes[0]
+        for id in event.deleted_ids() {
+            if left == 0 { fail Error.TooLarge }
+            left -= 1
+            if id == w.root {
+                cleared = true
+                pending = Map.new()
+            } else { pending.insert(id, false) }
+        }
+        neighbor_edits(w, event.batch.edges, true, mut pending, mut left)?
+        neighbor_edits(w, event.batch.unlinks, false, mut pending, mut left)?
+        pos += 1
+    }
+    // A cascade at the root invalidates even links omitted by the journal.
+    if cleared {
+        for id in w.members.items_view() {
+            if !pending.contains(id) { pending.insert(id, false) }
+        }
+    }
+    let out = NeighborDifference {}
+    for id in pending.keys_view() {
+        let present = pending.lookup(id) ?? false
+        if w.members.contains(id) {
+            if !present { out.removed.push(id) }
+        } else if present { out.added.push(id) }
+    }
+    let count = w.members.len() - out.removed.len() + out.added.len()
+    if count > w.budget.max_buffered_rows || count > w.budget.max_bytes / 8 { fail Error.TooLarge }
+    out.removed.sort()
+    out.added.sort()
+    for id in out.removed { let _ = w.members.remove(id) }
+    for id in out.added { let _ = w.members.insert(id) }
+    w.revision = end
+    out
+}

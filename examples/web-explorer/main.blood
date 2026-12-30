@@ -115,7 +115,7 @@ pub fn init_atlas(path: str) -> vein.Database
     move db
 }
 
-pub fn handle_http_route(mut db: vein.Database, method: str, path: str, body: str)
+pub fn handle_http_route(mut db: vein.Database, mut cache: vein.SearchCache, method: str, path: str, body: str)
     -> (u64, str, str) needs { std.sys.Fs } fails { vein.Error, kv.Error } {
     if method == "GET" && (path == "/" || path == "/index.html") {
         return (200, "text/html; charset=utf-8", index_html())
@@ -168,13 +168,12 @@ pub fn handle_http_route(mut db: vein.Database, method: str, path: str, body: st
         let term = cur.field("text").as_str() catch { std.json.Bad { .. } => "embedded" }
         let safe = term.replace("'", "")
         let t0 = std.perf.now_ns()
-        let idx = db.stored_search("proj_rank", .HnswPacked)?
         let sql_text = "SELECT p.id, o.name, hybrid_score(p) AS score FROM Project p JOIN Org o ON p.org = o.id WHERE p.stars >= 100 AND text_match(p.summary, '$safe') AND vector_similarity(p.vec, $$v) > 0.3 AND graph_distance(o, $$root) <= 2 ORDER BY score DESC LIMIT 5"
         let prepared = vein.HybridSql.prepare(sql_text)?
         let args = vein.HybridArgs { values: Map.new(), label: "Allied", direction: .In }
         args.values.insert("v", .Vector([0.95, 0.30, 0.10, 0.05]))
         args.values.insert("root", .Scalar(.UInt(1)))
-        let ranked = db.hybrid_sql(idx, prepared, args, vein.QueryBudget {})?
+        let ranked = db.cached_hybrid_sql(mut cache, prepared, args, vein.QueryBudget {})?
         let hits: Vec<HybridHit> = []
         for row in ranked.rows {
             let id = match row[0] { .Scalar(.UInt(n)) => n, .Scalar(.Int(n)) => n.to_u64(), _ => 0 }
@@ -293,6 +292,7 @@ priv fn serve(path: str, port: u16)
     }
     {
         errdefer db.close_quiet()
+        let cache = vein.SearchCache.new("proj_rank", .HnswPacked, vein.SearchCachePolicy {})
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 16 })?
         defer { std.sys.Net.close(move listener) ?? () }
         let actual = std.sys.Net.local_port(listener)?
@@ -305,7 +305,7 @@ priv fn serve(path: str, port: u16)
                 if receive_request(peer, mut rx) catch { std.sys.IoError { .. } => false } {
                     if (try rx.to_str()) is .Ok(raw) && !raw.is_empty() {
                         let (method, route, body) = parse_http_request(raw)
-                        let (status, ctype, payload): (u64, str, str) = handle_http_route(mut db, method, route, body) catch {
+                        let (status, ctype, payload): (u64, str, str) = handle_http_route(mut db, mut cache, method, route, body) catch {
                             vein.Error.InvalidRecord => (400u64, "application/json", r#"{"error":"invalid query or record"}"#),
                             vein.Error.WrongFormat => (400u64, "application/json", r#"{"error":"unsupported syntax"}"#),
                             vein.Error.Conflict => (409u64, "application/json", r#"{"error":"conflict"}"#),

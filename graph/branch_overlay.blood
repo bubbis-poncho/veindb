@@ -1,0 +1,318 @@
+namespace vein
+
+// A branch has one small H header and independently addressable B records.
+// The framed name is followed by the corresponding main V/O/N/X key. Empty
+// V values are tombstones. O values carry a flag plus the original props,
+// so an unlink retains the pinned edge in logical diffs and archives.
+priv fn branch_key(name: str, suffix: [u8]) -> std.bytes.Bytes fails { Error } {
+    let _ = ref_key(name)?
+    if name.len() + 3 + suffix.len() > 65535 { fail .TooLarge }
+    let out = std.bytes.Bytes.new()
+    out.push_str("B")
+    out.push_u16_be(name.len().to_u16())
+    out.push_str(name)
+    out.push_bytes(suffix)
+    out
+}
+
+priv fn overlay_item(mut mark: Reference, key: [u8], data: [u8]) fails { Error } {
+    if !mark.writable || key.is_empty() { fail .Corrupt }
+    match key[0] {
+        'V' => {
+            if key.len() != 9 { fail .Corrupt }
+            let id = std.bytes.load_u64_be(key, 1)
+            if data.is_empty() { mark.deleted.push(id) }
+            else {
+                let v = decode_vertex(data, id)?
+                if !valid_vertex(v) { fail .Corrupt }
+                verify_vertex_encoding(data, v)?
+                mark.delta.vertices.push(v)
+            }
+        }
+        'O' => {
+            if data.is_empty() || data[0] > 1 { fail .Corrupt }
+            let e = decode_edge(key, data[1..])?
+            if !valid_props(e.props) || !std.bytes.eq(edge_key(e, .Out)?, key) { fail .Corrupt }
+            if data[0] == 1 { mark.delta.unlinks.push(e) }
+            else { mark.delta.edges.push(e) }
+        }
+        _ => {
+            if key[0] != 'N' && key[0] != 'X' { fail .Corrupt }
+            if data.len() != 8 || key.len() < 5 ||
+               3 + std.bytes.load_u16_be(key, 1).to_u64() >= key.len() { fail .Corrupt }
+        }
+    }
+}
+
+priv fn reference(mut db: Database, name: str) -> Reference
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let mark = reference_header(mut db, name)?
+    let prefix = branch_key(name, b"")?
+    for entry in db.raw.scan_prefix(prefix)? {
+        overlay_item(mut mark, entry.key.view_of()[prefix.len()..], entry.value)?
+    }
+    mark
+}
+
+priv fn scrub_overlay(mut db: Database, mut cursor: ScrubCursor, item: kv.Entry, mut page: ScrubPage, budget: ScrubBudget)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if item.key.len() < 5 { fail Error.Corrupt }
+    let at = 3 + std.bytes.load_u16_be(item.key, 1).to_u64()
+    if at >= item.key.len() { fail Error.Corrupt }
+    let name = std.text.from_utf8_slice(item.key.view_of()[3..at]) catch { _ => fail Error.Corrupt }
+    scrub_probe(mut page, budget)?
+    let mark = reference_header(mut db, name)?
+    overlay_item(mut mark, item.key.view_of()[at..], item.value)?
+    if item.key[at] == 'N' || item.key[at] == 'X' { cursor.branch_owners += 1 }
+    if mark.delta.vertices.is_empty() { return }
+    let catalog = if mark.schema is .Some(c) { c.clone() } else {
+        scrub_probe(mut page, budget)?
+        catalog_version(db, mark.base)?
+    }
+    let keys: Set<Vec<u8>> = Set.new()
+    let row = mark.delta.vertices[0]
+    validate_columns(catalog, row)?
+    historical_keys(catalog, row, mut keys, true)?
+    for key in keys.items_view() {
+        scrub_probe(mut page, budget)?
+        let .Some(owner) = db.raw.get(branch_key(name, key)?)? else { fail Error.Corrupt }
+        if owner.len() != 8 || std.bytes.load_u64_be(owner, 0) != row.id { fail Error.Corrupt }
+        cursor.expected_branch_owners += 1
+    }
+}
+
+priv fn overlay_pairs(mark: Reference, catalog: Catalog) -> Map<Vec<u8>, Vec<u8>> fails { Error } {
+    let pairs: Map<Vec<u8>, Vec<u8>> = Map.new()
+    for v in mark.delta.vertices {
+        pairs.insert(vertex_key(v.id).into_vec(), encode_vertex(v)?)
+        let keys: Set<Vec<u8>> = Set.new()
+        historical_keys(catalog, v, mut keys, true)?
+        let value = std.bytes.Bytes.new()
+        value.push_u64_be(v.id)
+        for key in keys.items_view() { pairs.insert(key.clone(), value.view_of().to_vec()) }
+    }
+    for id in mark.deleted { pairs.insert(vertex_key(id).into_vec(), []) }
+    for e in mark.delta.edges {
+        let data = std.bytes.Bytes.new()
+        data.push_byte(0)
+        data.push_str(e.props)
+        pairs.insert(overlay_edge_key(e)?, data.into_vec())
+    }
+    for e in mark.delta.unlinks {
+        let data = std.bytes.Bytes.new()
+        data.push_byte(1)
+        data.push_str(e.props)
+        pairs.insert(overlay_edge_key(e)?, data.into_vec())
+    }
+    pairs
+}
+
+priv fn stage_overlay(mut batch: kv.WriteBatch, mark: Reference, catalog: Catalog,
+    remove: Set<Vec<u8>>, header: bool) fails { Error } {
+    let pairs = overlay_pairs(mark, catalog)?
+    for key in remove.items_view() {
+        if !pairs.contains(key) { batch.delete(branch_key(mark.name, key)?) }
+    }
+    for key in pairs.keys_view() {
+        let .Some(value) = pairs.get_view(key) else { fail .Corrupt }
+        batch.put(branch_key(mark.name, key)?, value.view_of())
+    }
+    if header {
+        let head = Reference {
+            name: mark.name.clone(), base: mark.base, writable: mark.writable, schema: mark.schema.clone(),
+        }
+        batch.put(ref_key(mark.name)?, encode_reference(head))
+    }
+}
+
+priv fn replace_overlay(mut db: Database, mark: Reference, catalog: Catalog)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let remove: Set<Vec<u8>> = Set.new()
+    let prefix = branch_key(mark.name, b"")?
+    let _ = db.raw.scan_prefix_each(prefix, { key, _ =>
+        let _ = remove.insert(key[prefix.len()..].to_vec())
+    })?
+    let batch = kv.WriteBatch.new()
+    stage_overlay(mut batch, mark, catalog, remove, true)?
+    publish_batch(mut db, batch)?
+}
+
+priv fn erase_reference(mut db: Database, mut batch: kv.WriteBatch, name: str)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let _ = db.raw.scan_prefix_each(branch_key(name, b"")?, { k, _ => batch.delete(k) })?
+    batch.delete(ref_key(name)?)
+}
+
+/// Fetch one row through a named snapshot or writable branch.
+pub fn Database.branch_vertex(mut db: Database, name: str, id: u64) -> Option<Vertex>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let mark = reference_header(mut db, name)?
+    overlay_vertex(mut db, mark, id)?
+}
+
+priv fn overlay_vertex(mut db: Database, mark: Reference, id: u64) -> Option<Vertex>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if mark.writable {
+        if db.raw.get(branch_key(mark.name, vertex_key(id).into_vec())?)? is .Some(data) {
+            if data.is_empty() { return .None }
+            return .Some(decode_vertex(data, id)?)
+        }
+    }
+    db.vertex_as_of(id, mark.base)?
+}
+
+/// Resolve a branch edge without reconstructing the graph.
+pub fn Database.branch_edge(mut db: Database, name: str, src: u64, label: str, dst: u64) -> Option<Edge>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let mark = reference_header(mut db, name)?
+    let key = overlay_edge_key(Edge { src, dst, label: label.clone() })?
+    if mark.writable {
+        if db.raw.get(branch_key(name, key)?)? is .Some(data) {
+            overlay_item(mut mark, key, data)?
+            return mark.delta.edges.get_cloned(0)
+        }
+    }
+    db.edge_as_of(src, label, dst, mark.base)?
+}
+
+pub fn Database.branch_catalog(mut db: Database, name: str) -> Catalog
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let mark = reference_header(mut db, name)?
+    if mark.schema is .Some(c) { return c.clone() }
+    db.catalog_as_of(mark.base)?
+}
+
+// A unique key can belong to a changed row in the overlay, to an
+// unchanged row in main, or to a pinned owner since replaced on main.
+// Only the last case requires visiting owners changed after the fork.
+priv fn branch_claims(mut db: Database, mark: Reference, catalog: Catalog,
+    changed: Set<u64>, claims: Set<Vec<u8>>)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if claims.len() == 0 { return }
+    let tail: Set<u64> = Set.new()
+    let after = mark.base
+    let head = db.revision()?
+    while after < head {
+        for event in db.changes(after, 32)? {
+            for v in event.batch.vertices { let _ = tail.insert(v.id) }
+            for id in event.deleted_ids() { let _ = tail.insert(id) }
+            after = event.revision
+        }
+    }
+    for key in claims.items_view() {
+        if db.raw.get(branch_key(mark.name, key)?)? is .Some(data) {
+            if data.len() != 8 { fail Error.Corrupt }
+            if !changed.contains(std.bytes.load_u64_be(data, 0)) { fail Error.Duplicate }
+        }
+        if db.raw.get(key)? is .Some(data) {
+            if data.len() < 8 { fail Error.Corrupt }
+            let owner = std.bytes.load_u64_be(data, 0)
+            if !tail.contains(owner) && !changed.contains(owner) &&
+               !db.raw.contains(branch_key(mark.name, vertex_key(owner))?)? { fail Error.Duplicate }
+        }
+    }
+    for id in tail.items_view() {
+        if changed.contains(id) || db.raw.contains(branch_key(mark.name, vertex_key(id))?)? { continue }
+        let .Some(v) = db.vertex_as_of(id, mark.base)? else { continue }
+        let keys: Set<Vec<u8>> = Set.new()
+        historical_keys(catalog, v, mut keys, true)?
+        for key in keys.items_view() {
+            if claims.contains(key) { fail Error.Duplicate }
+        }
+    }
+}
+
+// Compute the net changes only for the touched identities. The remaining
+// overlay is left in the KV store, even when a branch has many prior edits.
+priv fn revise_overlay(mut db: Database, mark: Reference, catalog: Catalog, edits: Batch)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let patch = mark.clone()
+    let remove: Set<Vec<u8>> = Set.new()
+    let changed: Set<u64> = Set.new()
+    let claims: Set<Vec<u8>> = Set.new()
+    let held: Set<Vec<u8>> = Set.new()
+    let endpoints = Historical { revision: mark.base, catalog: catalog.clone() }
+    for v in edits.vertices { let _ = changed.insert(v.id) }
+    for e in edits.edges {
+        for id in [e.src, e.dst] {
+            if changed.contains(id) || endpoints.rows.contains(id) { continue }
+            let .Some(v) = overlay_vertex(mut db, mark, id)? else { fail Error.MissingVertex }
+            endpoints.rows.insert(id, v)
+        }
+    }
+    check_delta(endpoints, edits)?
+    for v in edits.vertices {
+        historical_keys(catalog, v, mut claims, true)?
+        let key = vertex_key(v.id).into_vec()
+        let base = db.vertex_as_of(v.id, mark.base)?
+        if db.raw.get(branch_key(mark.name, key)?)? is .Some(data) {
+            let _ = remove.insert(key.clone())
+            if !data.is_empty() {
+                let old = decode_vertex(data, v.id)?
+                historical_keys(catalog, old, mut remove, true)?
+            }
+        } else if base is .Some(old) {
+            historical_keys(catalog, old, mut held, true)?
+        }
+        if base != .Some(v.clone()) { patch.delta.vertices.push(v.clone()) }
+    }
+    // Existing claims can be retained or exchanged within the batch.
+    // Only new claims need owner probes or a scan of a divergent main log.
+    for key in held.items_view() { let _ = claims.remove(key) }
+    for key in remove.items_view() { let _ = claims.remove(key) }
+    branch_claims(mut db, mark, catalog, changed, claims)?
+    for e in edits.edges {
+        let _ = remove.insert(overlay_edge_key(e)?)
+        if db.edge_as_of(e.src, e.label, e.dst, mark.base)? != .Some(e.clone()) {
+            patch.delta.edges.push(e.clone())
+        }
+    }
+    for e in edits.unlinks {
+        let _ = remove.insert(overlay_edge_key(e)?)
+        if db.edge_as_of(e.src, e.label, e.dst, mark.base)? is .Some(prior) {
+            patch.delta.unlinks.push(prior)
+        }
+    }
+    let batch = kv.WriteBatch.new()
+    stage_overlay(mut batch, patch, catalog, remove, false)?
+    if batch.len() > 0 { publish_batch(mut db, batch)? }
+}
+
+priv fn comparison_keys(batch: Batch, deleted: Vec<u64>, mut ids: Set<u64>, mut edges: Map<Vec<u8>, Edge>)
+    fails { Error } {
+    for v in batch.vertices { let _ = ids.insert(v.id) }
+    for id in deleted { let _ = ids.insert(id) }
+    for e in batch.edges { edges.insert(overlay_edge_key(e)?, e.clone()) }
+    for e in batch.unlinks { edges.insert(overlay_edge_key(e)?, e.clone()) }
+}
+
+// Every divergence is in the overlay or in a main change since the fork.
+// A legacy single delete omits its cascaded edge list, so it needs a full
+// comparison to include edges present only on the named head.
+priv fn compare_touched(mut db: Database, mark: Reference, mut main: Historical, mut named: Historical)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let ids: Set<u64> = Set.new()
+    let edges: Map<Vec<u8>, Edge> = Map.new()
+    comparison_keys(mark.delta, mark.deleted, mut ids, mut edges)?
+    let after = mark.base
+    while after < main.revision {
+        for event in db.changes(after, 32)? {
+            if event.removed.is_some() {
+                main = db.as_of(main.revision)?
+                named = db.view(mark.name)?
+                return
+            }
+            comparison_keys(event.batch, event.deleted_ids(), mut ids, mut edges)?
+            after = event.revision
+        }
+    }
+    for id in ids.items_view() {
+        if db.vertex(id)? is .Some(v) { main.rows.insert(id, v) }
+        if overlay_vertex(mut db, mark, id)? is .Some(v) { named.rows.insert(id, v) }
+    }
+    for key in edges.keys_view() {
+        let .Some(e) = edges.get_view(key) else { fail Error.Corrupt }
+        if db.edge(e.src, e.label, e.dst)? is .Some(v) { main.links.insert(key.clone(), v) }
+        if db.branch_edge(mark.name, e.src, e.label, e.dst)? is .Some(v) { named.links.insert(key.clone(), v) }
+    }
+}

@@ -1,0 +1,73 @@
+namespace pilot
+
+// Fixed cardinalities and answer checks make this a work regression gate.
+// Compare a physically ordered column with an identical unindexed column.
+priv fn selective(path: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let count: u64 = 100000
+    let db = vein.Database.create(path)?
+    {
+        errdefer db.close_quiet()
+        let options = vein.SearchOptions { kind: "Note", vector_field: "vec", dimensions: 2 }
+        db.migrate(vein.Catalog { version: 1, indexes: [
+            vein.Index { name: "latest", kind: "Note", fields: ["project","stamp"], descending: ["stamp"] },
+            vein.Index.search("rank", options),
+        ] })?
+        for batch in 0..count / 250 {
+            let changes = vein.Batch {}
+            for j in 0..250 {
+                let id = batch * 250 + j
+                let props = "{\"project\":1,\"stamp\":$id,\"mirror\":$id,\"vec\":[1,$id]}"
+                changes.vertices.push(vein.Vertex { id, kind: "Note", props })
+            }
+            db.commit(changes)?
+        }
+        db.flush()?
+        let budget = vein.QueryBudget { max_buffered_rows: count }
+        let scan = vein.Query.prepare("SELECT id FROM Note WHERE project=1 AND mirror>=0 ORDER BY mirror DESC LIMIT 20")?
+        let ordered = vein.Query.prepare("SELECT id FROM Note WHERE project=1 AND stamp>=0 ORDER BY stamp DESC LIMIT 20")?
+        let all = db.query(scan, budget)?
+        let recent = db.query(ordered, vein.QueryBudget { max_examined: 20 })?
+        if all.rows != recent.rows || all.stats.examined != count || recent.stats.examined != 20 ||
+            recent.rows.len() != 20 || recent.rows[0][0] != .UInt(count-1) { fail Failure.WrongResult }
+        let idx = db.stored_search("rank", .Flat)?
+        let ids: Vec<u64> = []
+        for id in 0..100 { ids.push(id) }
+        let q = vein.SearchQuery { vector: [1.0,0.0], ids: .Some(ids), limit: 5 }
+        let work = vein.SearchWork {}
+        let hits = idx.search_analyze(q, mut work)?
+        if idx.len() != count || hits.len() != 5 || hits[0].id != 0 || hits[4].id != 4 ||
+            work.scanned_nodes != 0 || work.id_probes != 100 || work.cosines != 100 { fail Failure.WrongResult }
+        let hybrid = db.hybrid(idx, vein.HybridQuery { kind: "Note", ranking: q.clone() },
+            vein.QueryBudget { max_examined: 100, max_buffered_rows: 100 })?
+        if hybrid.start != .Ids || hybrid.work.input_ids != 100 || hybrid.rows.len() != hits.len() {
+            fail Failure.WrongResult
+        }
+        for i in 0..hits.len() {
+            if hits[i].id != hybrid.rows[i].hit.id || hits[i].score != hybrid.rows[i].hit.score {
+                fail Failure.WrongResult
+            }
+        }
+        let live = db.watch_vectors(idx, q, budget)?
+        let ranked = db.watch_ranked(ordered, budget)?
+        let base = db.revision()?
+        db.name_snapshot("before")?
+        db.branch("edit", "before")?
+        let patch = vein.Vertex { id: 0, kind: "Note", props: r#"{"project":1,"stamp":100000,"mirror":100000,"vec":[0,1]}"# }
+        db.edit_branch("edit", vein.Batch { vertices: [patch.clone()] })?
+        if db.branch_vertex("edit", 0)? != .Some(patch.clone()) || db.diff("edit")?.vertices.len() != 1 {
+            fail Failure.WrongResult
+        }
+        db.merge("edit")?
+        let old = db.read("SELECT stamp FROM Note WHERE id=0 AS OF REVISION ?", [.UInt(base)],
+            vein.QueryBudget { max_examined: 1 })?
+        let scores = db.poll_vectors(mut live, 1)?
+        let moved = db.poll_ranked(mut ranked, 1)?
+        if old.stats.examined != 1 || old.rows[0][0] != .UInt(0) || db.vertex(0)? != .Some(patch) ||
+            scores.cosines != 1 || live.hits()[0].id != 1 || ranked.ids()[0] != 0 || moved.len() != 21 {
+            fail Failure.WrongResult
+        }
+        std.sys.Stdio.write_out("rows=$count scan_examined=${all.stats.examined} ordered_examined=${recent.stats.examined} id_probes=${work.id_probes} scanned_nodes=${work.scanned_nodes} hybrid_candidates=${hybrid.work.input_ids} historical_examined=${old.stats.examined} live_cosines=${scores.cosines} window_changes=${moved.len()}\n")?
+    }
+    db.close()?
+}

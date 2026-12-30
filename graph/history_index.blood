@@ -1,0 +1,119 @@
+namespace vein
+
+// A version sorts before older versions of the same identity. Keys are
+// self-delimiting (V and D use fixed-width IDs, O includes a label length).
+priv fn revision_key(identity: [u8], revision: u64) -> Vec<u8> {
+    let key = std.bytes.Bytes.with_capacity(identity.len() + 9)
+    key.push_str("R")
+    key.push_bytes(identity)
+    key.push_u64_be(std.u64.MAX - revision)
+    key.into_vec()
+}
+
+priv fn deletion_key(id: u64) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.with_capacity(9)
+    key.push_str("D")
+    key.push_u64_be(id)
+    key
+}
+
+// Materialize each value independently so even a large checkpoint needs
+// only one record read. Empty values are tombstones, never legal payloads.
+priv fn revision_entries(event: Change, keys_only: bool) -> Vec<kv.Entry> fails { Error } {
+    let entries: Vec<kv.Entry> = []
+    let rev = event.revision
+    if event.schema is .Some(c) {
+        let value: Vec<u8> = if keys_only { [] } else { std.bytes.of_str(std.json.encode(c)) }
+        entries.push(kv.Entry { key: revision_key(b"C", rev), value })
+    }
+    for v in event.batch.vertices {
+        let value: Vec<u8> = if keys_only { [] } else { encode_vertex(v)? }
+        entries.push(kv.Entry { key: revision_key(vertex_key(v.id), rev), value })
+    }
+    for id in event.deleted_ids() {
+        entries.push(kv.Entry { key: revision_key(vertex_key(id), rev), value: [] })
+        // A vertex may be recreated. Preserve the deletion boundary so
+        // earlier edges cannot reappear when an endpoint comes back.
+        entries.push(kv.Entry { key: revision_key(deletion_key(id), rev), value: [] })
+    }
+    for e in event.batch.edges {
+        let value: Vec<u8> = if keys_only { [] } else { std.bytes.of_str(e.props) }
+        entries.push(kv.Entry { key: revision_key(edge_key(e, .Out)?, rev), value })
+    }
+    for e in event.batch.unlinks {
+        entries.push(kv.Entry { key: revision_key(edge_key(e, .Out)?, rev), value: [] })
+    }
+    entries
+}
+
+priv fn stage_revision(mut batch: kv.WriteBatch, event: Change) fails { Error } {
+    batch.put(journal_key(event.revision), encode_change(event))
+    for item in revision_entries(event, false)? { batch.put(item.key, item.value) }
+}
+
+priv fn verify_revision(mut db: Database, event: Change, mut page: ScrubPage, budget: ScrubBudget)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    for entry in revision_entries(event, false)? {
+        scrub_probe(mut page, budget)?
+        let .Some(stored) = db.raw.get(entry.key)? else { fail Error.Corrupt }
+        if stored != entry.value { fail Error.Corrupt }
+    }
+}
+
+priv fn check_revision(mut db: Database, revision: u64) needs { std.sys.Fs } fails { Error, kv.Error } {
+    if revision < db.history_start()? || revision > db.revision()? { fail Error.InvalidRecord }
+}
+
+// Both bounds include the complete identity. Stop the KV iterator on
+// its first match rather than collecting the record's version chain.
+priv fn version_at(db: Database, identity: [u8], revision: u64) -> Option<kv.Entry>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let lo = revision_key(identity, revision)
+    let hi = revision_key(identity, 0)
+    let result: Option<kv.Entry> = .None
+    let _ = db.raw.scan_each_while(.Some(lo.view_of()), .Some(hi.view_of()), { key, value =>
+        result = .Some(kv.Entry { key: key.to_vec(), value: value.to_vec() })
+        false
+    })?
+    if result is .Some(item) {
+        if item.key.len() != lo.len() { fail Error.Corrupt }
+    }
+    result
+}
+
+/// Read one retained vertex without materializing a detached graph.
+pub fn Database.vertex_as_of(mut db: Database, id: u64, revision: u64) -> Option<Vertex>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    check_revision(mut db, revision)?
+    let .Some(item) = version_at(db, vertex_key(id), revision)? else { return .None }
+    if item.value.is_empty() { return .None }
+    .Some(decode_vertex(item.value, id)?)
+}
+
+pub fn Database.catalog_as_of(mut db: Database, revision: u64) -> Catalog
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    check_revision(mut db, revision)?
+    catalog_version(db, revision)?
+}
+
+// Verification has already checked the reference's revision bounds.
+priv fn catalog_version(db: Database, revision: u64) -> Catalog needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(item) = version_at(db, b"C", revision)? else { fail Error.Corrupt }
+    decode_catalog(item.value)?
+}
+
+pub fn Database.edge_as_of(mut db: Database, src: u64, label: str, dst: u64, revision: u64)
+    -> Option<Edge> needs { std.sys.Fs } fails { Error, kv.Error } {
+    check_revision(mut db, revision)?
+    let edge = Edge { src, dst, label: label.clone() }
+    let key = edge_key(edge, .Out)?
+    let .Some(item) = version_at(db, key, revision)? else { return .None }
+    if item.value.is_empty() { return .None }
+    let stamp = std.bytes.load_u64_be(item.key, item.key.len() - 8)
+    for endpoint in [src, dst] {
+        if version_at(db, deletion_key(endpoint), revision)? is .Some(cut) {
+            if std.bytes.load_u64_be(cut.key, cut.key.len() - 8) <= stamp { return .None }
+        }
+    }
+    .Some(decode_edge(key, item.value)?)
+}

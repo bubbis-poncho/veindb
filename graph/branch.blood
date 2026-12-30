@@ -65,8 +65,16 @@ priv fn validate_branch_rows(h: Historical) fails { Error } {
 /// Passing a new candidate at that version replaces the pending migration.
 pub fn Database.revise_branch(mut db: Database, name: str, edit: BranchDelta, mode: Delete)
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    let head = reference_header(mut db, name)?
+    if !head.writable { fail Error.InvalidRecord }
+    if edit.schema.is_none() && edit.deleted.is_empty() && head.schema.is_none() {
+        let pinned = db.catalog_as_of(head.base)?
+        if pinned == db.catalog()? {
+            revise_overlay(mut db, head, pinned, edit.batch)?
+            return
+        }
+    }
     let mark = reference(mut db, name)?
-    if !mark.writable { fail .InvalidRecord }
     let base = db.as_of(mark.base)?
     let h = base.clone()
     apply_reference(mut h, mark)?
@@ -96,7 +104,7 @@ pub fn Database.revise_branch(mut db: Database, name: str, edit: BranchDelta, mo
             mark.delta.unlinks.push(edge)
         }
     }
-    db.raw.put(ref_key(name)?, encode_reference(mark))?
+    replace_overlay(mut db, mark, h.catalog)?
 }
 
 pub fn Database.remove_branch(mut db: Database, name: str, id: u64, mode: Delete)
@@ -196,7 +204,7 @@ priv fn publish_branch(mut db: Database, mark: Reference)
     stage_indexes(mut db, mut batch, main.catalog, rows, known, true)?
     stage_names(mut db, mut batch, rows, known, true)?
     if patch.schema.is_some() { batch.put(b"C", std.json.encode(main.catalog)) }
-    batch.delete(ref_key(patch.name)?)
+    erase_reference(mut db, mut batch, patch.name)?
     record_change(mut db, mut batch, Change {
         batch: patch.delta, schema: patch.schema, merge_deletes: .Some(patch.deleted),
     })?

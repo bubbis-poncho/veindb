@@ -21,3 +21,42 @@ Each poll returns `Vec<RowDifference>` in ascending ID order. A difference has a
 - `max_buffered_rows` and `max_bytes` apply to each materialized state. `logical_bytes()` counts 32 bytes per projected cell, one additional 32-byte source ID per row, and UTF-8 bytes for projected text. Each side of the change set is a subset of a bounded state. Replacing all rows may produce up to twice the row limit in distinct inserted and removed IDs.
 - `max_examined` limits the initial query and, independently, the number of vertex writes and removals visited per poll, including repeated edits. The watch reads complete journal revisions newest first within the requested page, evaluating only the final version of each touched ID. It keeps temporary IDs bounded by this work limit and decodes one journal revision at a time. Logical row budgets exclude the journal decoder, ID sets, query and container overhead.
 - A zero commit count fails. A failed poll leaves both cursor and rows unchanged. Retry a smaller page for excessive work, or reseed with a larger budget if a single commit or result exceeds a limit. A watch belongs to its original open database handle. Reopening the database, switching stores or retaining history past the cursor requires a fresh watch.
+
+## Ordered windows
+
+Use `watch_ranked` for a single-kind query with an explicit order and a positive finite limit. Bind parameters before seeding.
+
+```blood
+let q = vein.Query.prepare("SELECT sku FROM Product WHERE active=true ORDER BY price DESC LIMIT 10")?
+let w = db.watch_ranked(q, vein.QueryBudget { max_buffered_rows: 50000 })?
+let changes = db.poll_ranked(mut w, 16)?
+let ids = w.ids()
+```
+
+The watch keeps the matching rows, including candidates outside the visible window. Size the row budget for **all matches**. Each retained row adds one hidden sort cell to the ordinary row charge. The initial query omits ordering and the limit. The watch then maintains an indexed binary heap. A poll updates only changed entries and extracts the first K IDs, with ascending ID as the tie breaker. This costs O((changed + K) log N) heap work for N matches. It never needs a database scan to fill a vacancy.
+
+`ids()` follows query order. `row(id)` exposes only visible projected cells. Deltas are in ascending ID order and include the old and new zero-based ranks as well as both optional rows. An unprojected sort key can change a rank without changing the displayed row. A missing rank means the ID was outside that window.
+
+## Graph neighbors
+
+```blood
+let links = db.watch_neighbors(42, "Imports", .Out, vein.QueryBudget {})?
+let delta = db.poll_neighbors(mut links, 16)?
+```
+
+This tracks one hop for a fixed label and direction. The seed reads only that adjacency prefix. Polls inspect edge edits and vertex deletions, including implicit cascade removals. Changing an edge property alone leaves membership unchanged. The watch can follow an absent root through creation, deletion and recreation. `ids()` is unordered. The `added` and `removed` lists are sorted and coalesced per page. Each member costs eight logical bytes. Work charges each seeded edge, then each edge write, unlink and vertex deletion per poll.
+
+## Live vector results
+
+```blood
+let q = vein.SearchQuery { vector: [1.0, 0.0], limit: 5 }
+let live = db.watch_vectors(index, q, vein.QueryBudget {})?
+let delta = db.poll_vectors(mut live, 16)?
+let hits = live.hits()
+```
+
+Start from a current search index. The watch scores exact cosine queries with optional fixed ID restrictions and thresholds, using the index's full or packed representation. It rejects text queries and nonzero `ef`. Only the normalized query and per-ID scores are needed after seeding. A page scores at most the last version of each eligible edited ID. `changed` reports sorted IDs that entered, left, moved or changed score. `cosines` counts scores computed during that page. Read the updated window with `hits()`.
+
+Each qualifying score and ID costs 16 logical bytes. Every distinct ID in a fixed restriction costs an additional eight bytes, including IDs absent when the watch starts. The seed bounds the candidate count and optional input ID list by `max_examined`. Polls charge vertex edits including overwritten versions. As with row watches, budgets exclude input query storage, journal decoding and container overhead.
+
+All three watches are handle-bound. Each successful page advances its revision, including pages that change nothing visible. On error the cursor and materialized state remain intact. Use `db.changes(after, limit)` with a saved revision for a durable change feed across reopens. If retention overtakes the cursor, reseed from current state.

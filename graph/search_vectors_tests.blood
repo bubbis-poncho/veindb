@@ -8,7 +8,9 @@ test "vector graph deterministic construction and quantized cosine" {
     assert g.nodes[g.entry].links.len() >= 2
     assert g.nodes[0].full.is_empty()
     assert g.nodes[0].packed.len() == 2
-    let result = find_neighbors(g, unit_vector([1.0, 0.4])?, 32)
+    let work = SearchWork {}
+    let result = find_neighbors(g, unit_vector([1.0, 0.4])?, 32, mut work)
+    assert work.cosines >= result.len()
     assert result.len() == 32
     assert result[0].score > 0.999
     for node in g.nodes {

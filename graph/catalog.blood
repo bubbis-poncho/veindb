@@ -10,6 +10,9 @@ pub struct Index {
     pub where_true: str = "",
     pub include: Vec<str> = [],
     pub full_text: bool = false,
+    /// Names of scalar fields stored in reverse order. Equal keys retain ascending IDs.
+    @std.Json(omit_empty)
+    pub descending: Vec<str> = [],
 }
 
 @derive(std.Json, std.Eq)
@@ -50,6 +53,7 @@ priv fn check_catalog(c: Catalog) fails { Error } {
         if ix.name.is_empty() || ix.name.len() > 1024 || ix.kind.is_empty() || ix.fields.is_empty() {
             fail .InvalidRecord
         }
+        if !ix.descending.is_empty() && (ix.full_text || ix.projected()) { fail .InvalidRecord }
         if ix.full_text && (ix.fields.len() != 1 || ix.unique || !ix.include.is_empty() || !ix.where_true.is_empty()) {
             fail .InvalidRecord
         }
@@ -61,6 +65,10 @@ priv fn check_catalog(c: Catalog) fails { Error } {
         let fields: Set<str> = Set.new()
         for field in ix.fields {
             if field.is_empty() || !fields.insert(field.clone()) { fail .InvalidRecord }
+        }
+        let reversed: Set<str> = Set.new()
+        for field in ix.descending {
+            if !fields.contains(field) || !reversed.insert(field.clone()) { fail .InvalidRecord }
         }
         for field in ix.include {
             if field.is_empty() || !fields.insert(field.clone()) { fail .InvalidRecord }

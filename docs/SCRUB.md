@@ -30,7 +30,8 @@ returns zero additional work on the same unchanged handle.
   storage scan, point lookups run after the source page closes.
 - Defaults are 256 keys, 16 MiB of source key and value bytes and 65,536
   point probes per call. Probes include name and derived entry checks,
-  both edge endpoints and the reverse adjacency. The constant metadata
+  retained version witnesses, branch headers and owners, both edge
+  endpoints and the reverse adjacency. The constant metadata
   reads used to start or validate a cursor are outside those counters.
 - A zero key or byte limit returns `InvalidLimit`. If one pair cannot fit,
   a compressed journal event declares a decoded length above the byte
@@ -40,7 +41,7 @@ returns zero additional work on the same unchanged handle.
 - These are logical work limits. The storage reader can fetch the next
   value to determine whether it fits. A catalog, each individual record
   and journal event, and temporary arrays for decoding or regenerating
-  one row's derived entries must fit in memory. A retained checkpoint can
+  one row's derived entries or one event's versions must fit in memory. A retained checkpoint can
   be a single large event. The byte limit does not cap allocator overhead,
   storage buffers, decompression workspace or total resident memory.
 - Pause between pages or cancel by dropping the cursor. It holds no
@@ -56,7 +57,11 @@ The scan checks the store version, revision and retention floor, catalog
 shape, named reference identity and base bounds, and the contiguous
 sequence of retained journal keys. Each event must decode, match its key,
 and satisfy local batch and schema transition rules. The last journal
-schema must equal the live catalog.
+schema must equal the live catalog. Each event regenerates its version keys
+and values for comparison. Their count must equal the physical version count.
+Each branch overlay entry must belong to a writable reference. The scrub
+checks branch vertex encodings, columns, name and unique owners against
+the applicable catalog, and reconciles the owner key count.
 
 For each live vertex the scrub validates the ID, property JSON and
 schema, recomputes the EV02 or EV03 checksum and field directory, resolves its

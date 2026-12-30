@@ -1,0 +1,168 @@
+namespace vein
+
+// A mutable binary heap with one entry per matching ID. A changed sort key
+// requires one repair, even if a former winner now ranks last.
+priv struct WatchHeap {
+    priv ids: Vec<u64> = [],
+    priv slots: Map<u64, u64> = Map.new(),
+}
+
+priv fn WatchHeap.place(mut h: WatchHeap, i: u64, id: u64) {
+    h.ids[i] = id
+    h.slots.insert(id, i)
+}
+
+priv fn WatchHeap.repair(mut h: WatchHeap, start: u64, before: (u64, u64) -> bool) {
+    let pos = start
+    let id = h.ids[pos]
+    while pos > 0 {
+        let parent = (pos - 1) / 2
+        let up = h.ids[parent]
+        if !before(id, up) { break }
+        h.place(pos, up)
+        pos = parent
+    }
+    while pos < h.ids.len() / 2 {
+        let child = pos * 2 + 1
+        if child + 1 < h.ids.len() && before(h.ids[child+1], h.ids[child]) { child += 1 }
+        let down = h.ids[child]
+        if !before(down, id) { break }
+        h.place(pos, down)
+        pos = child
+    }
+    h.place(pos, id)
+}
+
+priv fn watch_heap_insert(mut h: WatchHeap, id: u64, before: (u64, u64) -> bool) {
+    let pos = h.ids.len()
+    h.ids.push(id)
+    h.repair(pos, before)
+}
+
+priv fn watch_heap_erase(mut h: WatchHeap, id: u64, before: (u64, u64) -> bool) {
+    let .Some(pos) = h.slots.remove(id) else { return }
+    let _ = h.ids.swap_remove(pos) catch { _ => return }
+    if pos < h.ids.len() { h.repair(pos, before) }
+}
+
+priv fn watch_heap_top(mut h: WatchHeap, limit: u64, before: (u64, u64) -> bool) -> Vec<u64> {
+    let result: Vec<u64> = []
+    while !h.ids.is_empty() && result.len() < limit {
+        let id = h.ids[0]
+        result.push(id)
+        watch_heap_erase(mut h, id, before)
+    }
+    for id in result { watch_heap_insert(mut h, id, before) }
+    result
+}
+
+/// Materializes all qualifying rows within the seed budget. Only the ordered
+/// window is public. Column 'width' is a private sort key in the row watch.
+pub struct RankedWatch {
+    priv rows: RowWatch,
+    priv heap: WatchHeap = WatchHeap {},
+    priv visible: Vec<u64> = [],
+    priv width: u64,
+    priv descending: bool,
+    priv limit: u64,
+}
+
+pub fn RankedWatch.ids(w: RankedWatch) -> [u64] { w.visible.view_of() }
+pub fn RankedWatch.revision(w: RankedWatch) -> u64 { w.rows.revision() }
+pub fn RankedWatch.logical_bytes(w: RankedWatch) -> u64 { w.rows.logical_bytes() }
+pub fn RankedWatch.row(w: RankedWatch, id: u64) -> Option<Vec<SqlValue>> {
+    if !w.visible.contains(id) { return .None }
+    let .Some(row) = w.rows.rows.get_view(id) else { return .None }
+    .Some(row.slice(0, w.width))
+}
+
+@derive(std.Eq)
+pub struct RankedDifference {
+    pub id: u64,
+    pub before: Option<Vec<SqlValue>>,
+    pub after: Option<Vec<SqlValue>>,
+    pub old_rank: Option<u64>,
+    pub new_rank: Option<u64>,
+}
+
+priv fn ranked_before(rows: RowWatch, width: u64, desc: bool, a: u64, b: u64) -> bool {
+    let .Some(x) = rows.rows.get_view(a) else { return false }
+    let .Some(y) = rows.rows.get_view(b) else { return true }
+    let cmp = if desc { sql_order(y[width], x[width]) } else { sql_order(x[width], y[width]) }
+    if cmp is .Equal { a < b } else { cmp is .Less }
+}
+
+pub fn Database.watch_ranked(mut db: Database, query: Query, budget: QueryBudget)
+    -> RankedWatch needs { std.sys.Fs } fails { Error, kv.Error } {
+    if query.order_by.is_empty() || query.columns.is_empty() { fail Error.InvalidRecord }
+    if query.limit == 0 || query.limit == std.u64.MAX { fail Error.InvalidLimit }
+    let input = query.clone()
+    let width = input.columns.len()
+    let desc = query.descending
+    input.columns.push(query.order_by.clone())
+    input.order_by = ""
+    input.descending = false
+    input.limit = std.u64.MAX
+    let rows = db.watch(input, budget)?
+    let heap = WatchHeap {}
+    for id in rows.ids() {
+        watch_heap_insert(mut heap, id, { a, b => ranked_before(rows, width, desc, a, b) })
+    }
+    let visible = watch_heap_top(mut heap, query.limit, { a, b => ranked_before(rows, width, desc, a, b) })
+    RankedWatch { rows, heap, visible, width, descending: desc, limit: query.limit }
+}
+
+// Stage journal changes before mutating the old heap. Every removal must
+// compare against the old keys, every insertion against the new ones.
+pub fn Database.poll_ranked(mut db: Database, mut w: RankedWatch, commits: u64)
+    -> Vec<RankedDifference> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let (page, end) = watch_page(mut db, w.rows, commits)?
+    if page.out.is_empty() {
+        w.rows.revision = end
+        return []
+    }
+    let old: Map<u64, Vec<SqlValue>> = Map.new()
+    let ranks: Map<u64, u64> = Map.new()
+    let touched: Set<u64> = Set.new()
+    let width = w.width
+    let desc = w.descending
+    for i in 0..w.visible.len() {
+        let id = w.visible[i]
+        let .Some(row) = w.rows.rows.get_view(id) else { fail Error.Corrupt }
+        old.insert(id, row.slice(0, width))
+        ranks.insert(id, i)
+        let _ = touched.insert(id)
+    }
+    let heap = std.mem.replace(mut w.heap, WatchHeap {})
+    for diff in page.out {
+        watch_heap_erase(mut heap, diff.id, { a, b => ranked_before(w.rows, width, desc, a, b) })
+    }
+    publish_rows(mut w.rows, page, end)
+    for diff in page.out {
+        if diff.after.is_some() {
+            watch_heap_insert(mut heap, diff.id, { a, b => ranked_before(w.rows, width, desc, a, b) })
+        }
+    }
+    w.visible = watch_heap_top(mut heap, w.limit, { a, b => ranked_before(w.rows, width, desc, a, b) })
+    w.heap = move heap
+    let next: Map<u64, u64> = Map.new()
+    for i in 0..w.visible.len() {
+        next.insert(w.visible[i], i)
+        let _ = touched.insert(w.visible[i])
+    }
+    let changes: Vec<RankedDifference> = []
+    for id in touched.items_view() {
+        let old_rank = ranks.lookup(id)
+        let new_rank = next.lookup(id)
+        let before = old.remove(id)
+        let after: Option<Vec<SqlValue>> = .None
+        if new_rank.is_some() {
+            if w.rows.rows.get_view(id) is .Some(row) { after = .Some(row.slice(0, width)) }
+        }
+        if old_rank != new_rank || before != after {
+            changes.push(RankedDifference { id, before, after, old_rank, new_rank })
+        }
+    }
+    changes.sort_by { a, b => number_order(a.id, b.id) }
+    changes
+}

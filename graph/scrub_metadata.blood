@@ -4,7 +4,7 @@ priv fn scrub_metadata(mut cursor: ScrubCursor, item: kv.Entry) fails { Error } 
     if item.key.len() != 1 { fail .Corrupt }
     match item.key[0] {
         '!' => {
-            let tag = if cursor.head == 0 { "vein/1" } else { "vein/2" }
+            let tag = if cursor.head == 0 { "vein/1" } else { "vein/3" }
             if !std.bytes.eq(item.value, tag) { fail .Corrupt }
             cursor.header = true
         }
@@ -69,13 +69,11 @@ priv fn scrub_reference(cursor: ScrubCursor, item: kv.Entry) fails { Error } {
     let mark = decode_reference(text)?
     if mark.base < cursor.floor || mark.base > cursor.head ||
         !std.bytes.eq(item.key, ref_key(mark.name)?) { fail .Corrupt }
-    if !mark.writable && (mark.delta != (Batch {}) || extended(mark)) { fail .Corrupt }
-    let _ = branch_ids(mark.deleted, mark.delta)?
+    if mark.delta != (Batch {}) || !mark.deleted.is_empty() { fail .Corrupt }
     if mark.schema is .Some(c) { check_catalog(c)? }
-    scrub_batch(mark.delta, mark.schema ?? Catalog {})?
 }
 
-priv fn scrub_journal(mut cursor: ScrubCursor, item: kv.Entry, max_bytes: u64) fails { Error } {
+priv fn scrub_journal(mut cursor: ScrubCursor, item: kv.Entry, max_bytes: u64) -> Change fails { Error } {
     if item.key.len() != 9 || cursor.journal >= cursor.head { fail .Corrupt }
     let revision = std.bytes.load_u64_be(item.key, 1)
     if revision != cursor.journal + 1 { fail .Corrupt }
@@ -99,4 +97,5 @@ priv fn scrub_journal(mut cursor: ScrubCursor, item: kv.Entry, max_bytes: u64) f
     if event.removed.is_some() && event.batch != (Batch {}) { fail .Corrupt }
     scrub_batch(event.batch, cursor.history)?
     cursor.journal = revision
+    event
 }

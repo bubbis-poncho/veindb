@@ -3,16 +3,15 @@ namespace vein
 @derive(std.Eq, Copy, std.Json)
 pub enum TextMatch { Words, Substring, Fuzzy }
 
-@derive(Copy)
-priv struct Posting { slot: u64, freq: u64 }
-
 priv struct Inverted {
     terms: Map<str, u64> = Map.new(),
-    lists: Vec<Vec<Posting>> = [],
+    lists: Vec<Map<u64, u64>> = [],
     grams: Map<u32, u64> = Map.new(),
-    gram_lists: Vec<Vec<u64>> = [],
+    gram_lists: Vec<Set<u64>> = [],
     free_terms: Vec<u64> = [],
     free_grams: Vec<u64> = [],
+    text_bytes: u64 = 0,
+    posting_count: u64 = 0,
     tokens: u64 = 0,
     docs: u64 = 0,
 }
@@ -62,10 +61,11 @@ priv fn add_term(mut index: Inverted, token: str, slot: u64, freq: u64) {
     let key = index.terms.lookup(token) ?? index.lists.len()
     if key == index.lists.len() {
         if (try index.free_terms.pop()) is .Ok(reuse) { key = reuse }
-        else { index.lists.push([]) }
+        else { index.lists.push(Map.new()) }
         index.terms.insert(token.clone(), key)
     }
-    index.lists[key].push(Posting { slot, freq })
+    index.lists[key].insert(slot, freq)
+    index.posting_count += 1
 }
 
 priv fn index_text(mut index: Inverted, slot: u64, mut doc: SearchDoc) {
@@ -75,6 +75,7 @@ priv fn index_text(mut index: Inverted, slot: u64, mut doc: SearchDoc) {
         add_term(mut index, token, slot, freq)
         doc.tokens += freq
     }
+    index.text_bytes += doc.text.len()
     index.tokens += doc.tokens
     index.docs += 1
     let grams = trigrams(doc.text)
@@ -83,14 +84,23 @@ priv fn index_text(mut index: Inverted, slot: u64, mut doc: SearchDoc) {
         let key = index.grams.lookup(code) ?? index.gram_lists.len()
         if key == index.gram_lists.len() {
             if (try index.free_grams.pop()) is .Ok(reuse) { key = reuse }
-            else { index.gram_lists.push([]) }
+            else { index.gram_lists.push(Set.new()) }
             index.grams.insert(code, key)
         }
-        index.gram_lists[key].push(slot)
+        let _ = index.gram_lists[key].insert(slot)
+        index.posting_count += 1
     }
 }
 
-priv fn bm25(index: Inverted, docs: Vec<SearchDoc>, text: str) -> Map<u64, f64> {
+priv fn credit_word(mut scores: Map<u64, f64>, docs: Vec<SearchDoc>, row: u64, frequency: u64, idf: f64, avg: f64) {
+    let tf = frequency.to_f64()
+    let normalized = 0.25 + 0.75 * docs[row].tokens.to_f64() / avg
+    let extra = idf * tf * 2.2 / (tf + 1.2 * normalized)
+    let score = scores.lookup(row) ?? 0.0
+    scores.insert(row, score + extra)
+}
+
+priv fn bm25(index: Inverted, docs: Vec<SearchDoc>, text: str, slots: Set<u64>, restricted: bool) -> Map<u64, f64> {
     let scores: Map<u64, f64> = Map.new()
     if index.tokens == 0 { return scores }
     let terms = term_counts(text)
@@ -99,13 +109,19 @@ priv fn bm25(index: Inverted, docs: Vec<SearchDoc>, text: str) -> Map<u64, f64> 
         let .Some(term) = index.terms.lookup(word) else { continue }
         let df = index.lists[term].len().to_f64()
         let idf = std.f64.ln(1.0 + (index.docs.to_f64() - df + 0.5) / (df + 0.5))
-        for posting in index.lists[term] {
-            let row = posting.slot
-            let tf = posting.freq.to_f64()
-            let normalized = 0.25 + 0.75 * docs[row].tokens.to_f64() / avg
-            let extra = idf * tf * 2.2 / (tf + 1.2 * normalized)
-            let score = scores.lookup(row) ?? 0.0
-            scores.insert(row, score + extra)
+        // A sparse restriction probes postings directly while preserving
+        // the global document frequency and mean length.
+        if restricted && slots.len() < index.lists[term].len() {
+            for row in slots.items_view() {
+                if index.lists[term].lookup(row) is .Some(freq) {
+                    credit_word(mut scores, docs, row, freq, idf, avg)
+                }
+            }
+        } else {
+            for row in index.lists[term].keys_view() {
+                if restricted && !slots.contains(row) { continue }
+                credit_word(mut scores, docs, row, index.lists[term].lookup(row) ?? 0, idf, avg)
+            }
         }
     }
     scores
@@ -114,7 +130,7 @@ priv fn bm25(index: Inverted, docs: Vec<SearchDoc>, text: str) -> Map<u64, f64> 
 priv fn lexical_scores(index: Inverted, docs: Vec<SearchDoc>, query: str, mode: TextMatch)
     -> Map<u64, f64> fails { Error } {
     let text = folded_text(query)?
-    if mode == .Words { return bm25(index, docs, text) }
+    if mode == .Words { return bm25(index, docs, text, Set.new(), false) }
     let scores: Map<u64, f64> = Map.new()
     let grams = trigrams(text)
     if grams.len() == 0 {
@@ -124,21 +140,65 @@ priv fn lexical_scores(index: Inverted, docs: Vec<SearchDoc>, query: str, mode: 
         }
         return scores
     }
+    if mode == .Substring {
+        // Every match must occur in the smallest posting. Exact verification
+        // also handles repeated trigrams and overlapping occurrences.
+        let rare: u64 = 0
+        let size = std.u64.MAX
+        for gram in grams.items_view() {
+            let .Some(key) = index.grams.lookup(gram) else { return scores }
+            if index.gram_lists[key].len() < size {
+                size = index.gram_lists[key].len()
+                rare = key
+            }
+        }
+        for row in index.gram_lists[rare].items_view() {
+            if docs[row].text.contains(text) { scores.insert(row, 1.0) }
+        }
+        return scores
+    }
     let counts: Map<u64, u64> = Map.new()
     for gram in grams.items_view() {
         let .Some(key) = index.grams.lookup(gram) else { continue }
-        for row in index.gram_lists[key] {
+        for row in index.gram_lists[key].items_view() {
             let old = counts.lookup(row) ?? 0
             counts.insert(row, old + 1)
         }
     }
     for row in counts.keys_view() {
         let intersect = counts.lookup(row) ?? 0
-        if mode == .Substring {
-            if intersect == grams.len() && docs[row].text.contains(text) { scores.insert(row, 1.0) }
-        } else {
-            let union = grams.len() + docs[row].grams - intersect
-            scores.insert(row, intersect.to_f64() / union.to_f64())
+        let union = grams.len() + docs[row].grams - intersect
+        scores.insert(row, intersect.to_f64() / union.to_f64())
+    }
+    scores
+}
+
+// A selective graph walk, ID list or scalar lookup bounds lexical work too.
+// Substring verification needs only the matching document bodies. Fuzzy
+// overlap counts use the same distinct query trigrams as the full scorer.
+priv fn restricted_lexical(index: SearchIndex, ranking: SearchQuery, ids: [u64])
+    -> Map<u64, f64> fails { Error } {
+    let slots: Set<u64> = Set.new()
+    for id in ids {
+        if index.by_id.lookup(id) is .Some(slot) { let _ = slots.insert(slot) }
+    }
+    let text = folded_text(ranking.text)?
+    if ranking.mode == .Words { return bm25(index.inverted, index.docs, text, slots, true) }
+    let scores: Map<u64, f64> = Map.new()
+    let grams = trigrams(text)
+    for slot in slots.items_view() {
+        if ranking.mode == .Substring || grams.len() == 0 {
+            if index.docs[slot].text.contains(text) { scores.insert(slot, 1.0) }
+            continue
+        }
+        let count: u64 = 0
+        for gram in grams.items_view() {
+            let .Some(key) = index.inverted.grams.lookup(gram) else { continue }
+            if index.inverted.gram_lists[key].contains(slot) { count += 1 }
+        }
+        if count > 0 {
+            let union = grams.len() + index.docs[slot].grams - count
+            scores.insert(slot, count.to_f64() / union.to_f64())
         }
     }
     scores

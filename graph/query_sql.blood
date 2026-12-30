@@ -501,7 +501,7 @@ pub fn Database.read(mut db: Database, sql: str, args: [SqlValue], budget: Query
     if suffix is .Some(time) {
         let start = temporal_start(time, args.len())?
         let bound = stmt.bind(args[0..start])?
-        let (state, valid) = temporal_view(mut db, time, args, start)?
+        let (state, valid) = temporal_view(mut db, time, args, start, .None)?
         return historical_select(state, bound, budget, valid)?
     }
     db.select(stmt.bind(args)?, budget)?

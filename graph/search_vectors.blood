@@ -86,9 +86,10 @@ priv fn insert_nearest(mut list: Vec<Neighbor>, n: Neighbor, limit: u64) -> bool
 
 // Greedy descent on upper layers, bounded best-first expansion on layer zero.
 // Two queues: the best ef nodes discovered, and the candidates left to explore.
-priv fn search_layer(g: VectorGraph, query: Vec<f64>, start: u64, layer: u64, ef: u64) -> Vec<Neighbor> {
+priv fn search_layer(g: VectorGraph, query: Vec<f64>, start: u64, layer: u64, ef: u64, mut work: SearchWork) -> Vec<Neighbor> {
     let seen: Set<u64> = Set.new()
     let _ = seen.insert(start)
+    work.cosines += 1
     let seed = Neighbor { idx: start, score: cosine(g.nodes[start], query) }
     let nearest: Vec<Neighbor> = [seed]
     let pending: Vec<Neighbor> = [seed]
@@ -103,6 +104,7 @@ priv fn search_layer(g: VectorGraph, query: Vec<f64>, start: u64, layer: u64, ef
         if best < pending.len() { pending[best] = tail }
         for j in g.nodes[current.idx].links[layer] {
             if !seen.insert(j) { continue }
+            work.cosines += 1
             let candidate = Neighbor { idx: j, score: cosine(g.nodes[j], query) }
             if insert_nearest(mut nearest, candidate, ef) { pending.push(candidate) }
         }
@@ -110,15 +112,15 @@ priv fn search_layer(g: VectorGraph, query: Vec<f64>, start: u64, layer: u64, ef
     nearest
 }
 
-priv fn find_neighbors(g: VectorGraph, query: Vec<f64>, ef: u64) -> Vec<Neighbor> {
+priv fn find_neighbors(g: VectorGraph, query: Vec<f64>, ef: u64, mut work: SearchWork) -> Vec<Neighbor> {
     if g.nodes.len() == g.recent { return [] }
     let entry = g.entry
     let layer = g.nodes[entry].links.len() - 1
     while layer > 0 {
-        entry = search_layer(g, query, entry, layer, 1)[0].idx
+        entry = search_layer(g, query, entry, layer, 1, mut work)[0].idx
         layer -= 1
     }
-    search_layer(g, query, entry, 0, ef)
+    search_layer(g, query, entry, 0, ef, mut work)
 }
 
 priv fn height(id: u64) -> u64 {
@@ -166,7 +168,8 @@ priv fn append_unit(mut g: VectorGraph, mode: VectorStorage, slot: u64,
         while layer > 0 {
             layer -= 1
             let ef: u64 = if layer >= levels { 1 } else { 32 }
-            let candidates = search_layer(g, unit, entry, layer, ef)
+            let work = SearchWork {}
+            let candidates = search_layer(g, unit, entry, layer, ef, mut work)
             entry = candidates[0].idx
             if layer >= levels { continue }
             for n in candidates {

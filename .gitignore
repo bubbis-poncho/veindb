@@ -14,3 +14,5 @@ examples/.blood/
 examples/agent-brain/agent-brain
 examples/web-explorer/web-explorer
 examples/sbom-radar/sbom-radar
+
+/.local-plans/

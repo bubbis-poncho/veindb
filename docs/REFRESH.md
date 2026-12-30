@@ -41,8 +41,10 @@ vertices. There is no vertex prefix scan during refresh.
 An ID map locates the old document. Replacement preserves its slot.
 Deleting a document moves at most one other document into the gap and
 redirects its postings. Only the affected words and trigrams are visited.
-Removing a posting scans that term's list, so a frequent term can still
-cost work proportional to the corpus. Empty lists are reused. The BM25
+Word frequencies are keyed by document slot and each trigram stores a set
+of slots. Removing or redirecting a contribution uses a hash lookup even for
+a common term. This trades posting memory for expected constant work per
+affected word or trigram. Empty lists are reused. The BM25
 document count distinguishes empty text from absent text even when the
 document has a vector.
 

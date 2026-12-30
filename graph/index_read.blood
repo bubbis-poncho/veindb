@@ -60,11 +60,23 @@ pub fn Database.stored_search(mut db: Database, name: str, storage: VectorStorag
     let index = SearchIndex {
         generation: db.revision()?, instance: db.instance, options: search_spec(ix, storage)?,
     }
+    let _ = load_search_fragments(db, ix, mut index, false)?
+    index
+}
+
+priv fn load_search_fragments(db: Database, ix: Index, mut index: SearchIndex, fingerprint: bool)
+    -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    let digest: u64 = 0
+    if fingerprint {
+        digest = std.hash.xxh64(std.json.encode(index.options), std.hash.xxh64(ix.name, 0))
+        index.options.storage = .Flat
+    }
     read_fragments(db, ix, { id, data =>
+        if fingerprint { digest = std.hash.xxh64(data, digest) }
         let count = index.len()
         (try add_search_document(mut index, id, data)).is_ok() && index.len() > count
     })?
-    index
+    digest
 }
 
 // One seek for the first trigram followed by exact verification. Two

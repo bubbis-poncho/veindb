@@ -72,7 +72,7 @@ priv fn publish(mut db: Database, changes: Batch, fresh: bool, c: Catalog, merge
     for e in changes.unlinks {
         stage_edge(mut db, mut batch, mut touched, known, e, true)?
     }
-    if !merged.is_empty() { batch.delete(ref_key(merged)?) }
+    if !merged.is_empty() { erase_reference(mut db, mut batch, merged)? }
     if !saved.events.is_empty() {
         stage_archive(mut batch, saved)?
         publish_batch(mut db, batch)?

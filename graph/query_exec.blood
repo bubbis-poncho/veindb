@@ -377,6 +377,9 @@ priv fn historical_scan(h: Historical, q: Query, budget: QueryBudget, valid: Opt
             // Validate every interval of this kind before applying LIMIT.
             if h.rows.len() > budget.max_examined { fail .TooLarge }
             ids = h.valid_at(q.kind, v.begin_field, v.end_field, v.instant)?
+        } else if primary_filter(q) is .Some(id) {
+            state.stats.plan = .Primary
+            if h.rows.contains(id) { ids.push(id) }
         } else {
             for id in h.rows.keys_view() { ids.push(id) }
             ids.sort()

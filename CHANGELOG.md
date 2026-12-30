@@ -4,6 +4,11 @@ All notable changes to **VeinDB** are documented here.
 
 ## Unreleased
 
+- **New store format `vein/3`** adds [indexed historical point reads](docs/history.md) and [keyed branch overlays](docs/BRANCHES.md). Rebuild `vein/2` stores in fresh directories. The extra version records increase write and storage costs.
+- Added [descending scalar index fields](docs/query.md) for early termination of ordered queries, with ascending ID ties.
+- Added [reusable search caches](docs/SEARCH.md), optional persisted HNSW links, incremental posting updates, direct filtered search and [hybrid ID planning](docs/HYBRID.md).
+- Added [incremental watches](docs/WATCH.md) for ordered windows, graph neighbors and exact cosine results.
+
 - Upgraded the workspace, CI and locked `kv` to [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27). Rebuild the pilot and shared library together.
 - **Breaking storage change.** Recreate stores and disk projections in fresh directories from source data. The [SST v4 change in Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) causes `kv` to reject older v3 tables with `Error.Corrupt`. Keep the original directories untouched.
 - Added [paired read and durable write trials](docs/BLOOD-0.0.27.md) and regression tests for ordinary and mapped storage across flush, compaction and reopen.

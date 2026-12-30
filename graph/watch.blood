@@ -122,16 +122,19 @@ priv fn WatchPage.apply(mut page: WatchPage, w: RowWatch, event: Change) fails {
     }
 }
 
-/// Advance at most commits complete revisions. All fallible work precedes
-/// publication so an expired cursor or failed budget leaves the watch intact.
-pub fn Database.poll_rows(mut db: Database, mut w: RowWatch, commits: u64)
-    -> Vec<RowDifference> needs { std.sys.Fs } fails { Error, kv.Error } {
-    if db.instance != w.owner { fail Error.Conflict }
+priv fn watch_end(mut db: Database, owner: u64, revision: u64, commits: u64)
+    -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != owner { fail Error.Conflict }
     if commits == 0 { fail Error.InvalidLimit }
     let head = db.revision()?
     let floor = db.history_start()?
-    if w.revision > head || (floor > 1 && w.revision < floor) { fail Error.Conflict }
-    let end = w.revision + std.num.min(commits, head - w.revision)
+    if revision > head || (floor > 1 && revision < floor) { fail Error.Conflict }
+    revision + std.num.min(commits, head - revision)
+}
+
+priv fn watch_page(mut db: Database, w: RowWatch, commits: u64)
+    -> (WatchPage, u64) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let end = watch_end(mut db, w.owner, w.revision, commits)?
     let page = WatchPage {
         left: w.budget.max_examined, untouched_rows: w.rows.len(), untouched_bytes: w.bytes,
         remaining_rows: w.budget.max_buffered_rows, remaining_bytes: w.budget.max_bytes,
@@ -145,12 +148,24 @@ pub fn Database.poll_rows(mut db: Database, mut w: RowWatch, commits: u64)
     }
     if page.untouched_rows > page.remaining_rows ||
         page.untouched_bytes > page.remaining_bytes { fail Error.TooLarge }
-    page.out.sort_by { a, b => number_order(a.id, b.id) }
+    (page, end)
+}
+
+priv fn publish_rows(mut w: RowWatch, page: WatchPage, end: u64) {
     for diff in page.out { let _ = w.rows.remove(diff.id) }
     for diff in page.out {
         if diff.after is .Some(row) { w.rows.insert(diff.id, row.clone()) }
     }
     w.bytes = w.budget.max_bytes - page.remaining_bytes + page.untouched_bytes
     w.revision = end
+}
+
+/// Advance at most commits complete revisions. All fallible work precedes
+/// publication so an expired cursor or failed budget leaves the watch intact.
+pub fn Database.poll_rows(mut db: Database, mut w: RowWatch, commits: u64)
+    -> Vec<RowDifference> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let (page, end) = watch_page(mut db, w, commits)?
+    publish_rows(mut w, page, end)
+    page.out.sort_by { a, b => number_order(a.id, b.id) }
     move page.out
 }

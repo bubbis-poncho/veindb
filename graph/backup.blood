@@ -45,7 +45,7 @@ priv fn inspect(mut db: Database) -> Image needs { std.sys.Fs } fails { Error, k
     let .Some(tag) = db.raw.get(b"!")? else { fail Error.Corrupt }
     if head == 0 && !std.bytes.eq(tag, b"vein/1") { fail Error.Corrupt }
     if head > 0 {
-        if !std.bytes.eq(tag, b"vein/2") { fail Error.Corrupt }
+        if !std.bytes.eq(tag, b"vein/3") { fail Error.Corrupt }
         let floor = db.history_start()?
         if floor == 0 || floor > head { fail Error.Corrupt }
         if floor > 1 { extra += 1 }
@@ -89,11 +89,15 @@ priv fn inspect(mut db: Database) -> Image needs { std.sys.Fs } fails { Error, k
         if !back.is_empty() { fail Error.Corrupt }
         out.edges.push(e)
     }
-    if db.raw.count()? != 1 + names + extra + out.vertices.len() + 2 * out.edges.len() { fail Error.Corrupt }
     if head > 0 {
         let saved = read_archive(mut db)?
         if replay_archive(saved)? != out { fail Error.Corrupt }
+        let page = ScrubPage {}
+        let budget = ScrubBudget { max_probes: std.u64.MAX }
+        for event in saved.events { verify_revision(mut db, event, mut page, budget)? }
+        extra += page.probes
     }
+    if db.raw.count()? != 1 + names + extra + out.vertices.len() + 2 * out.edges.len() { fail Error.Corrupt }
     out
 }
 

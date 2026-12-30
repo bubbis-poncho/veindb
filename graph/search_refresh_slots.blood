@@ -7,40 +7,32 @@ priv fn change_text_slot(mut inverted: Inverted, doc: SearchDoc, slot: u64, dest
     let terms = term_counts(doc.text)
     for word in terms.keys_view() {
         let .Some(key) = inverted.terms.lookup(word) else { continue }
-        for i in 0..inverted.lists[key].len() {
-            if inverted.lists[key][i].slot != slot { continue }
-            if dest is .Some(to) { inverted.lists[key][i].slot = to }
-            else {
-                if (try inverted.lists[key].pop()) is .Ok(last) {
-                    if i < inverted.lists[key].len() { inverted.lists[key][i] = last }
-                }
-                if inverted.lists[key].is_empty() {
-                    let _ = inverted.terms.remove(word)
-                    inverted.free_terms.push(key)
-                }
+        let .Some(freq) = inverted.lists[key].lookup(slot) else { continue }
+        let _ = inverted.lists[key].remove(slot)
+        if dest is .Some(to) { inverted.lists[key].insert(to, freq) }
+        else {
+            inverted.posting_count -= 1
+            if inverted.lists[key].is_empty() {
+                let _ = inverted.terms.remove(word)
+                inverted.free_terms.push(key)
             }
-            break
         }
     }
     let grams = trigrams(doc.text)
     for gram in grams.items_view() {
         let .Some(key) = inverted.grams.lookup(gram) else { continue }
-        for i in 0..inverted.gram_lists[key].len() {
-            if inverted.gram_lists[key][i] != slot { continue }
-            if dest is .Some(to) { inverted.gram_lists[key][i] = to }
-            else {
-                if (try inverted.gram_lists[key].pop()) is .Ok(last) {
-                    if i < inverted.gram_lists[key].len() { inverted.gram_lists[key][i] = last }
-                }
-                if inverted.gram_lists[key].is_empty() {
-                    let _ = inverted.grams.remove(gram)
-                    inverted.free_grams.push(key)
-                }
+        let _ = inverted.gram_lists[key].remove(slot)
+        if dest is .Some(to) { let _ = inverted.gram_lists[key].insert(to) }
+        else {
+            inverted.posting_count -= 1
+            if inverted.gram_lists[key].is_empty() {
+                let _ = inverted.grams.remove(gram)
+                inverted.free_grams.push(key)
             }
-            break
         }
     }
     if dest.is_none() {
+        inverted.text_bytes -= doc.text.len()
         inverted.tokens -= doc.tokens
         inverted.docs -= 1
     }

@@ -1,0 +1,111 @@
+namespace vein
+
+/// Each cache retains at most one declared projection. The byte limit
+/// applies to estimated retained data, excluding temporary query/build
+/// memory. A dedicated optional directory enables topology reuse on reopen.
+pub struct SearchCachePolicy {
+    pub max_bytes: u64 = 67108864,
+    pub max_pending: u64 = 256,
+    pub topology_dir: str = "",
+    pub max_topology_bytes: u64 = 67108864,
+}
+
+@derive(Copy)
+pub struct SearchCacheStats {
+    pub hits: u64 = 0,
+    pub builds: u64 = 0,
+    pub refreshes: u64 = 0,
+    pub evictions: u64 = 0,
+    pub retained_bytes: u64 = 0,
+    pub topology_hits: u64 = 0,
+    pub topology_builds: u64 = 0,
+    pub topology_save_failures: u64 = 0,
+}
+
+pub struct SearchCache {
+    priv name: str,
+    priv storage: VectorStorage,
+    priv policy: SearchCachePolicy,
+    priv stats: SearchCacheStats = SearchCacheStats {},
+    priv entries: Vec<SearchIndex> = [],
+}
+
+pub fn SearchCache.new(name: str, storage: VectorStorage, policy: SearchCachePolicy) -> SearchCache {
+    SearchCache { name: name.clone(), storage, policy: policy.clone() }
+}
+
+pub fn SearchCache.stats(cache: SearchCache) -> SearchCacheStats { cache.stats }
+
+pub fn SearchCache.clear(mut cache: SearchCache) {
+    if cache.entries.is_empty() { return }
+    cache.entries.clear()
+    cache.stats.evictions += 1
+    cache.stats.retained_bytes = 0
+}
+
+// Charge a fixed allowance per structure and posting, plus actual text and
+// component widths. Reading these counts is constant time after a refresh.
+priv fn search_weight(index: SearchIndex) -> u64 {
+    let mode = index.options.storage
+    let width: u64 = if mode == .Packed || mode == .HnswPacked { 1 } else { 8 }
+    let node: u64 = if linked(mode) { 384 } else { 128 }
+    let vectors = if index.graph.nodes.is_empty() { 0 }
+        else { index.graph.nodes.len() * (node + width * index.options.dimensions) }
+    256 + vectors + 192 * index.docs.len() + 2 * index.inverted.text_bytes +
+        64 * index.inverted.posting_count + 192 * (index.inverted.lists.len() + index.inverted.gram_lists.len())
+}
+
+priv fn search_cache_ready(mut db: Database, mut cache: SearchCache)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let head = db.revision()?
+    if !cache.entries.is_empty() && cache.entries[0].instance == db.instance &&
+       cache.entries[0].generation == head {
+        cache.stats.hits += 1
+        return
+    }
+    let ix = projection_spec(mut db, cache.name, "search")?
+    let options = search_spec(ix, cache.storage)?
+    if !cache.entries.is_empty() {
+        if cache.entries[0].instance == db.instance && cache.entries[0].options == options &&
+           cache.entries[0].generation >= db.history_start()? {
+            let _ = db.refresh_search_bounded(mut cache.entries[0], cache.policy.max_pending)?
+            cache.stats.refreshes += 1
+        } else { cache.clear() }
+    }
+    if cache.entries.is_empty() {
+        let index = SearchIndex { generation: head, instance: db.instance, options }
+        if linked(cache.storage) && !cache.policy.topology_dir.is_empty() {
+            cached_topology(db, ix, mut index, cache.policy, mut cache.stats)?
+        } else {
+            let _ = load_search_fragments(db, ix, mut index, false)?
+        }
+        cache.entries.push(index)
+        cache.stats.builds += 1
+    }
+    cache.stats.retained_bytes = search_weight(cache.entries[0])
+}
+
+priv fn finish_search(mut cache: SearchCache) {
+    if cache.stats.retained_bytes > cache.policy.max_bytes { cache.clear() }
+}
+
+pub fn Database.cached_search(mut db: Database, mut cache: SearchCache, query: SearchQuery)
+    -> Vec<SearchHit> needs { std.sys.Fs } fails { Error, kv.Error } {
+    search_cache_ready(mut db, mut cache)?
+    defer finish_search(mut cache)
+    db.search_current(cache.entries[0], query)?
+}
+
+pub fn Database.cached_hybrid(mut db: Database, mut cache: SearchCache, query: HybridQuery,
+    budget: QueryBudget) -> HybridResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    search_cache_ready(mut db, mut cache)?
+    defer finish_search(mut cache)
+    db.hybrid(cache.entries[0], query, budget)?
+}
+
+pub fn Database.cached_hybrid_sql(mut db: Database, mut cache: SearchCache, stmt: HybridSql,
+    args: HybridArgs, budget: QueryBudget) -> HybridRows needs { std.sys.Fs } fails { Error, kv.Error } {
+    search_cache_ready(mut db, mut cache)?
+    defer finish_search(mut cache)
+    db.hybrid_sql(cache.entries[0], stmt, args, budget)?
+}

@@ -42,7 +42,7 @@ priv fn decode_archive(data: [u8]) -> Archive fails { Error } {
 priv fn stage_archive(mut batch: kv.WriteBatch, saved: Archive) fails { Error } {
     let start = saved.events[0].revision
     let end = saved.events[saved.events.len() - 1].revision
-    batch.put(b"!", b"vein/2")
+    batch.put(b"!", b"vein/3")
     let token = std.bytes.Bytes.new()
     token.push_u64_be(end)
     batch.put(b"S", token)
@@ -51,6 +51,16 @@ priv fn stage_archive(mut batch: kv.WriteBatch, saved: Archive) fails { Error } 
         token.push_u64_be(start)
         batch.put(b"F", token)
     }
-    for event in saved.events { batch.put(journal_key(event.revision), encode_change(event)) }
-    for mark in saved.marks { batch.put(ref_key(mark.name)?, encode_reference(mark)) }
+    for event in saved.events { stage_revision(mut batch, event)? }
+    for mark in saved.marks {
+        let catalog = Catalog {}
+        if mark.schema is .Some(c) { catalog = c.clone() }
+        else if !mark.delta.vertices.is_empty() {
+            for event in saved.events {
+                if event.revision > mark.base { break }
+                if event.schema is .Some(c) { catalog = c.clone() }
+            }
+        }
+        stage_overlay(mut batch, mark, catalog, Set.new(), true)?
+    }
 }

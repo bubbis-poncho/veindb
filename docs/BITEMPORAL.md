@@ -67,6 +67,12 @@ let at = vein.ValidTime { instant: -9 }
 let rows = history.query_at(q.bind([.UInt(1)])?, at, budget)?
 ```
 
+For a scalar `SELECT` with `WHERE id = ? AS OF REVISION ?`, the engine
+[seeks one retained version](history.md#point-reads-at-retained-revisions).
+A named `AS OF` can also read a branch edit directly. Detached views use
+their own ID map. With `VALID AT` the full interval validation still runs,
+even if ID equality or a limit would otherwise skip malformed records.
+
 ## Experiment with a migration
 
 `Historical.experiment` validates the next catalog version together with

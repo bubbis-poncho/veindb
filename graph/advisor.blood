@@ -177,15 +177,19 @@ priv fn suggestion(s: QueryShape, catalog: Catalog, ordinal: u64) -> Option<Inde
         if op == .Eq { fields.push(field) }
         else if range.is_empty() && (op == .Gt || op == .Ge || op == .Lt || op == .Le) { range = field }
     }
-    if !range.is_empty() && !fields.contains(range) { fields.push(range) }
+    let descending: Vec<str> = []
+    if !range.is_empty() && !fields.contains(range) {
+        if s.descending && matches_property(s.order_by, range) { descending.push(range.clone()) }
+        fields.push(range)
+    }
     if fields.is_empty() { return .None }
     let version = s.version
     let name = "auto_${version}_$ordinal"
     for ix in catalog.indexes {
         if ix.name == name { return .None }
-        if !ix.full_text && !ix.projected() && ix.kind == s.kind && ix.fields == fields && ix.where_true.is_empty() { return .None }
+        if !ix.full_text && !ix.projected() && ix.kind == s.kind && ix.fields == fields && ix.descending == descending && ix.where_true.is_empty() { return .None }
     }
-    .Some(Index { name, kind: s.kind.clone(), fields })
+    .Some(Index { name, kind: s.kind.clone(), fields, descending })
 }
 
 priv fn suggestions(a: Advisor, catalog: Catalog, policy: AdvicePolicy, mut out: Advice) {
@@ -204,7 +208,7 @@ priv fn suggestions(a: Advisor, catalog: Catalog, policy: AdvicePolicy, mut out:
         let .Some(ix) = suggestion(sample.shape, catalog, i) else { continue }
         let duplicate = false
         for existing in out.missing {
-            if ix.fields == existing.fields && ix.kind == existing.kind { duplicate = true }
+            if ix.fields == existing.fields && ix.kind == existing.kind && ix.descending == existing.descending { duplicate = true }
         }
         if !duplicate { out.missing.push(ix) }
     }

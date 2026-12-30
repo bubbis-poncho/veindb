@@ -206,3 +206,139 @@ test "archived branch records preserve B03 and D03 checksums and reject mixed ma
     }
 }
 
+
+test "keyed branch edits stay local and obey pinned ownership through swaps and reverts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [named(1,"a"), named(2,"b"), product(3,"c",1,true), product(4,"d",2,true)],
+            edges: [imports(1,2)],
+        })?
+        db.migrate(products())?
+        db.name_snapshot("pin")?
+        db.branch("a", "pin")?
+        let header = db.raw.get(ref_key("a")?)?
+        db.edit_branch("a", Batch {
+            vertices: [named(1,"b"), named(2,"a"), product(3,"d",1,true), product(4,"c",2,true)],
+            unlinks: [imports(1,2)],
+        })?
+        assert db.raw.get(ref_key("a")?)? == header
+        assert db.raw.scan_prefix(branch_key("a", b"")?)?.len() == 9
+        assert db.branch_vertex("a", 1)? == .Some(named(1,"b"))
+        assert db.branch_edge("a", 1, "Imports", 2)?.is_none()
+        assert db.branch_vertex("pin", 1)? == .Some(named(1,"a"))
+        assert db.branch_edge("pin", 1, "Imports", 2)? == .Some(imports(1,2))
+        assert db.branch_catalog("a")? == products()
+        let image = db.backup()?
+        let duplicate: Option<()> = try db.edit_branch("a", Batch { vertices: [named(5,"b")] })
+        let unique: Option<()> = try db.edit_branch("a", Batch { vertices: [product(5,"d",2,true)] })
+        let endpoint: Option<()> = try db.edit_branch("a", Batch { edges: [imports(1,5)] })
+        assert duplicate.is_none() && unique.is_none() && endpoint.is_none() && db.backup()? == image
+        db.branch("aa", "a")?
+        db.edit_branch("a", Batch {
+            vertices: [named(1,"a"), named(2,"b"), product(3,"c",1,true), product(4,"d",2,true)],
+            edges: [imports(1,2)],
+        })?
+        assert db.branch_delta("a")? == (BranchDelta {})
+        assert db.raw.scan_prefix(branch_key("a", b"")?)?.is_empty()
+        assert db.branch_vertex("aa", 1)? == .Some(named(1,"b"))
+        let comparison = db.compare_main("aa")?
+        assert comparison.named.vertices.len() == 4 && comparison.main.edges == [imports(1,2)]
+        db.drop_reference("a")?
+        db.merge("aa")?
+        assert db.raw.scan_prefix(b"B")?.is_empty()
+        assert db.resolve("File","b")? == .Some(1)
+        assert db.verify()? == Counts { vertices: 4, edges: 0 }
+    }
+}
+
+test "branches isolate moved main owners and compare touched identities with detached views" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [named(1,"base"), product(2,"pinned",1,true), named(3,"kept")],
+            edges: [imports(1,3)],
+        })?
+        db.migrate(products())?
+        db.name_snapshot("pin")?
+        db.branch("work","pin")?
+        db.commit(Batch { vertices: [named(1,"live"), product(2,"live",2,true)] })?
+        let duplicate: Option<()> = try db.edit_branch("work", Batch { vertices: [named(4,"base")] })
+        let unique: Option<()> = try db.edit_branch("work", Batch { vertices: [product(5,"pinned",2,true)] })
+        assert duplicate.is_none() && unique.is_none()
+        db.edit_branch("work", Batch {
+            vertices: [named(4,"live"), product(5,"live",2,true)], edges: [imports(3,4)],
+        })?
+        assert db.conflicts("work")?.len() == 2
+        db.remove_branch("work", 1, .Cascade)?
+        assert db.branch_vertex("work",1)?.is_none()
+        assert db.branch_edge("work",1,"Imports",3)?.is_none()
+        db.edit_branch("work", Batch { vertices: [named(1,"base")] })?
+        assert db.branch_delta("work")?.deleted.is_empty()
+        assert db.branch_vertex("work",1)? == .Some(named(1,"base"))
+        assert db.branch_edge("work",1,"Imports",3)?.is_none()
+        for i in 0..2 {
+            if i == 1 { db.remove(3,.Cascade)? }
+            let main = db.as_of(db.revision()?)?
+            let work = db.view("work")?
+            let comparison = db.compare_main("work")?
+            assert comparison.main == changed_records(main, work)?
+            assert comparison.named == changed_records(work, main)?
+        }
+        let restored = Database.restore(tmp.join("restored")?, db.backup()?)?
+        defer restored.close_quiet()
+        assert restored.branch_delta("work")? == db.branch_delta("work")?
+        assert restored.branch_vertex("work", 4)? == .Some(named(4,"live"))
+        assert restored.branch_edge("work", 3, "Imports", 4)? == .Some(imports(3,4))
+        assert scrub_all(mut restored)? == restored.verify()?
+    }
+}
+
+test "single edit rewrites one vertex key in an existing wide overlay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.name_snapshot("pin")?
+        db.branch("many","pin")?
+        let rows: Vec<Vertex> = []
+        for id in 0..512 { rows.push(Vertex { id, kind: "Doc" }) }
+        db.edit_branch("many", Batch { vertices: rows })?
+        let before = db.raw.stats().next_seq
+        db.edit_branch("many", Batch { vertices: [Vertex { id: 200, kind: "Edited" }] })?
+        assert db.raw.stats().next_seq == before + 1
+        assert db.branch_vertex("many",200)? == .Some(Vertex { id: 200, kind: "Edited" })
+        assert db.branch_vertex("many",201)? == .Some(Vertex { id: 201, kind: "Doc" })
+        assert db.diff("many")?.vertices.len() == 512
+        db.drop_reference("many")?
+        assert db.verify()?.vertices == 0
+    }
+}
+
+test "overlay scrub rejects damaged, substituted and orphaned branch keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.name_snapshot("pin")?
+        db.branch("proposal", "pin")?
+        db.edit_branch("proposal", Batch { vertices: [named(1,"a")], edges: [imports(1,1)] })?
+        let owner = branch_key("proposal", name_key("File","a")?)?
+        scrub_damage(mut db, owner, b"00000000")?
+        scrub_damage(mut db, branch_key("proposal", vertex_key(1))?, b"bad")?
+        scrub_damage(mut db, branch_key("proposal", overlay_edge_key(imports(1,1))?)?, b"bad")?
+        let .Some(bytes) = db.raw.get(owner)? else { fail Error.Corrupt }
+        db.raw.put(branch_key("proposal", name_key("File","extra")?)?, bytes)?
+        let scrub: Option<Counts> = try scrub_all(mut db)
+        let verify: Option<Counts> = try db.verify()
+        assert scrub.is_none() && verify.is_none()
+    }
+}

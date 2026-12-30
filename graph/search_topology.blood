@@ -1,0 +1,104 @@
+namespace vein
+
+// A sidecar contains only link ordinals in ID insertion order. The
+// authoritative covered fragments supply current IDs, text and vectors.
+// Bind the cache to its options, revision and complete ordered input.
+priv fn topology_payload(index: SearchIndex, fingerprint: u64, limit: u64)
+    -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("VHN1")
+    out.push_u64_be(index.generation)
+    out.push_u64_be(fingerprint)
+    out.push_u64_be(index.graph.nodes.len())
+    for node in index.graph.nodes {
+        for layer in node.links {
+            if out.len() + 1 + layer.len() * 8 + 8 > limit { fail Error.TooLarge }
+            out.push_byte(layer.len().to_u8())
+            for target in layer { out.push_u64_be(target) }
+        }
+    }
+    let sum = std.hash.xxh64(out, 0)
+    out.push_u64_be(sum)
+    if out.len() > limit { fail Error.TooLarge }
+    out.into_vec()
+}
+
+// Height and entry depend only on ID and insertion order. Reject malformed
+// ordinals before any graph traversal. Discard partial links on a miss.
+priv fn restore_topology(mut index: SearchIndex, data: [u8], fingerprint: u64) -> bool {
+    if data.len() < 36 || !std.bytes.eq(data[..4], b"VHN1") { return false }
+    let end = data.len() - 8
+    if std.bytes.load_u64_be(data, 4) != index.generation ||
+       std.bytes.load_u64_be(data, 12) != fingerprint ||
+       std.bytes.load_u64_be(data, 20) != index.graph.nodes.len() ||
+       std.bytes.load_u64_be(data, end) != std.hash.xxh64(data[..end], 0) { return false }
+    let levels: Vec<u64> = []
+    for node in index.graph.nodes { levels.push(height(index.docs[node.slot].id)) }
+    let pos: u64 = 28
+    let entry: u64 = 0
+    for i in 0..levels.len() {
+        if levels[i] > levels[entry] { entry = i }
+        for layer in 0..levels[i] {
+            if pos == end { return false }
+            let degree = data[pos].to_u64()
+            pos += 1
+            if degree > 8 || degree * 8 > end - pos { return false }
+            let links: Vec<u64> = []
+            for _j in 0..degree {
+                let target = std.bytes.load_u64_be(data, pos)
+                pos += 8
+                if target >= levels.len() || target == i || levels[target] <= layer || links.contains(target) {
+                    return false
+                }
+                links.push(target)
+            }
+            index.graph.nodes[i].links.push(links)
+        }
+    }
+    if pos != end { return false }
+    index.graph.entry = entry
+    true
+}
+
+priv fn load_topology(mut index: SearchIndex, path: str, fingerprint: u64, limit: u64)
+    -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch { _ => return false }
+    restore_topology(mut index, data, fingerprint)
+}
+
+priv fn save_topology(index: SearchIndex, path: str, fingerprint: u64, limit: u64)
+    -> bool needs { std.sys.Fs } {
+    let data = topology_payload(index, fingerprint, limit) catch { _ => return false }
+    std.sys.Fs.write_atomic(path, data) catch { _ => return false }
+    true
+}
+
+priv fn cached_topology(db: Database, ix: Index, mut index: SearchIndex, policy: SearchCachePolicy,
+    mut stats: SearchCacheStats) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let mode = index.options.storage
+    let path = std.path.join(policy.topology_dir, "vein-hnsw-v1.cache")
+    // Construction needs normalized full precision vectors, even when
+    // packing for queries. Keep them until we know if the snapshot matches.
+    let fingerprint = load_search_fragments(db, ix, mut index, true)?
+    index.options.storage = mode
+    if load_topology(mut index, path, fingerprint, policy.max_topology_bytes) {
+        stats.topology_hits += 1
+        if mode == .HnswPacked {
+            for i in 0..index.graph.nodes.len() {
+                let unit = std.mem.replace(mut index.graph.nodes[i].full, [])
+                pack_vector(mut index.graph.nodes[i], unit)
+            }
+        }
+        return
+    }
+    let old = std.mem.replace(mut index.graph, VectorGraph {})
+    for i in 0..old.nodes.len() {
+        let slot = old.nodes[i].slot
+        let unit = std.mem.replace(mut old.nodes[i].full, [])
+        append_unit(mut index.graph, mode, slot, index.docs[slot].id, move unit)
+    }
+    stats.topology_builds += 1
+    if !save_topology(index, path, fingerprint, policy.max_topology_bytes) {
+        stats.topology_save_failures += 1
+    }
+}

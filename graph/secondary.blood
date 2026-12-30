@@ -35,6 +35,37 @@ priv fn append_scalar(mut key: std.bytes.Bytes, input: str) fails { Error } {
     if key.len() > 65526 { fail .TooLarge }
 }
 
+// Only reverse the prefix-free component, never its prefix or the ID suffix.
+priv fn append_component(mut key: std.bytes.Bytes, raw: str, descending: bool) fails { Error } {
+    let start = key.len()
+    append_scalar(mut key, raw)?
+    if descending {
+        let n = key.len()
+        let bytes = key.slice_mut(start, n)
+        for i in 0..n-start { bytes[i] = bytes[i] ^ 255 }
+    }
+}
+
+// Convert logical bounds to a half-open range in physical key order.
+// A reversed upper bound becomes the scan start and vice versa.
+priv fn scalar_bounds(prefix: std.bytes.Bytes, lower: Option<str>, upper: Option<str>,
+    exclude_lower: bool, include_upper: bool, descending: bool)
+    -> (std.bytes.Bytes, std.bytes.Bytes) fails { Error } {
+    let lo = prefix.clone()
+    let hi = prefix.clone()
+    let first = if descending { upper.clone() } else { lower.clone() }
+    let last = if descending { lower.clone() } else { upper.clone() }
+    if first is .Some(raw) {
+        append_component(mut lo, raw, descending)?
+        if (descending && !include_upper) || (!descending && exclude_lower) { lo = prefix_end(lo)? }
+    }
+    if last is .Some(raw) {
+        append_component(mut hi, raw, descending)?
+        if (descending && !exclude_lower) || (!descending && include_upper) { hi = prefix_end(hi)? }
+    } else { hi = prefix_end(prefix)? }
+    (lo, hi)
+}
+
 priv fn index_entries(ix: Index, row: Vertex, mut totals: Map<str, Corpus>) -> Vec<kv.Entry> fails { Error } {
     if ix.projected() { return projected_entries(ix, row)? }
     if ix.full_text { return text_entries(ix, row, mut totals)? }
@@ -49,7 +80,7 @@ priv fn secondary_entry(ix: Index, row: Vertex) -> Option<kv.Entry> fails { Erro
     for field in ix.fields {
         let .Some(raw) = property_json(row.props, field)? else { return .None }
         if raw == "null" { return .None }
-        append_scalar(mut key, raw)?
+        append_component(mut key, raw, ix.descending.contains(field))?
     }
     if !ix.unique { key.push_u64_be(row.id) }
     let value = std.bytes.Bytes.new()
@@ -116,18 +147,21 @@ pub fn Database.index_range(mut db: Database, name: str, prefix: [str],
     if limit == 0 { fail Error.InvalidLimit }
     let catalog = db.catalog()?
     let width: u64 = 0
+    let descending: Vec<bool> = []
     for ix in catalog.indexes {
-        if !ix.full_text && !ix.projected() && ix.name == name { width = ix.fields.len() }
+        if !ix.full_text && !ix.projected() && ix.name == name {
+            width = ix.fields.len()
+            for field in ix.fields { descending.push(ix.descending.contains(field)) }
+        }
     }
     if width == 0 || prefix.len() > width || (prefix.len() == width && (lower.is_some() || upper.is_some())) {
         fail Error.InvalidRecord
     }
-    let left = secondary_prefix(name)?
-    for part in prefix { append_scalar(mut left, part)? }
-    let right = left.clone()
-    if lower is .Some(lo) { append_scalar(mut left, lo)? }
-    if upper is .Some(hi) { append_scalar(mut right, hi)? }
-    else { right = prefix_end(right)? }
+    let key = secondary_prefix(name)?
+    for i in 0..prefix.len() {
+        append_component(mut key, prefix[i], descending[i])?
+    }
+    let (left, right) = scalar_bounds(key, lower, upper, false, false, prefix.len() < width && descending[prefix.len()])?
     let hits: Vec<IndexHit> = []
     if !(std.bytes.cmp(left, right) is .Less) { return hits }
     let bad = false

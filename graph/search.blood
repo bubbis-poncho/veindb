@@ -1,6 +1,6 @@
 namespace vein
 
-@derive(std.Json)
+@derive(std.Json, std.Eq)
 pub struct SearchOptions {
     pub kind: str,
     pub text_field: str = "",
@@ -125,10 +125,28 @@ priv fn check_search_limits(query: SearchQuery) fails { Error } {
        query.text_weight < 0.0 || query.text_weight > 1.0 { fail Error.InvalidLimit }
 }
 
+/// Counts one search. ID probes and exhaustive node visits are separate
+/// from cosine evaluations, which also include approximate graph routing.
+@derive(Copy)
+pub struct SearchWork {
+    pub id_probes: u64 = 0,
+    pub scanned_nodes: u64 = 0,
+    pub lexical_matches: u64 = 0,
+    pub cosines: u64 = 0,
+    pub qualified: u64 = 0,
+}
+
 /// Run against the snapshot, including after its owner has changed or closed.
 /// An ef of zero scans every eligible vector. An explicit ID restriction or
 /// a text filter always scores all matching vectors to avoid post-filter loss.
 pub fn SearchIndex.search(index: SearchIndex, query: SearchQuery) -> Vec<SearchHit> fails { Error } {
+    let work = SearchWork {}
+    index.search_analyze(query, mut work)?
+}
+
+pub fn SearchIndex.search_analyze(index: SearchIndex, query: SearchQuery, mut work: SearchWork)
+    -> Vec<SearchHit> fails { Error } {
+    work = SearchWork {}
     check_search_limits(query)?
     if index.words_only && query.mode != .Words { fail Error.InvalidRecord }
     let text = !query.text.is_empty()
@@ -146,7 +164,11 @@ pub fn SearchIndex.search(index: SearchIndex, query: SearchQuery) -> Vec<SearchH
         for id in ids { let _ = allowed.insert(id) }
     }
     if text {
-        let scores = lexical_scores(index.inverted, index.docs, query.text, query.mode)?
+        let scores = if !allowed.is_empty() && allowed.len() < index.docs.len() {
+            work.id_probes = allowed.len()
+            restricted_lexical(index, query, allowed.items_view())?
+        } else { lexical_scores(index.inverted, index.docs, query.text, query.mode)? }
+        work.lexical_matches = scores.len()
         for slot in scores.keys_view() {
             let id = index.docs[slot].id
             if !allowed.is_empty() && !allowed.contains(id) { continue }
@@ -155,34 +177,52 @@ pub fn SearchIndex.search(index: SearchIndex, query: SearchQuery) -> Vec<SearchH
             let score = lexical
             if vector {
                 let .Some(n) = index.docs[slot].vector else { continue }
+                work.cosines += 1
                 similarity = cosine(index.graph.nodes[n], unit)
                 if similarity < query.min_cosine || (query.strict_cosine && similarity == query.min_cosine) { continue }
                 let bounded = if query.mode == .Words { lexical / (1.0 + lexical) } else { lexical }
                 score = query.text_weight * bounded + (1.0 - query.text_weight) * (1.0 + similarity) / 2.0
             }
+            work.qualified += 1
             top_hit(mut hits, SearchHit { id, lexical, score, cosine: similarity }, query.limit)
+        }
+    } else if !allowed.is_empty() && allowed.len() < index.graph.nodes.len() {
+        for id in allowed.items_view() {
+            work.id_probes += 1
+            let .Some(slot) = index.by_id.lookup(id) else { continue }
+            let .Some(n) = index.docs[slot].vector else { continue }
+            work.cosines += 1
+            let score = cosine(index.graph.nodes[n], unit)
+            if score < query.min_cosine || (query.strict_cosine && score == query.min_cosine) { continue }
+            work.qualified += 1
+            top_hit(mut hits, SearchHit { id, lexical: 0.0, score, cosine: score }, query.limit)
         }
     } else if query.ef > 0 && allowed.is_empty() {
         // Preserve routing through retired nodes, but never dereference their old slots.
         let ef = std.num.min(query.ef, index.graph.nodes.len()) + index.graph.retired
-        let nearest = find_neighbors(index.graph, unit, ef)
+        let nearest = find_neighbors(index.graph, unit, ef, mut work)
         for i in index.graph.nodes.len() - index.graph.recent..index.graph.nodes.len() {
             if index.graph.nodes[i].retired { continue }
+            work.cosines += 1
             nearest.push(Neighbor { idx: i, score: cosine(index.graph.nodes[i], unit) })
         }
         for n in nearest {
             if index.graph.nodes[n.idx].retired { continue }
             if n.score < query.min_cosine || (query.strict_cosine && n.score == query.min_cosine) { continue }
             let id = index.docs[index.graph.nodes[n.idx].slot].id
+            work.qualified += 1
             top_hit(mut hits, SearchHit { id, lexical: 0.0, score: n.score, cosine: n.score }, query.limit)
         }
     } else {
         for node in index.graph.nodes {
+            work.scanned_nodes += 1
             if node.retired { continue }
             let id = index.docs[node.slot].id
             if !allowed.is_empty() && !allowed.contains(id) { continue }
+            work.cosines += 1
             let score = cosine(node, unit)
             if score < query.min_cosine || (query.strict_cosine && score == query.min_cosine) { continue }
+            work.qualified += 1
             top_hit(mut hits, SearchHit { id, lexical: 0.0, score, cosine: score }, query.limit)
         }
     }

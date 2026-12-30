@@ -88,27 +88,18 @@ priv fn index_path(q: Query, ix: Index, c: Catalog) -> Option<AccessPath> fails 
             }
         }
         if eq is .Some(s) {
-            append_scalar(mut key, s)?
+            append_component(mut key, s, ix.descending.contains(field))?
             width += 1
             continue
         }
         // Only the final field may vary, so equal sort keys are in ID order.
         // Sparse indexes cannot satisfy ORDER BY alone on a nullable field.
         if width + 1 != ix.fields.len() { return .None }
-        let ordered = !q.descending && matches_property(q.order_by, field)
+        let ordered = q.descending == ix.descending.contains(field) && matches_property(q.order_by, field)
         if min.is_none() && max.is_none() {
             if !ordered || (!non_null && !required_field(c, ix.kind, field)) { return .None }
         }
-        let lo = key.clone()
-        let hi = key.clone()
-        if min is .Some(s) {
-            append_scalar(mut lo, s)?
-            if exclude_min { lo = prefix_end(lo)? }
-        }
-        if max is .Some(s) {
-            append_scalar(mut hi, s)?
-            if include_max { hi = prefix_end(hi)? }
-        } else { hi = prefix_end(key)? }
+        let (lo, hi) = scalar_bounds(key, min, max, exclude_min, include_max, ix.descending.contains(field))?
         return .Some(AccessPath {
             plan: .Secondary, index_name: ix.name.clone(), equality_columns: width,
             ordering: sort_strategy(q, ordered), lo, hi,

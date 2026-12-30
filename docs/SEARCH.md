@@ -16,10 +16,47 @@ let ranked = db.search_current(index, vein.SearchQuery {
 Omit either field to enable one modality. Use dimensions zero when vector search is disabled. Missing and null values are sparse. Invalid types, inconsistent dimensions, zero vectors and nonfinite components fail the build. Missing both fields omits the row entirely.
 
 - `.Words` builds an inverted token index with ascending vertex IDs. Matching uses the union of query terms, BM25 k1 = 1.2 and b = 0.75. Duplicate query terms count once.
-- `.Substring` intersects trigram candidates and verifies the literal match. `.Fuzzy` ranks by the Jaccard similarity of distinct UTF-8 byte trigrams. Both use a literal fallback for fewer than three bytes. Case folding is ASCII only. Token characters are ASCII alphanumeric, underscore or non-ASCII bytes.
+- `.Substring` takes the shortest required trigram posting and verifies the literal match. `.Fuzzy` ranks by the Jaccard similarity of distinct UTF-8 byte trigrams. Both use a literal fallback for fewer than three bytes. Case folding is ASCII only. Token characters are ASCII alphanumeric, underscore or non-ASCII bytes.
 - `.Flat` keeps normalized f64 vectors for exhaustive cosine search. `.Packed` stores a byte per dimension and a per-vector rescaling factor. It saves component space at the cost of precision. The document source is unchanged.
 - `.Hnsw` and `.HnswPacked` construct hierarchical navigable small-world links with deterministic geometric levels, at most eight neighbors per layer and construction beam 32. For unfiltered vector-only queries, set ef at least as large as limit to traverse the graph. The default ef of zero scans all vectors. Quantized modes always score the compressed representation.
 - Set `ids` to restrict the query to allowed IDs. An explicitly empty list yields no results. A text filter or ID restriction scores all eligible vectors, even when ef is nonzero.
 - For hybrid queries a candidate must satisfy both modalities. The score interpolates the lexical signal and cosine mapped onto [0, 1]. BM25 uses x / (1 + x) for this combination. The lexical weight defaults to 0.5. Single-modality scores are unscaled. SearchHit exposes component scores and ties favor lower IDs.
 
 Building the projection reads all vertex records. It retains normalized text, term and trigram postings, vector components and optional graph links in memory. Group and validate input size accordingly. A deterministic recall test compares top-five nearest neighbors for twenty held-out 8-dimensional queries over 256 rows against uncompressed exhaustive cosine. Its threshold is 90 of 100 neighbor positions as unordered top-five intersections with ef 32. Accuracy on other workloads needs separate measurement.
+
+## Reusing a declared search index
+
+Create a cache once per named [search projection](INDEX_STORAGE.md) and storage mode. Pass it by mutable reference across requests. The [Web Explorer](../examples/web-explorer/main.blood) keeps its cache for the lifetime of the server.
+
+```blood
+let cache = vein.SearchCache.new("article_rank", .HnswPacked, vein.SearchCachePolicy {
+    max_bytes: 67108864,
+    max_pending: 256,
+})
+let hits = db.cached_search(mut cache, request)?
+let result = db.cached_hybrid(mut cache, query, budget)?
+let rows = db.cached_hybrid_sql(mut cache, statement, args, budget)?
+let stats = cache.stats()
+cache.clear()
+```
+
+Construction is lazy. Repeated reads at the same revision on the same handle reuse one projection. After a commit, the next request checks the catalog definition and calls [bounded refresh](REFRESH.md) for a compatible index. The cache rebuilds from covered fragments after an owner change, a changed definition or a gap in retained history. Dropping the declaration makes the next request fail. A failed refresh never serves the stale projection as current.
+
+Each cache retains one index. Its retention estimate charges for text, vector widths, documents, nodes, postings and posting lists. An estimate above `max_bytes` triggers eviction after the request, including query failures. Zero disables retention. The estimate excludes allocator capacity and transient build, refresh and query memory. Monitor actual process memory separately. `stats()` reports hits, builds, refreshes, evictions and estimated retained bytes. `clear()` evicts only the in-memory projection.
+
+### Optional HNSW topology file
+
+Set `SearchCachePolicy.topology_dir` to an existing, dedicated, trusted directory outside the database. Reserve a separate directory per cache. The implementation atomically replaces `vein-hnsw-v1.cache` there. An empty directory setting disables file I/O. Both HNSW modes support this option.
+
+On a cold load, the cache reads authoritative covering fragments and normalizes vectors. It checks the file format, revision, fingerprint of the declaration, mode and ordered fragments, node count, checksum, link degrees and layer membership. A matching file avoids HNSW link construction. Reopening still loads text and vectors. A malformed, oversized, stale or missing file triggers reconstruction. The optional file contains link ordinals and metadata only. Its checksum detects accidental damage. Treat the directory as trusted.
+
+Writes to the database never depend on the file. The cache saves a topology after a cold reconstruction. Incremental refreshes stay in memory, so a later reopen at a newer revision may reconstruct once. The default `max_topology_bytes` is 64 MiB. A failed or over-limit save increments `topology_save_failures` and leaves the working projection usable. `topology_hits` and `topology_builds` track cold loads with persistence enabled.
+
+### Measuring selective work
+
+```blood
+let work = vein.SearchWork {}
+let hits = index.search_analyze(request, mut work)?
+```
+
+`search_analyze` resets its counters for each request. An explicit, deduplicated vector allowlist shorter than the number of graph nodes uses direct ID probes. Dense filters scan nodes. Check `id_probes`, `scanned_nodes`, `lexical_matches`, `cosines` and `qualified` to distinguish traversal cost from scoring. The cosine count includes HNSW routing. For text, restricted scoring keeps corpus-wide BM25 statistics and exact fuzzy and substring semantics. A word query probes the smaller of the posting and allowed slot sets for each term.

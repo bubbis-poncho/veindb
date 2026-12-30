@@ -1,0 +1,65 @@
+namespace vein
+
+test "live cosine ranking scores only the last eligible version and promotes unseen winners" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cosine")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(search_fixture())?
+        let q = SearchQuery { vector: [1.0,0.0], limit: 2, ids: .Some([1,2,3,4,4,90]) }
+        let idx = db.search_index(search_config(.HnswPacked))?
+        let w = db.watch_vectors(idx, q, QueryBudget {})?
+        let empty = db.watch_vectors(idx, SearchQuery { vector: [1.0,0.0], ids: .Some([]) }, QueryBudget {})?
+        assert w.hits()[0].id == 2 && w.hits()[1].id == 4 && empty.hits().is_empty()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Doc", props: r#"{"vec":[-1,0]}"# },
+            Vertex { id: 5, kind: "Doc", props: r#"{"vec":[1,0]}"# },
+        ] })?
+        db.commit(Batch { vertices: [Vertex { id: 1, kind: "Doc", props: r#"{"vec":[1,0]}"# }] })?
+        let first = db.poll_vectors(mut w, 2)?
+        assert first.cosines == 1 && first.changed == [1,2,4] && w.hits()[0].id == 1
+        db.remove(2, .Restrict)?
+        let promoted = db.poll_vectors(mut w, 1)?
+        assert promoted.cosines == 0 && promoted.changed == [2,4]
+        let current = db.search_index(search_config(.HnswPacked))?.search(q)?
+        assert current.len() == w.hits().len()
+        for i in 0..current.len() {
+            assert current[i].id == w.hits()[i].id && current[i].score == w.hits()[i].score
+        }
+        let prior = w.revision()
+        db.commit(Batch { vertices: [Vertex { id: 1, kind: "Doc", props: r#"{"vec":[0,0]}"# }] })?
+        let failed: Option<VectorUpdate> = try db.poll_vectors(mut w, 1)
+        assert failed.is_none() && w.revision() == prior && w.hits()[0].id == 1
+        assert db.poll_vectors(mut empty, 10)?.cosines == 0 && empty.hits().is_empty()
+    }
+}
+
+test "live vector budgets charge future IDs and fail atomically on excess scores or expired history" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scores")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let idx = db.search_index(search_config(.Flat))?
+        let q = SearchQuery { vector: [1.0,0.0], ids: .Some([1,2,2]) }
+        let tiny: Option<VectorWatch> = try db.watch_vectors(idx, q, QueryBudget { max_bytes: 15 })
+        assert tiny.is_none()
+        let w = db.watch_vectors(idx, q, QueryBudget { max_bytes: 32 })?
+        let other = Database.create(tmp.join("second")?)?
+        defer other.close_quiet()
+        let wrong: Option<VectorUpdate> = try other.poll_vectors(mut w, 1)
+        assert wrong.is_none()
+        db.commit(search_fixture())?
+        let over: Option<VectorUpdate> = try db.poll_vectors(mut w, 1)
+        assert over.is_none() && w.hits().is_empty() && w.revision() == 1
+        db.remove(2, .Restrict)?
+        let result = db.poll_vectors(mut w, 2)?
+        assert result.changed == [1] && w.hits()[0].id == 1
+        db.remove(1, .Restrict)?
+        let head = db.revision()?
+        db.retain_from(head)?
+        let stale: Option<VectorUpdate> = try db.poll_vectors(mut w, 1)
+        assert stale.is_none() && w.hits()[0].id == 1 && w.revision() == 3
+    }
+}

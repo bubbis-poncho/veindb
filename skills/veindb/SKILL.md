@@ -42,6 +42,8 @@ blood --frozen build vein_abi --release --emit cdylib -o ./libvein.so
 4. **Choose the open mode.** Use `Database.open(path)` under tight virtual address-space limits. [Blood 0.0.27 kv](https://github.com/anomalyco/blood/blob/v0.0.27/pkg/kv/README.md) can retain up to 4 MiB of metadata per eligible table plus an index. Compare `Database.open_mapped(path)` when the process has room for file mappings.
 5. **Durable writes.** Call `db.reserve_writes(2097152)?` once before write bursts to switch Linux WAL commits to `fdatasync` on the reserved segment. Always finish with checked `db.close()?` so unused padding rotates cleanly.
 
+New stores use `vein/3`. Rebuild `vein/2` stores in fresh directories with the original data. Preserve older directories and their matching binaries until verification.
+
 ## Essential Blood Idioms
 
 ### Open, Commit, Walk, Close
@@ -111,7 +113,8 @@ let cypher = db.read(
 )?
 
 // Unified Hybrid SQL: Relational + BM25 + Vector + Graph Distance in ONE snapshot
-let idx = db.stored_search("rank", .HnswPacked)?
+// Construct once and reuse across requests, including after writes.
+let cache = vein.SearchCache.new("rank", .HnswPacked, vein.SearchCachePolicy {})
 let hsql = vein.HybridSql.prepare(r#"SELECT d.id, a.name, hybrid_score(d) AS score
     FROM Doc d JOIN Author a ON d.author = a.id
     WHERE d.price >= 10 AND text_match(d.text, 'energy')
@@ -120,7 +123,7 @@ let hsql = vein.HybridSql.prepare(r#"SELECT d.id, a.name, hybrid_score(d) AS sco
 let args = vein.HybridArgs { values: Map.new(), label: "Wrote", direction: .In }
 args.values.insert("v", .Vector([1.0, 0.0, 0.0, 0.0]))
 args.values.insert("root", .Scalar(.UInt(1)))
-let hits = db.hybrid_sql(idx, hsql, args, vein.QueryBudget {})?
+let hits = db.cached_hybrid_sql(mut cache, hsql, args, vein.QueryBudget {})?
 ```
 
 ### Time Travel, Copy-on-Write Branches & Reactive Subscriptions
@@ -128,6 +131,7 @@ let hits = db.hybrid_sql(idx, hsql, args, vein.QueryBudget {})?
 db.name_snapshot("baseline")?
 db.branch("experiment", "baseline")?
 db.edit_branch("experiment", changes)?
+let proposed = db.branch_vertex("experiment", 42)?
 let delta = db.diff("experiment")?   // Inspect exact vertex/edge diff
 db.merge("experiment")?              // Or db.drop_reference("experiment")?
 
@@ -140,6 +144,10 @@ let sub = db.subscribe_bound(
 let events = db.poll(mut sub, 16)?
 let agg = sub.total("A") // Option<vein.Aggregate { count, sum }>
 ```
+
+For historical point reads, use `db.vertex_as_of(id, revision)?` or `WHERE id=? AS OF REVISION ?`. To stream the newest matching rows, declare the sort field in `Index.descending` and use equality predicates on preceding fields. See [query planning](../../docs/query.md).
+
+Use [incremental watches](../../docs/WATCH.md) for ordered windows (`watch_ranked`), single-hop links (`watch_neighbors`) and exact cosine results (`watch_vectors`). Size the ranked watch budget for all qualifying rows. After reopening a store or losing the retained cursor, create a new watch.
 
 ### Transactions, Savepoints & Optimistic Concurrency
 ```blood

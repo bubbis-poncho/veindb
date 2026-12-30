@@ -1,0 +1,129 @@
+namespace vein
+
+test "retained identity seeks agree with journal replay through cascade, recreate and checkpoint" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("version-chain")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch {
+                vertices: [named(0, "source"), named(std.u64.MAX, "destination")],
+                edges: [imports(0, std.u64.MAX), imports(0, 0)],
+            })?
+            db.migrate(Catalog { version: 1 })?
+            db.flush()?
+            db.remove(0, .Cascade)?
+            db.commit(Batch { vertices: [named(0, "recreated")] })?
+            db.commit(Batch { edges: [imports(0, std.u64.MAX)] })?
+            db.commit(Batch { unlinks: [imports(0, std.u64.MAX)] })?
+            db.flush()?
+        }
+        db.close()?
+        let opened = Database.open_mapped(path)?
+        defer opened.close_quiet()
+        let floors: Vec<u64> = [1, 3, 4, 6, 7]
+        for floor in floors {
+            opened.retain_from(floor)?
+            let restored = Database.restore(tmp.join("copy-$floor")?, opened.backup()?)?
+            defer restored.close_quiet()
+            assert restored.verify()? == opened.verify()?
+            let expired: Option<Option<Vertex>> = try opened.vertex_as_of(0, floor - 1)
+            let future: Option<Option<Vertex>> = try restored.vertex_as_of(0, 8)
+            assert expired.is_none() && future.is_none()
+            for rev in floor..=7 {
+                let state = opened.as_of(rev)?
+                assert opened.catalog_as_of(rev)? == state.catalog
+                assert restored.catalog_as_of(rev)? == state.catalog
+                let ids: Vec<u64> = [0, 1, std.u64.MAX]
+                for id in ids {
+                    assert opened.vertex_as_of(id, rev)? == state.vertex(id)
+                    assert restored.vertex_as_of(id, rev)? == state.vertex(id)
+                    let edge = state.edge(0, "Imports", id)?
+                    assert opened.edge_as_of(0, "Imports", id, rev)? == edge
+                    assert restored.edge_as_of(0, "Imports", id, rev)? == edge
+                }
+            }
+        }
+    }
+}
+
+test "scalar AS OF restricts work to one vertex with normal residual predicates and budgets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("version-read")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let rows = Batch {}
+        for id in 0..256 { rows.vertices.push(named(id, "file-$id")) }
+        db.commit(rows)?
+        db.name_snapshot("origin")?
+        db.branch("proposal", "origin")?
+        db.edit_branch("proposal", Batch { vertices: [named(255, "branch")] })?
+        db.commit(Batch { vertices: [named(255, "now")] })?
+        let cap = QueryBudget { max_examined: 1, max_buffered_rows: 1 }
+        let sql = "SELECT name FROM File WHERE id=? AND name=? AS OF REVISION ?"
+        let old = db.read(sql, [.UInt(255), .Text("file-255"), .UInt(2)], cap)?
+        assert old.stats.plan == .Primary && old.stats.examined == 1
+        assert old.rows[0][0] == .Text("file-255")
+        assert db.read(sql, [.Int(255), .Text("file-255"), .Int(3)], cap)?.rows.is_empty()
+        assert db.read(sql, [.Int(256), .Text("now"), .Int(3)], cap)?.stats.examined == 0
+        let q = Query.prepare("SELECT name FROM File WHERE id=255")?
+        assert db.as_of(2)?.query(q, cap)?.stats == old.stats
+        let named_sql = "SELECT name FROM File WHERE id=255 AS OF ?"
+        assert db.read(named_sql, [.Text("origin")], cap)?.rows == old.rows
+        assert db.read(named_sql, [.Text("proposal")], cap)?.rows[0][0] == .Text("branch")
+        let small: Option<QueryResult> = try db.read(named_sql, [.Text("proposal")], QueryBudget { max_examined: 0 })
+        assert small.is_none()
+        let future: Option<QueryResult> = try db.read("SELECT id FROM File WHERE id=1 AS OF REVISION 4", [], cap)
+        assert future.is_none()
+    }
+}
+
+test "journal witnesses reject missing, substituted and orphaned history index entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("version-witness")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1, "a")] })?
+        let key = revision_key(vertex_key(1), 2)
+        let .Some(value) = db.raw.get(key)? else { fail Error.Corrupt }
+        db.raw.put(key, encode_vertex(named(1, "b"))?)?
+        let changed: Option<Counts> = try db.verify()
+        let changed_page: Option<Counts> = try scrub_all(mut db)
+        assert changed.is_none() && changed_page.is_none()
+        db.raw.delete(key)?
+        let missing: Option<Counts> = try db.verify()
+        let missing_page: Option<Counts> = try scrub_all(mut db)
+        assert missing.is_none() && missing_page.is_none()
+        db.raw.put(key, value)?
+        db.raw.put(revision_key(vertex_key(2), 2), value)?
+        let extra: Option<Counts> = try db.verify()
+        let extra_page: Option<Counts> = try scrub_all(mut db)
+        assert extra.is_none() && extra_page.is_none()
+    }
+}
+
+test "stores without the version index are refused before a historical query can miss data" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("version-format")?
+        defer tmp.close_quiet()
+        let path = tmp.join("legacy")?
+        let raw = kv.KvDb.open(path)?
+        {
+            errdefer raw.close_quiet()
+            raw.put(b"!", b"vein/2")?
+            let seq = std.bytes.Bytes.new()
+            seq.push_u64_be(1)
+            raw.put(b"S", seq)?
+        }
+        raw.close()?
+        let previous: Option<Database> = try Database.open(path)
+        if move previous is .Some(db) {
+            db.close_quiet()
+            assert false
+        }
+    }
+}

@@ -148,3 +148,71 @@ test "ordering reduces sampled work and top K refunds discarded text" {
         assert db.query(all, QueryBudget {})?.rows.len() == 3
     }
 }
+
+test "descending final key streams inclusive and exclusive logical ranges with ascending ID ties" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("desc")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..210 { batch.vertices.push(product(i,"s-$i",(i % 70).to_i64() - 35,true)) }
+        db.commit(batch)?
+        let q = Query.prepare("select id, price from Product where active=true and group='book' and price>-12 and price<=17 order by price desc limit 71")?
+        let expected = db.query(q, QueryBudget {})?
+        let c = products()
+        c.indexes[1].descending = ["price"]
+        db.migrate(c)?
+        let path = db.explain(q)?
+        assert path.ordering == .Source && path.index_name == "price"
+        let actual = db.query(q, QueryBudget { max_buffered_rows: 71, max_examined: 71, max_bytes: 71*64 })?
+        assert actual.rows == expected.rows && actual.stats.examined == 71
+        let book: Vec<str> = [r#""book""#]
+        let range = db.index_range("price", book, .Some("-1"), .Some("1"), 99)?
+        assert range.len() == 6 && range[0].id == 35 && range[5].id == 174
+        let exact = db.index_range("price", [r#""book""#, "0"], .None, .None, 1)?
+        assert exact[0].id == 35
+        let latest = Query.prepare("select id from Product where active=true and group='book' order by price desc limit 1")?
+        assert db.query(latest, QueryBudget { max_examined: 1 })?.rows[0][0] == .UInt(69)
+        db.commit(Batch { vertices: [product(0,"s-0",88,true)] })?
+        assert db.query(latest, QueryBudget { max_examined: 1 })?.rows[0][0] == .UInt(0)
+        let asc = q.clone()
+        asc.descending = false
+        assert db.explain(asc)?.ordering == .TopK
+    }
+}
+
+test "reversed scalar encodings preserve null sparsity, escaped strings, extrema and exact prefixes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("reverse")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "X", props: r#"{"p":true,"k":1}"# },
+            Vertex { id: 2, kind: "X", props: r#"{"p":false,"k":1}"# },
+            Vertex { id: 3, kind: "X", props: r#"{"p":-9223372036854775808,"k":1}"# },
+            Vertex { id: 4, kind: "X", props: r#"{"p":18446744073709551615,"k":1}"# },
+            Vertex { id: 5, kind: "X", props: r#"{"p":"a\u0000b","k":1}"# },
+            Vertex { id: 6, kind: "X", props: r#"{"p":"a","k":1}"# },
+            Vertex { id: 7, kind: "X", props: r#"{"p":null,"k":1}"# },
+            Vertex { id: 8, kind: "X", props: r#"{"p":false,"k":2}"# },
+        ] })?
+        let q = Query.prepare("select id,p from X where k=1 and p is not null order by p desc")?
+        let expected = db.query(q, QueryBudget {})?
+        let ix = Index { kind: "X", name: "r", fields: ["k","p"], descending: ["p","k"] }
+        db.migrate(Catalog { version: 1, indexes: [ix.clone()] })?
+        assert db.explain(q)?.ordering == .Source
+        assert db.query(q, QueryBudget {})?.rows == expected.rows
+        let text = db.index_range("r", ["1"], .Some(r#""a""#), .Some(r#""b""#), 8)?
+        assert text.len() == 2 && text[0].id == 5 && text[1].id == 6
+        let first = db.index_range("r", [], .Some("1"), .None, 1)?
+        assert first.len() == 1 && first[0].id == 8
+        let last = db.index_range("r", ["1"], .None, .Some("true"), 8)?
+        assert last.len() == 1 && last[0].id == 2
+        ix.descending = ["other"]
+        assert (try check_catalog(Catalog { version: 1, indexes: [ix.clone()] })).is_err()
+        ix.descending = ["p", "p"]
+        assert (try check_catalog(Catalog { version: 1, indexes: [ix] })).is_err()
+    }
+}

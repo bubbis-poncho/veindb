@@ -1,0 +1,111 @@
+namespace vein
+
+test "selective vector probes stay exact across slot moves, retired links, ties and strict thresholds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-selective")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(search_fixture())?
+        let modes: Vec<VectorStorage> = [.Flat, .Packed, .Hnsw, .HnswPacked]
+        for mode in modes {
+            let index = db.search_index(search_config(mode))?
+            let work = SearchWork {}
+            let query = SearchQuery { vector: [1.0,0.0], limit: 3, ids: .Some([999,2,2,5]) }
+            if linked(mode) { query.ef = 3 }
+            let sparse = index.search_analyze(query, mut work)?
+            assert sparse.len() == 1 && sparse[0].id == 2 && sparse[0].cosine == 1.0
+            assert work.id_probes == 3 && work.scanned_nodes == 0 && work.cosines == 1
+            query.ids = .Some([1,2,3,4,5])
+            let dense = index.search_analyze(query, mut work)?
+            assert dense.len() == 3 && dense[0].id == 2
+            assert work.id_probes == 0 && work.scanned_nodes == 4 && work.cosines == 4
+        }
+        let idx = db.search_index(search_config(.HnswPacked))?
+        db.remove(1,.Restrict)?
+        db.commit(Batch { vertices: [
+            Vertex { id: 2, kind: "Doc", props: r#"{"text":"database storage","vec":[0,1]}"# },
+            Vertex { id: 5, kind: "Doc", props: r#"{"text":"database","vec":[0,1]}"# },
+        ] })?
+        let update = db.refresh_search_bounded(mut idx, 10)?
+        assert update.retired == 2 && update.recent == 2 && !update.rebuilt_graph
+        let query = SearchQuery { vector: [0.0,1.0], limit: 2, ef: 2, ids: .Some([5,2,1,5]), min_cosine: 1.0 }
+        let work = SearchWork {}
+        let hits = idx.search_analyze(query, mut work)?
+        assert hits.len() == 2 && hits[0].id == 2 && hits[1].id == 5
+        assert work.id_probes == 3 && work.scanned_nodes == 0 && work.cosines == 2
+        query.strict_cosine = true
+        assert idx.search(query)?.is_empty()
+        query.ids = .Some([])
+        assert idx.search_analyze(query, mut work)?.is_empty() && work.cosines == 0
+    }
+}
+
+test "hybrid allowlist precedes broad vector and lexical inputs and keeps global lexical scores" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-ids")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(search_fixture())?
+        let index = db.search_index(search_config(.Hnsw))?
+        let q = HybridQuery {
+            kind: "Doc",
+            ranking: SearchQuery { vector: [1.0,0.0], limit: 1, ids: .Some([999,1,1]), ef: 2 },
+        }
+        let budget = QueryBudget { max_buffered_rows: 1, max_examined: 1, max_bytes: 8 }
+        let direct = db.hybrid(index, q, budget)?
+        assert direct.start == .Ids && direct.rows.len() == 1 && direct.rows[0].hit.id == 1
+        assert direct.work.input_ids == 1 && direct.work.cosines == 1
+        q.predicates = [Predicate { field: "id", op: .Ge, value: .UInt(1) }]
+        let modes: Vec<TextMatch> = [.Words, .Fuzzy, .Substring]
+        for mode in modes {
+            q.ranking.mode = mode
+            q.ranking.text = "database"
+            let ranked = db.hybrid(index, q, budget)?
+            let baseline = index.search(SearchQuery { text: "database", mode, vector: [1.0,0.0] })?
+            assert ranked.start == .Ids && ranked.rows.len() == 1
+            assert ranked.work.document_checks == 1 && ranked.work.lexical_matches == 1 && ranked.work.cosines == 1
+            let seen = false
+            for hit in baseline {
+                if hit.id == 1 {
+                    assert ranked.rows[0].hit.lexical == hit.lexical && ranked.rows[0].hit.score == hit.score
+                    seen = true
+                }
+            }
+            assert seen
+        }
+        q.ranking.ids = .Some([1,2])
+        let refused: Option<HybridResult> = try db.hybrid(index, q, budget)
+        assert refused.is_none()
+        q.ranking.ids = .Some([])
+        assert db.hybrid(index, q, budget)?.rows.is_empty()
+    }
+}
+
+test "selective allowlists remain viable when an ordered range probe is capped" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-capped")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        let ids: Vec<u64> = []
+        for id in 1..=128 {
+            batch.vertices.push(Vertex { id, kind: "Doc", props: r#"{"year":2026,"text":"common","vec":[1,0]}"# })
+            if id <= 40 { ids.push(id) }
+        }
+        db.commit(batch)?
+        db.migrate(Catalog { version: 1, indexes: [Index { name: "years", kind: "Doc", fields: ["year"] }] })?
+        let index = db.search_index(search_config(.Flat))?
+        let q = HybridQuery {
+            kind: "Doc", predicates: [Predicate { field: "year", op: .Ge, value: .UInt(2024) }],
+            ranking: SearchQuery { vector: [1.0,0.0], text: "common", limit: 2, ids: .Some(ids) },
+        }
+        let budget = QueryBudget { max_buffered_rows: 40, max_examined: 40 }
+        let result = db.hybrid(index, q, budget)?
+        assert result.start == .Ids && result.work.input_ids == 40
+        assert result.work.lexical_matches == 40 && result.work.cosines == 40
+        assert result.rows[0].hit.id == 1 && result.rows[1].hit.id == 2
+    }
+}

@@ -1,0 +1,105 @@
+namespace vein
+
+priv fn cache_seed(mut db: Database) needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.commit(search_fixture())?
+    db.migrate(Catalog { version: 1, indexes: [Index.search("rank", search_config(.Flat))] })?
+}
+
+test "cache reuses topology on reopen, rebuilds damaged or foreign topology and refreshes changed rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-cache")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let policy = SearchCachePolicy { topology_dir: tmp.path().clone() }
+        let cache = SearchCache.new("rank", .HnswPacked, policy)
+        let q = SearchQuery { vector: [1.0,0.0], ef: 4, limit: 3 }
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            cache_seed(mut db)?
+            assert cache.stats().builds == 0
+            assert db.cached_search(mut cache, q)?[0].id == 2
+            assert cache.stats().builds == 1 && cache.stats().topology_builds == 1
+            assert cache.stats().topology_save_failures == 0
+            let ranked = db.cached_hybrid(mut cache, HybridQuery { kind: "Doc", ranking: q.clone() }, QueryBudget {})?
+            assert ranked.rows[0].hit.id == 2
+            assert cache.stats().hits == 1 && cache.stats().retained_bytes > 0
+        }
+        db.close()?
+        let reopened = Database.open(path)?
+        defer reopened.close_quiet()
+        let expected = reopened.stored_search("rank", .HnswPacked)?.search(q)?
+        let actual = reopened.cached_search(mut cache, q)?
+        assert actual.len() == expected.len() && cache.stats().topology_hits == 1
+        for i in 0..actual.len() {
+            assert actual[i].id == expected[i].id && actual[i].score == expected[i].score
+        }
+        cache.clear()
+        std.sys.Fs.write(tmp.join("vein-hnsw-v1.cache")?, b"VHN1")?
+        assert reopened.cached_search(mut cache, q)?[0].id == 2
+        assert cache.stats().topology_builds == 2
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        let fixture = search_fixture()
+        fixture.vertices[1].props = r#"{"text":"database storage","vec":[-1,0]}"#
+        other.commit(fixture)?
+        other.migrate(Catalog { version: 1, indexes: [Index.search("rank", search_config(.Flat))] })?
+        assert reopened.revision()? == other.revision()?
+        assert other.cached_search(mut cache, q)?[0].id == 4
+        assert cache.stats().topology_builds == 3 && cache.stats().topology_hits == 1
+        other.remove(4, .Restrict)?
+        assert other.cached_search(mut cache, q)?[0].id == 1
+        assert cache.stats().refreshes == 1
+        other.remove(1, .Restrict)?
+        let head = other.revision()?
+        other.retain_from(head)?
+        assert other.cached_search(mut cache, q)?[0].id == 2
+        assert cache.stats().topology_builds == 4
+    }
+}
+
+test "cache evicts an oversize projection on successful and failed queries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-cache")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        cache_seed(mut db)?
+        let cache = SearchCache.new("rank", .Flat, SearchCachePolicy { max_bytes: 1 })
+        assert db.cached_search(mut cache, SearchQuery { text: "storage" })?[0].id == 2
+        assert cache.stats().evictions == 1 && cache.stats().retained_bytes == 0
+        let bad: Option<Vec<SearchHit>> = try db.cached_search(mut cache, SearchQuery { vector: [0.0] })
+        assert bad.is_none() && cache.stats().evictions == 2 && cache.stats().builds == 2
+    }
+}
+
+test "topology rechecks degree and level bounds even for an intact checksum" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-damaged-links")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        cache_seed(mut db)?
+        let policy = SearchCachePolicy { topology_dir: tmp.path().clone() }
+        let cache = SearchCache.new("rank", .Hnsw, policy)
+        let q = SearchQuery { vector: [1.0,0.0], ef: 4, limit: 3 }
+        let path = tmp.join("vein-hnsw-v1.cache")?
+        assert db.cached_search(mut cache, q)?[0].id == 2
+        let valid = std.sys.Fs.read(path)?
+        let size = valid.len() - 8
+        let body = valid.slice(0, size)
+        body[28] = 9
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(body)
+        bad.push_u64_be(std.hash.xxh64(body, 0))
+        std.sys.Fs.write(path, bad.into_vec())?
+        cache.clear()
+        assert db.cached_search(mut cache, q)?[0].id == 2
+        assert cache.stats().topology_builds == 2 && std.sys.Fs.read(path)? == valid
+        let tiny = SearchCache.new("rank", .Hnsw, SearchCachePolicy {
+            topology_dir: tmp.path().clone(), max_topology_bytes: 20,
+        })
+        assert db.cached_search(mut tiny, q)?[0].id == 2
+        assert tiny.stats().topology_save_failures == 1 && std.sys.Fs.read(path)? == valid
+    }
+}

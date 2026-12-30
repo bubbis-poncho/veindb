@@ -1,0 +1,163 @@
+namespace vein
+
+/// Fixed exact cosine query. Keep only scalar scores after seeding, so the
+/// caller may release the search index or reuse it for independent queries.
+pub struct VectorWatch {
+    priv owner: u64,
+    priv revision: u64,
+    priv options: SearchOptions,
+    priv budget: QueryBudget,
+    priv unit: Vec<f64>,
+    priv threshold: f64,
+    priv strict: bool,
+    priv limit: u64,
+    priv restricted: bool,
+    priv allowed: Set<u64> = Set.new(),
+    priv scores: Map<u64, f64> = Map.new(),
+    priv heap: WatchHeap = WatchHeap {},
+    priv visible: Vec<SearchHit> = [],
+}
+
+pub fn VectorWatch.revision(w: VectorWatch) -> u64 { w.revision }
+pub fn VectorWatch.hits(w: VectorWatch) -> [SearchHit] { w.visible.view_of() }
+
+/// Only IDs in the old or new window whose rank or score changed are returned.
+pub struct VectorUpdate {
+    pub changed: Vec<u64> = [],
+    pub cosines: u64 = 0,
+}
+
+priv fn score_before(scores: Map<u64, f64>, a: u64, b: u64) -> bool {
+    let x = scores.lookup(a) ?? -2.0
+    let y = scores.lookup(b) ?? -2.0
+    x > y || (x == y && a < b)
+}
+
+priv fn visible_vectors(mut heap: WatchHeap, scores: Map<u64, f64>, limit: u64) -> Vec<SearchHit> {
+    let hits: Vec<SearchHit> = []
+    for id in watch_heap_top(mut heap, limit, { a, b => score_before(scores, a, b) }) {
+        let score = scores.lookup(id) ?? 0.0
+        hits.push(SearchHit { id, score, cosine: score, lexical: 0.0 })
+    }
+    hits
+}
+
+priv fn VectorWatch.qualify(w: VectorWatch, node: VectorNode) -> Option<f64> {
+    let value = cosine(node, w.unit)
+    if value < w.threshold || (w.strict && value == w.threshold) { return .None }
+    .Some(value)
+}
+
+priv fn VectorWatch.capacity(w: VectorWatch) -> u64 {
+    std.num.min(w.budget.max_buffered_rows, (w.budget.max_bytes - 8 * w.allowed.len()) / 16)
+}
+
+pub fn Database.watch_vectors(mut db: Database, index: SearchIndex, query: SearchQuery, budget: QueryBudget)
+    -> VectorWatch needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != index.instance || db.revision()? != index.generation { fail Error.Conflict }
+    check_search_limits(query)?
+    if query.ef != 0 || !query.text.is_empty() || query.vector.is_empty() ||
+        query.vector.len() != index.options.dimensions || index.words_only { fail Error.InvalidRecord }
+    let w = VectorWatch {
+        owner: db.instance, revision: index.generation, options: index.options.clone(), budget,
+        unit: unit_vector(query.vector)?, threshold: query.min_cosine, strict: query.strict_cosine,
+        limit: query.limit, restricted: query.ids.is_some(),
+    }
+    if query.ids is .Some(ids) {
+        if ids.len() > budget.max_examined { fail Error.TooLarge }
+        for id in ids {
+            let _ = w.allowed.insert(id)
+            if w.allowed.len() > budget.max_bytes / 8 { fail Error.TooLarge }
+        }
+    }
+    let heap = WatchHeap {}
+    let ids = if w.restricted { w.allowed.items_view() } else { index.by_id.keys_view() }
+    if ids.len() > budget.max_examined { fail Error.TooLarge }
+    for id in ids {
+        let .Some(slot) = index.by_id.lookup(id) else { continue }
+        let .Some(n) = index.docs[slot].vector else { continue }
+        let .Some(score) = w.qualify(index.graph.nodes[n]) else { continue }
+        if w.scores.len() >= w.capacity() { fail Error.TooLarge }
+        w.scores.insert(id, score)
+        watch_heap_insert(mut heap, id, { a, b => score_before(w.scores, a, b) })
+    }
+    w.visible = visible_vectors(mut heap, w.scores, w.limit)
+    w.heap = move heap
+    w
+}
+
+priv fn changed_vector(w: VectorWatch, v: Vertex, mut out: VectorUpdate) -> Option<f64> fails { Error } {
+    if v.kind != w.options.kind || (w.restricted && !w.allowed.contains(v.id)) { return .None }
+    let .Some(raw) = property_json(v.props, w.options.vector_field)? else { return .None }
+    if raw == "null" { return .None }
+    let .Vector(vector) = typed_value(raw, .Vector)? else { fail Error.InvalidRecord }
+    if vector.len() != w.unit.len() { fail Error.InvalidRecord }
+    let node = VectorNode { slot: 0 }
+    let unit = unit_vector(vector)?
+    if w.options.storage == .Packed || w.options.storage == .HnswPacked { pack_vector(mut node, unit) }
+    else { node.full = move unit }
+    out.cosines += 1
+    w.qualify(node)
+}
+
+pub fn Database.poll_vectors(mut db: Database, mut w: VectorWatch, commits: u64)
+    -> VectorUpdate needs { std.sys.Fs } fails { Error, kv.Error } {
+    let end = watch_end(mut db, w.owner, w.revision, commits)?
+    let pos = end
+    let pending: Map<u64, Option<f64>> = Map.new()
+    let out = VectorUpdate {}
+    let left = w.budget.max_examined
+    while pos > w.revision {
+        pos -= 1
+        let events = db.changes(pos, 1)?
+        if events.len() != 1 { fail Error.Corrupt }
+        for id in events[0].deleted_ids() {
+            if left == 0 { fail Error.TooLarge }
+            left -= 1
+            if !pending.contains(id) { pending.insert(id, .None) }
+        }
+        for v in events[0].batch.vertices {
+            if left == 0 { fail Error.TooLarge }
+            left -= 1
+            if !pending.contains(v.id) { pending.insert(v.id, changed_vector(w, v, mut out)?) }
+        }
+    }
+    let count = w.scores.len()
+    let updates: Vec<u64> = []
+    for id in pending.keys_view() {
+        let score = pending.lookup(id) ?? .None
+        let old = w.scores.lookup(id)
+        if old == score { continue }
+        if old.is_some() { count -= 1 }
+        if score.is_some() { count += 1 }
+        updates.push(id)
+    }
+    if count > w.capacity() { fail Error.TooLarge }
+    w.revision = end
+    if updates.is_empty() { return out }
+    let heap = std.mem.replace(mut w.heap, WatchHeap {})
+    for id in updates {
+        watch_heap_erase(mut heap, id, { a, b => score_before(w.scores, a, b) })
+        let _ = w.scores.remove(id)
+    }
+    for id in updates {
+        let score = pending.lookup(id) ?? .None
+        if score is .Some(value) {
+            w.scores.insert(id, value)
+            watch_heap_insert(mut heap, id, { a, b => score_before(w.scores, a, b) })
+        }
+    }
+    let next = visible_vectors(mut heap, w.scores, w.limit)
+    w.heap = move heap
+    let changed: Set<u64> = Set.new()
+    for i in 0..std.num.max(next.len(), w.visible.len()) {
+        if i < next.len() && i < w.visible.len() &&
+            next[i].id == w.visible[i].id && next[i].score == w.visible[i].score { continue }
+        if i < next.len() { let _ = changed.insert(next[i].id) }
+        if i < w.visible.len() { let _ = changed.insert(w.visible[i].id) }
+    }
+    w.visible = move next
+    out.changed = changed.items_view().to_vec()
+    out.changed.sort()
+    out
+}

@@ -23,10 +23,14 @@ pub struct ScrubCursor {
     priv head: u64,
     priv floor: u64,
     priv journal: u64,
+    priv versions: u64 = 0,
+    priv expected_versions: u64 = 0,
     priv start: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv complete: bool = false,
     priv scanned: u64 = 0,
     priv live: Counts = Counts { vertices: 0, edges: 0 },
+    priv branch_owners: u64 = 0,
+    priv expected_branch_owners: u64 = 0,
     priv expected_names: u64 = 0,
     priv names: u64 = 0,
     priv back: u64 = 0,
@@ -54,6 +58,7 @@ pub fn Database.scrub(mut db: Database) -> ScrubCursor needs { std.sys.Fs } fail
 
 priv fn check_scrub_end(cursor: ScrubCursor) fails { Error } {
     if !cursor.header || cursor.journal != cursor.head || cursor.names != cursor.expected_names ||
+       cursor.versions != cursor.expected_versions || cursor.branch_owners != cursor.expected_branch_owners ||
        cursor.back != cursor.live.edges || cursor.indexes != cursor.expected_indexes ||
        !cursor.pending.is_empty() || cursor.history != cursor.catalog { fail .Corrupt }
 }
@@ -118,8 +123,15 @@ priv fn scrub_item(mut db: Database, mut cursor: ScrubCursor, item: kv.Entry,
             cursor.back += 1
         }
         'X' => scrub_secondary(mut cursor, item)?
-        'J' => scrub_journal(mut cursor, item, budget.max_bytes)?
+        'J' => {
+            let event = scrub_journal(mut cursor, item, budget.max_bytes)?
+            let before = page.probes
+            verify_revision(mut db, event, mut page, budget)?
+            cursor.expected_versions += page.probes - before
+        }
+        'R' => { cursor.versions += 1 }
         'H' => scrub_reference(cursor, item)?
+        'B' => scrub_overlay(mut db, mut cursor, item, mut page, budget)?
         _ => scrub_metadata(mut cursor, item)?
     }
 }

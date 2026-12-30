@@ -266,7 +266,7 @@ blood --frozen run web_explorer.main -- --db "$(mktemp -d)/atlas" --port 8080
 VeinDB is experimental and built on pre-alpha Blood `0.0.27`. Know the sharp edges before using it:
 
 - **Single-process store ownership:** One application owns each directory on a trusted local filesystem. No network server, replication, or clustering (by design).
-- **Pre-1.0 disk format:** `vein/1` and `vein/2` formats may evolve before 1.0. Keep source data rebuildable and test restores into fresh directories.
+- **Pre-1.0 disk format** — New stores use `vein/3` for indexed history and branch overlays. Rebuild `vein/2` data in a fresh directory. Preserve the original store with its matching binary until you verify the new one. See [history](docs/history.md).
 - **No encryption at rest yet:** `xxh64` protects against accidental corruption, not adversarial tampering. See [SECURITY.md](SECURITY.md).
 - **Bounded SQL & C ABI surface:** SQL covers 1 inner equi-`JOIN`, 1 `GROUP BY` key, rank windows, and uncorrelated `IN` subqueries. `libvein.so` currently targets Linux (`pthreads` for ABI v2 sessions) and exposes CRUD, transactions, optimistic concurrency, cursors, snapshots, and `SELECT`/`MATCH`/`EXPLAIN`; branches, hybrid SQL, and `SUBSCRIBE` are Blood-native today.
 - **Hardware qualification:** [Fault tests](docs/FAULTS.md) cover simulated power cuts and process termination. Physical power-loss testing remains open.

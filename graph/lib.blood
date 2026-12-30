@@ -131,7 +131,7 @@ priv fn existing(path: str, mapped: bool) -> Database
     let raw = if mapped { kv.KvDb.open_mapped(path, config())? } else { kv.KvDb.open_with(path, config())? }
     errdefer raw.close_quiet()
     let .Some(tag) = raw.get(b"!")? else { fail Error.WrongFormat }
-    if std.bytes.eq(tag, b"vein/2") {
+    if std.bytes.eq(tag, b"vein/3") {
         let .Some(seq) = raw.get(b"S")? else { fail Error.Corrupt }
         if seq.len() != 8 || std.bytes.load_u64_be(seq, 0) == 0 { fail Error.Corrupt }
     } else if !std.bytes.eq(tag, b"vein/1") { fail Error.WrongFormat }

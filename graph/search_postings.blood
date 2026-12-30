@@ -133,6 +133,7 @@ priv fn posting_index(mut db: Database, name: str, text: Option<str>) -> SearchI
         })?
         if fault is .Some(e) { fail e }
     }
+    index.by_id = move slots
     index
 }
 

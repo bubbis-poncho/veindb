@@ -75,7 +75,7 @@ priv fn temporal_read(mut db: Database, query: Query, time: TemporalSelection, a
     budget: QueryBudget) -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
     let start = temporal_start(time, args.len())?
     let q = query.bind(args[0..start])?
-    let (state, valid) = temporal_view(mut db, time, args, start)?
+    let (state, valid) = temporal_view(mut db, time, args, start, primary_filter(q))?
     historical_scan(state, q, budget, valid)?
 }
 
@@ -89,7 +89,8 @@ priv fn temporal_start(time: TemporalSelection, count: u64) -> u64 fails { Error
     count - slots
 }
 
-priv fn temporal_view(mut db: Database, time: TemporalSelection, args: [SqlValue], start: u64)
+priv fn temporal_view(mut db: Database, time: TemporalSelection, args: [SqlValue], start: u64,
+    point: Option<u64>)
     -> (Historical, Option<ValidTime>) needs { std.sys.Fs } fails { Error, kv.Error } {
     let pos = start
     let valid: Option<ValidTime> = .None
@@ -112,6 +113,17 @@ priv fn temporal_view(mut db: Database, time: TemporalSelection, args: [SqlValue
         }
     }
     if pos != args.len() { fail .InvalidRecord }
+    // Only a scalar ID equality without VALID AT can restrict the
+    // historical source. Valid time must validate every interval first.
+    if valid.is_none() {
+        if point is .Some(id) {
+            let state = Historical { revision }
+            let row = if name.is_empty() { db.vertex_as_of(id, revision)? }
+                else { db.branch_vertex(name, id)? }
+            if row is .Some(v) { state.rows.insert(id, v.clone()) }
+            return (state, .None)
+        }
+    }
     if !name.is_empty() { return (db.view(name)?, valid) }
     if revision == 0 { revision = db.revision()? }
     (db.as_of(revision)?, valid)

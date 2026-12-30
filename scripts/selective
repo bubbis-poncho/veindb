@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Run after scripts/check. The fixture is owned by this invocation.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d "$PWD/.selective.XXXXXXXX")
+trap 'rm -r -- "$work"' EXIT
+./vein-pilot selective "$work/store"

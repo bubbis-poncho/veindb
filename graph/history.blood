@@ -66,12 +66,26 @@ pub fn Database.history_start(mut db: Database) -> u64 needs { std.sys.Fs } fail
 
 pub fn Database.as_of(mut db: Database, revision: u64) -> Historical
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    let empty = kv.WriteBatch.new()
+    replay_prefix(mut db, revision, false, mut empty)?
+}
+
+// Retention already replays the prefix. Derive its version keys while
+// visiting those events, leaving later events and payloads untouched.
+priv fn replay_prefix(mut db: Database, revision: u64, prune: bool, mut batch: kv.WriteBatch)
+    -> Historical needs { std.sys.Fs } fails { Error, kv.Error } {
     let floor = db.history_start()?
     if revision < floor || revision > db.revision()? || floor == 0 { fail Error.InvalidRecord }
     let h = Historical { revision: floor - 1 }
     while h.revision < revision {
         let events = replay_page(mut db, h.revision, std.num.min(16, revision - h.revision))?
-        for event in events { h.apply(event)? }
+        for event in events {
+            h.apply(event)?
+            if prune {
+                if event.revision < revision { batch.delete(journal_key(event.revision)) }
+                for entry in revision_entries(event, true)? { batch.delete(entry.key) }
+            }
+        }
     }
     h
 }
@@ -91,11 +105,11 @@ priv fn ref_key(name: str) -> str fails { Error } {
     "H$name"
 }
 
-priv fn reference(mut db: Database, name: str) -> Reference needs { std.sys.Fs } fails { Error, kv.Error } {
+priv fn reference_header(mut db: Database, name: str) -> Reference needs { std.sys.Fs } fails { Error, kv.Error } {
     let .Some(data) = db.raw.get(ref_key(name)?)? else { fail Error.InvalidRecord }
     let text = std.text.from_utf8(data) catch { _ => fail Error.Corrupt }
     let mark = decode_reference(text)?
-    if mark.name != name { fail Error.Corrupt }
+    if mark.name != name || mark.delta != (Batch {}) || !mark.deleted.is_empty() { fail Error.Corrupt }
     mark
 }
 
@@ -112,15 +126,25 @@ pub fn Database.name_snapshot(mut db: Database, name: str) needs { std.sys.Fs } 
 pub fn Database.branch(mut db: Database, name: str, from: str) needs { std.sys.Fs } fails { Error, kv.Error } {
     let key = ref_key(name)?
     if db.raw.contains(key)? { fail Error.AlreadyExists }
-    let mark = reference(mut db, from)?
+    let mark = reference_header(mut db, from)?
+    let batch = kv.WriteBatch.new()
+    if mark.writable {
+        let prefix = branch_key(from, b"")?
+        for item in db.raw.scan_prefix(prefix)? {
+            batch.put(branch_key(name, item.key.view_of()[prefix.len()..])?, item.value)
+        }
+    }
     mark.name = name.clone()
     mark.writable = true
-    db.raw.put(key, encode_reference(mark))?
+    batch.put(key, encode_reference(mark))
+    publish_batch(mut db, batch)?
 }
 
 pub fn Database.drop_reference(mut db: Database, name: str) needs { std.sys.Fs } fails { Error, kv.Error } {
-    let _ = reference(mut db, name)?
-    db.raw.delete(ref_key(name)?)?
+    let _ = reference_header(mut db, name)?
+    let batch = kv.WriteBatch.new()
+    erase_reference(mut db, mut batch, name)?
+    publish_batch(mut db, batch)?
 }
 
 pub fn Database.view(mut db: Database, name: str) -> Historical needs { std.sys.Fs } fails { Error, kv.Error } {
@@ -194,11 +218,16 @@ pub fn Database.diff(mut db: Database, branch: str) -> Batch needs { std.sys.Fs 
 pub fn Database.conflicts(mut db: Database, branch: str) -> Vec<str>
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let mark = reference(mut db, branch)?
+    branch_conflicts(mut db, mark)?
+}
+
+priv fn branch_conflicts(mut db: Database, mark: Reference) -> Vec<str>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
     if !mark.writable { fail Error.InvalidRecord }
-    let base = db.as_of(mark.base)?
+    let pinned = db.catalog_as_of(mark.base)?
     let conflicts: Vec<str> = []
     let current = db.catalog()?
-    if current != base.catalog && mark.schema != .Some(current.clone()) { conflicts.push("schema") }
+    if current != pinned && mark.schema != .Some(current.clone()) { conflicts.push("schema") }
     let changed: Set<u64> = Set.new()
     for id in mark.deleted { let _ = changed.insert(id) }
     for v in mark.delta.vertices { let _ = changed.insert(v.id) }
@@ -208,8 +237,8 @@ pub fn Database.conflicts(mut db: Database, branch: str) -> Vec<str>
                 if !changed.contains(owner) { conflicts.push("name ${v.name}") }
             }
         }
-        for ix in base.catalog.indexes {
-            if !ix.unique || mark.schema.is_some() || current != base.catalog { continue }
+        for ix in pinned.indexes {
+            if !ix.unique || mark.schema.is_some() || current != pinned { continue }
             let .Some(entry) = secondary_entry(ix, v)? else { continue }
             if db.raw.get(entry.key)? is .Some(existing) {
                 if existing.len() < 8 { fail Error.Corrupt }
@@ -217,25 +246,26 @@ pub fn Database.conflicts(mut db: Database, branch: str) -> Vec<str>
             }
         }
         let now = db.vertex(v.id)?
-        if now != base.vertex(v.id) && now != .Some(v.clone()) { conflicts.push("vertex ${v.id}") }
+        if now != db.vertex_as_of(v.id, mark.base)? && now != .Some(v.clone()) { conflicts.push("vertex ${v.id}") }
     }
     for e in mark.delta.edges {
         let now = db.edge(e.src, e.label, e.dst)?
-        if now != base.edge(e.src, e.label, e.dst)? && now != .Some(e.clone()) {
+        if now != db.edge_as_of(e.src, e.label, e.dst, mark.base)? && now != .Some(e.clone()) {
             conflicts.push("edge ${e.src} ${e.label} ${e.dst}")
         }
         let endpoints: Vec<u64> = [e.src, e.dst]
         for id in endpoints {
-            if base.rows.contains(id) && !db.raw.contains(vertex_key(id))? { conflicts.push("endpoint $id") }
+            if !db.raw.contains(vertex_key(id))? && db.vertex_as_of(id, mark.base)?.is_some() { conflicts.push("endpoint $id") }
         }
     }
     for e in mark.delta.unlinks {
         let now = db.edge(e.src, e.label, e.dst)?
-        if now.is_some() && now != base.edge(e.src, e.label, e.dst)? {
+        if now.is_some() && now != db.edge_as_of(e.src, e.label, e.dst, mark.base)? {
             conflicts.push("edge ${e.src} ${e.label} ${e.dst}")
         }
     }
     if extended(mark) {
+        let base = db.as_of(mark.base)?
         let head = db.revision()?
         let main = db.as_of(head)?
         deletion_conflicts(base, main, mark, mut conflicts)?
@@ -255,8 +285,8 @@ pub fn Database.conflicts(mut db: Database, branch: str) -> Vec<str>
 }
 
 pub fn Database.merge(mut db: Database, branch: str) needs { std.sys.Fs } fails { Error, kv.Error } {
-    if !db.conflicts(branch)?.is_empty() { fail Error.Conflict }
     let mark = reference(mut db, branch)?
+    if !branch_conflicts(mut db, mark)?.is_empty() { fail Error.Conflict }
     if extended(mark) { publish_branch(mut db, mark)? }
     else {
         let c = db.catalog()?
@@ -268,13 +298,12 @@ pub fn Database.merge(mut db: Database, branch: str) needs { std.sys.Fs } fails 
 pub fn Database.retain_from(mut db: Database, revision: u64) needs { std.sys.Fs } fails { Error, kv.Error } {
     let floor = db.history_start()?
     if revision == floor { return }
-    let state = db.as_of(revision)?
+    let batch = kv.WriteBatch.new()
+    let state = replay_prefix(mut db, revision, true, mut batch)?
     let head = db.revision()?
     let _ = validate_references(mut db, revision, head)?
-    let batch = kv.WriteBatch.new()
-    for seq in floor..revision { batch.delete(journal_key(seq)) }
     let event = Change { revision, batch: state.snapshot_batch()?, schema: .Some(state.catalog.clone()) }
-    batch.put(journal_key(revision), encode_change(event))
+    stage_revision(mut batch, event)?
     let point = std.bytes.Bytes.new()
     point.push_u64_be(revision)
     batch.put(b"F", point)
@@ -284,13 +313,20 @@ pub fn Database.retain_from(mut db: Database, revision: u64) needs { std.sys.Fs 
 priv fn validate_references(mut db: Database, floor: u64, head: u64) -> u64
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let records = db.raw.scan_prefix(b"H")?
+    let total = records.len()
     for entry in records {
         let name = std.text.from_utf8_slice(entry.key.view_of()[1..]) catch { _ => fail Error.Corrupt }
         let mark = reference(mut db, name)?
         if mark.base < floor { fail Error.Conflict }
         if mark.base > head { fail Error.Corrupt }
+        let schema = if mark.schema is .Some(c) { c.clone() } else { catalog_version(db, mark.base)? }
+        let expected = overlay_pairs(mark, schema)?
+        for key in expected.keys_view() {
+            if db.raw.get(branch_key(name, key)?)? != expected.lookup(key) { fail Error.Corrupt }
+        }
+        total += expected.len()
     }
-    records.len()
+    total
 }
 
 priv fn Historical.image(h: Historical) -> Image fails { Error } {
@@ -483,9 +519,10 @@ priv fn changed_records(from: Historical, to: Historical) -> Batch fails { Error
 pub fn Database.compare_main(mut db: Database, name: str) -> Comparison
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let mark = reference(mut db, name)?
-    let main = db.as_of(db.revision()?)?
-    let named = db.view(name)?
-    let conflicts: Vec<str> = if mark.writable { db.conflicts(name)? } else { [] }
+    let main = Historical { revision: db.revision()?, catalog: db.catalog()? }
+    let named = Historical { revision: mark.base, catalog: db.branch_catalog(name)? }
+    compare_touched(mut db, mark, mut main, mut named)?
+    let conflicts: Vec<str> = if mark.writable { branch_conflicts(mut db, mark)? } else { [] }
     Comparison {
         named: changed_records(named, main)?, main: changed_records(main, named)?,
         schema_changed: named.catalog != main.catalog, conflicts,
