@@ -192,7 +192,26 @@ priv fn native_object(bytes: [u8], layout: VertexLayout) -> str fails { Error } 
         let span = native_span(bytes, layout, pos)?
         if layout.props == layout.end {
             let key = std.text.from_utf8_slice(bytes[span.key..span.tag]) catch { _ => fail Error.Corrupt }
-            out.push(native_gap(key, i))
+            // Emit simple keys directly into the result. Unusual spelling
+            // and escaping still go through the standard JSON encoder.
+            out.push(if i == 0 { "{" } else { "," })
+            let simple = true
+            for j in 0..key.len() {
+                let b = key.byte(j)
+                if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+                    (b >= '0' && b <= '9') || b == '_') {
+                    simple = false
+                    break
+                }
+            }
+            if simple {
+                out.push("\"")
+                out.push(key)
+                out.push("\":")
+            } else {
+                out.push(std.json.encode(key))
+                out.push(":")
+            }
         } else {
             if gap + 4 > layout.end { fail .Corrupt }
             let size = std.bytes.load_u32_be(bytes, gap).to_u64()
@@ -201,7 +220,14 @@ priv fn native_object(bytes: [u8], layout: VertexLayout) -> str fails { Error } 
             out.push(std.text.from_utf8_slice(bytes[gap..gap + size]) catch { _ => fail Error.Corrupt })
             gap += size
         }
-        out.push(scalar_json(bytes, span)?)
+        let tag = bytes[span.tag]
+        if tag == 3 || tag == 4 {
+            let n = scalar_magnitude(bytes[span.tag + 1..span.end], tag == 4)?
+            if tag == 4 { out.push("-") }
+            std.text.push_u64(mut out, n)
+        } else {
+            out.push(scalar_json(bytes, span)?)
+        }
         pos = span.end
     }
     if pos != layout.props { fail .Corrupt }
