@@ -60,6 +60,64 @@ priv fn validate_branch_rows(h: Historical) fails { Error } {
     check_uniques(h)?
 }
 
+// Only a branch still pinned at head can use the live owner indexes.
+// Include owners outside the patch so normal uniqueness checks see conflicts
+// as well as key swaps and claims released by deletions.
+priv fn branch_owners(mut db: Database, catalog: Catalog, batch: Batch, mut ids: Set<u64>)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    for v in batch.vertices {
+        let keys: Set<Vec<u8>> = Set.new()
+        historical_keys(catalog, v, mut keys, true)?
+        for key in keys.items_view() {
+            let .Some(owner) = db.raw.get(key)? else { continue }
+            if owner.len() < 8 { fail Error.Corrupt }
+            let _ = ids.insert(std.bytes.load_u64_be(owner, 0))
+        }
+    }
+}
+
+// Build the subset needed by apply_reference and delete_rows. Both the
+// existing overlay and the new patch can replace, unlink or restore edges.
+// A schema change requires all rows and a diverged head needs pinned data.
+priv fn deletion_base(mut db: Database, mark: Reference, edit: BranchDelta, catalog: Catalog)
+    -> Historical needs { std.sys.Fs } fails { Error, kv.Error } {
+    let ids: Set<u64> = Set.new()
+    let edges: Map<Vec<u8>, Edge> = Map.new()
+    comparison_keys(mark.delta, mark.deleted, mut ids, mut edges)?
+    comparison_keys(edit.batch, edit.deleted, mut ids, mut edges)?
+    branch_owners(mut db, catalog, mark.delta, mut ids)?
+    branch_owners(mut db, catalog, edit.batch, mut ids)?
+    let base = Historical { revision: mark.base, catalog: catalog.clone() }
+    for key in edges.keys_view() {
+        let .Some(e) = edges.get_view(key) else { fail Error.Corrupt }
+        let _ = ids.insert(e.src)
+        let _ = ids.insert(e.dst)
+        if db.raw.get(key)? is .Some(value) { base.links.insert(key.clone(), decode_edge(key, value)?) }
+    }
+    for id in ids.items_view() {
+        if db.vertex(id)? is .Some(v) { base.rows.insert(id, v) }
+    }
+    // O keys sort by label. Check both endpoints in a single scan and
+    // retain only incident rows, including self-loops and prior unlinks.
+    let deleted: Set<u64> = Set.new()
+    for id in mark.deleted { let _ = deleted.insert(id) }
+    for id in edit.deleted { let _ = deleted.insert(id) }
+    let corrupt = false
+    let _ = db.raw.scan_prefix_each_while(b"O", { key, value =>
+        let size = key.len()
+        if size < 20 || std.bytes.load_u16_be(key, 1).to_u64() + 19 != size {
+            corrupt = true
+        } else if deleted.contains(std.bytes.load_u64_be(key, size - 16)) ||
+                  deleted.contains(std.bytes.load_u64_be(key, size - 8)) {
+            if (try decode_edge(key, value)) is .Ok(e) { base.links.insert(key.to_vec(), e) }
+            else { corrupt = true }
+        }
+        !corrupt
+    })?
+    if corrupt { fail Error.Corrupt }
+    base
+}
+
 /// Apply edits, deletions and an optional candidate schema in one reference
 /// update. A pending catalog is one version ahead of the pinned base.
 /// Passing a new candidate at that version replaces the pending migration.
@@ -67,15 +125,20 @@ pub fn Database.revise_branch(mut db: Database, name: str, edit: BranchDelta, mo
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let head = reference_header(mut db, name)?
     if !head.writable { fail Error.InvalidRecord }
-    if edit.schema.is_none() && edit.deleted.is_empty() && head.schema.is_none() {
+    let aligned: Option<Catalog> = .None
+    if edit.schema.is_none() && head.schema.is_none() {
         let pinned = db.catalog_as_of(head.base)?
         if pinned == db.catalog()? {
-            revise_overlay(mut db, head, pinned, edit.batch)?
-            return
+            if edit.deleted.is_empty() {
+                revise_overlay(mut db, head, pinned, edit.batch)?
+                return
+            }
+            if head.base == db.revision()? { aligned = .Some(pinned) }
         }
     }
     let mark = reference(mut db, name)?
-    let base = db.as_of(mark.base)?
+    let base = if aligned is .Some(c) { deletion_base(mut db, mark, edit, c)? }
+        else { db.as_of(mark.base)? }
     let h = base.clone()
     apply_reference(mut h, mark)?
     let deleted = edit.deleted.clone()

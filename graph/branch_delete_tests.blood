@@ -1,0 +1,141 @@
+namespace vein
+
+test "head branch deletion retains prior overrides and unlinks only original edges" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("head-delete")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let original = Edge { src: 2, dst: 1, label: "Uses", props: r#"{"old":1}"# }
+        db.commit(Batch {
+            vertices: [named(1,"a"), named(2,"b"), named(3,"c"), named(4,"d"), named(5,"e")],
+            edges: [imports(1,2), imports(2,2), original.clone(), imports(3,4), imports(5,5)],
+        })?
+        let rev = db.revision()?
+        db.name_snapshot("pin")?
+        db.branch("cut","pin")?
+        db.edit_branch("cut", Batch {
+            vertices: [named(1,"first"), named(6,"temporary")],
+            edges: [Edge { src: 2, dst: 1, label: "Uses" }, imports(6,2), imports(1,3)],
+            unlinks: [imports(1,2)],
+        })?
+        let before = db.backup()?
+        let restricted = try { db.remove_branch("cut", 2, .Restrict)?; false } catch {
+            Error.HasEdges => true
+            e => fail e
+        }
+        assert restricted && db.backup()? == before
+        let edit = BranchDelta { deleted: [6,2] }
+        let base = deletion_base(mut db, reference(mut db, "cut")?, edit, db.catalog()?)?
+        assert !base.rows.contains(5) && base.edge(5, "Imports", 5)?.is_none()
+        db.revise_branch("cut", edit, .Cascade)?
+        let changes = db.branch_delta("cut")?
+        assert changes.deleted == [2]
+        assert changes.batch.unlinks == [original, imports(1,2), imports(2,2)]
+        assert changes.batch.edges == [imports(1,3)] && changes.batch.vertices == [named(1,"first")]
+        db.remove_branch("cut", 4, .Cascade)?
+        assert db.branch_delta("cut")?.deleted == [2,4]
+        let expected = changed_records(db.view("cut")?, Historical { revision: 0 })?
+        assert db.conflicts("cut")?.is_empty()
+        db.merge("cut")?
+        assert db.revision()? == rev + 1
+        assert changed_records(db.as_of(rev + 1)?, Historical { revision: 0 })? == expected
+        assert db.verify()? == Counts { vertices: 3, edges: 2 }
+        assert db.view("pin")?.counts() == Counts { vertices: 5, edges: 5 }
+        assert scrub_all(mut db)? == db.verify()?
+    }
+}
+
+test "deletion checks untouched owners and releases staged names and unique indexes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("head-owner")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [named(1,"a"), named(2,"b"), product(3,"c",1,true), product(4,"d",2,true)],
+            edges: [imports(1,3)],
+        })?
+        db.migrate(products())?
+        db.name_snapshot("pin")?
+        db.branch("cut","pin")?
+        db.edit_branch("cut", Batch {
+            vertices: [named(1,"staged"), product(3,"pending",3,true)], unlinks: [imports(1,3)],
+        })?
+        let before = db.backup()?
+        for v in [named(5,"b"), product(5,"d",5,true)] {
+            let conflict = BranchDelta { deleted: [1,3], batch: Batch { vertices: [v.clone()] } }
+            let duplicate = try { db.revise_branch("cut", conflict, .Restrict)?; false } catch {
+                Error.Duplicate => true
+                e => fail e
+            }
+            assert duplicate && db.backup()? == before
+        }
+        db.revise_branch("cut", BranchDelta {
+            deleted: [1,3], batch: Batch { vertices: [named(5,"staged"), product(6,"pending",2,true)] },
+        }, .Restrict)?
+        db.merge("cut")?
+        assert db.resolve("File","staged")? == .Some(5) && db.resolve("File","a")?.is_none()
+        assert db.index_range("sku", [r#""pending""#], .None, .None, 1)?[0].id == 6
+        assert db.verify()? == Counts { vertices: 4, edges: 0 }
+    }
+}
+
+test "head merge rejects a damaged cascade without publishing any changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("head-unlink")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a"),named(2,"b")], edges: [imports(1,2)] })?
+        db.name_snapshot("pin")?
+        db.branch("cut","pin")?
+        db.remove_branch("cut", 2, .Cascade)?
+        let unlinked = branch_key("cut", overlay_edge_key(imports(1,2))?)?
+        db.raw.delete(unlinked)?
+        let seq = db.raw.stats().next_seq
+        let corrupt = try { db.merge("cut")?; false } catch {
+            Error.Corrupt => true
+            e => fail e
+        }
+        assert corrupt && db.raw.stats().next_seq == seq
+        assert db.vertex(2)?.is_some() && db.branch_delta("cut")?.deleted == [2]
+    }
+}
+
+test "failed head deletion and merge leave overlay and both adjacency keys unchanged" {
+    for merge in [false, true] {
+        for at in 1..=2 {
+            provide { WitnessDisk } {
+                let prior: Vec<u8> = []
+                provide { std.sys.SimFs } {
+                    let db = Database.create("/db")?
+                    {
+                        errdefer db.close_quiet()
+                        db.commit(Batch { vertices: [named(1,"a"), named(2,"b")], edges: [imports(1,2)] })?
+                        db.name_snapshot("pin")?
+                        db.branch("cut","pin")?
+                        db.edit_branch("cut", Batch { vertices: [named(1,"first")] })?
+                        if merge { db.remove_branch("cut", 2, .Cascade)? }
+                        prior = db.backup()?
+                    }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+                    let attempt: Option<()> = if merge { try db.merge("cut") }
+                        else { try db.remove_branch("cut", 2, .Cascade) }
+                    let report = FaultLog.report()
+                    std.sim.Disk.crash(800 + at)
+                    db.close_quiet()
+                    assert attempt.is_none() && report.eio == 1
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                provide { std.sys.SimFs } {
+                    let db = Database.open("/db")?
+                    defer db.close_quiet()
+                    assert db.backup()? == prior
+                    assert db.verify()? == Counts { vertices: 2, edges: 1 }
+                    assert db.branch_vertex("cut", 2)?.is_none() == merge
+                }
+            }
+        }
+    }
+}
