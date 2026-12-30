@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Interrupt multilevel compaction on a disposable Linux filesystem. No physical power cuts."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import select
+import shutil
+import signal
+import subprocess as sp
+import tempfile
+
+SCRIPTS = Path(__file__).resolve().parent
+RECOVERY = runpy.run_path(str(SCRIPTS/'recovery'))
+require = RECOVERY['require']
+digest = RECOVERY['digest']
+OWNERS = RECOVERY['OWNERS']
+# Control, L1→2 publication, L2→3 publication, then two sides of L2 retirement.
+CUTS = (None, *range(13, 17), *range(17, 21), 21, 22)
+
+
+def expected(seed):
+    event, batch, vertex = (RECOVERY[k] for k in ('event', 'batch', 'vertex'))
+    events = [event(1, schema=RECOVERY['EMPTY']),
+              event(2, batch([vertex(1, seed), vertex(2)])),
+              event(3, batch([vertex(1, seed+1)])),
+              dict(event(4), removed=2)]
+    return dict(header='VEINDB03', summary=[4, 1, 1, 0], body=dict(events=events, marks=[]))
+
+
+def check_control(labels):
+    """Prove the two identities on a clean run before selecting their cut indices."""
+    require(len(labels) == 24 and labels[0] == 'ready 4' and labels[-1] == 'complete 4',
+            'incomplete clean run')
+
+    def publication(start, level, count):
+        require(labels[start:start+3] == ['before-current', 'after-current', 'before-sync'],
+                'missing CURRENT rename or directory sync')
+        marker, payload = labels[start+3].split(' ', 1)
+        levels = json.loads(payload)
+        require(marker == 'after-sync' and len(levels) == 5
+                and all(len(ids) == (count if i == level else 0) for i, ids in enumerate(levels)),
+                'unexpected level layout')
+        ids = levels[level]
+        require(len(set(ids)) == count and all(type(i) is int and i > 0 for i in ids), 'invalid table IDs')
+        return ids
+
+    def retire(start, ids):
+        for i, table in enumerate(ids):
+            name = f'sst-{table:08x}.sst'
+            require(labels[start+2*i:start+2*i+2] == [f'before-retire {name}', f'after-retire {name}'],
+                    'wrong SST retired')
+
+    flushed = publication(1, 0, 2)
+    merged = publication(5, 1, 1)
+    retire(9, sorted(flushed))
+    moved = publication(13, 2, 1)
+    compressed = publication(17, 3, 1)
+    require(merged == moved and min(merged) > max(flushed) and min(compressed) > max(moved),
+            'expected an L1 to L2 promotion followed by an L3 rewrite')
+    retire(21, moved)
+    # A promotion keeps the same SST. Only the L3 rewrite retires that file.
+
+
+def interrupt(pilot, root, owner, seed, control, cut, write):
+    labels = []
+    cmd = [pilot, 'recovery', 'multilevel', root, 'store', owner, str(seed)]
+    with (root/'stderr').open('ab') as errors, sp.Popen(
+            cmd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=errors, bufsize=0) as child:
+        try:
+            while True:
+                require(select.select([child.stdout], [], [], 30)[0], 'stalled worker')
+                label = child.stdout.readline().decode().strip()
+                require(label and len(labels) < 24, 'incomplete or excessive boundaries')
+                labels.append(label)
+                if len(labels) == 1:
+                    require(label == 'ready 4', 'wrong committed prefix')
+                    write('ack', head=4)
+                if control:
+                    require(labels == control[:len(labels)], 'publication sequence drift')
+                if len(labels)-1 == cut:
+                    write('cut', label=label)
+                    child.kill()
+                    break
+                child.stdin.write(b'g')
+                if label.startswith('complete '):
+                    break
+            status = child.wait(timeout=30)
+            write('exit', status=status, labels=labels)
+            require(status == (0 if cut is None else -signal.SIGKILL), 'unexpected writer exit')
+        finally:
+            if child.poll() is None:
+                child.kill()
+    return labels
+
+
+def replay(path):
+    with path.open() as stream:
+        case = 0
+
+        def take(stage, **fields):
+            row = json.loads(next(stream, 'null'), object_pairs_hook=RECOVERY['unique_object'])
+            require(row and row['stage'] == stage and row['case'] == case
+                    and all(row[k] == v for k, v in fields.items()), f'invalid {stage} at case {case}')
+            return row
+
+        start = take('start')
+        require(start['blood'].startswith('blood 0.0.27 ') and len(start['revision']) == 40
+                and len(start['pilot_sha256']) == len(start['lock_sha256']) == 64, 'missing provenance')
+        for owner in OWNERS:
+            for cut in CUTS:
+                case += 1
+                seed = 10000 + case
+                model = digest(expected(seed))
+                take('intent', owner=owner, seed=seed, cut=cut, model=model)
+                take('ack', head=4)
+                if cut is None:
+                    clean = take('exit', status=0)['labels']
+                    check_control(clean)
+                else:
+                    take('cut', label=clean[cut])
+                    take('exit', status=-signal.SIGKILL, labels=clean[:cut+1])
+                reads = take('observed')['reads']
+                require([r['owner'] for r in reads] == list(OWNERS)
+                        and all(r['outcome'] == 'acknowledged' and r['digest'] == model for r in reads),
+                        'reopen lost an acknowledged mutation')
+        take('complete', deaths=case-len(OWNERS), controls=len(OWNERS))
+        require(next(stream, None) is None, 'trailing evidence')
+    print(f'Verified {case-len(OWNERS)} SIGKILLs, {len(OWNERS)} controls and {case*2} reopens')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('file', type=Path)
+    parser.add_argument('--pilot', type=Path, default=SCRIPTS.parent/'vein-pilot')
+    parser.add_argument('--replay', action='store_true')
+    args = parser.parse_args()
+    if args.replay:
+        replay(args.file)
+        return
+    pilot = args.pilot.resolve(strict=True)
+    case = 0
+    with args.file.open('x') as out:
+        def write(stage, **data):
+            print(json.dumps(dict(stage=stage, case=case, **data)), file=out, flush=True)
+            os.fsync(out.fileno())
+
+        write('start', revision=sp.check_output(['git', 'rev-parse', 'HEAD'], cwd=SCRIPTS, text=True).strip(),
+              dirty=bool(sp.check_output(['git', 'status', '--porcelain'], cwd=SCRIPTS)),
+              blood=sp.check_output(['blood', '--version'], text=True).strip(),
+              lock_sha256=hashlib.sha256((SCRIPTS.parent/'package.lock').read_bytes()).hexdigest(),
+              pilot_sha256=hashlib.sha256(pilot.read_bytes()).hexdigest())
+        for owner in OWNERS:
+            control = None
+            for cut in CUTS:
+                case += 1
+                seed = 10000 + case
+                model = expected(seed)
+                write('intent', owner=owner, seed=seed, cut=cut, model=digest(model))
+                root = Path(tempfile.mkdtemp(prefix='vein-recovery-', dir=args.file.resolve().parent))
+                try:
+                    labels = interrupt(pilot, root, owner, seed, control, cut, write)
+                    if cut is None:
+                        control = labels
+                        check_control(control)
+                    reads = RECOVERY['observe'](pilot, root, 'store', 2, {'acknowledged': model})
+                    write('observed', reads=reads)
+                except BaseException as exc:
+                    write('failed', error=str(exc), retained=str(root))
+                    raise
+                shutil.rmtree(root)
+        write('complete', deaths=case-len(OWNERS), controls=len(OWNERS))
+    replay(args.file)
+
+
+if __name__ == '__main__':
+    main()

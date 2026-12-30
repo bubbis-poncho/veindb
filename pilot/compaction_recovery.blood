@@ -1,0 +1,73 @@
+namespace pilot
+
+// scripts/compaction-recovery records a clean publication sequence first.
+// The observer can then kill the child at each side of the same syscall.
+priv layer CompactionRecoveryFs(root: str, move pending: std.sync.Shared<std.sync.Mutex<bool>>): std.sys.Fs
+    needs { std.sys.Fs, std.sys.Stdio } {
+    fn rename(src: str, dst: str) fails { std.sys.IoError } {
+        let current = dst == std.path.join(root, "CURRENT")
+        if current { recovery_wait("before-current")? }
+        std.sys.Fs.rename(src, dst)?
+        if current {
+            recovery_wait("after-current")?
+            std.sync.Shared.with_mutex<bool, ()>(pending) { mut value => value = true }
+        }
+    }
+
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let current = dir.eq_bytes(root) && std.sync.Shared.with_mutex<bool, bool>(pending) { mut value => value }
+        if current { recovery_wait("before-sync")? }
+        std.sys.Fs.sync_dir_os(dir)?
+        if current {
+            std.sync.Shared.with_mutex<bool, ()>(pending) { mut value => value = false }
+            // Only observe an already-published manifest under the writer's lock.
+            let state = kv.internal.manifest_load(root) catch { _ => fail std.sys.io_of(std.os.EIO, root) }
+            let .Some(snapshot) = state else { fail std.sys.io_of(std.os.EIO, root) }
+            let levels: Vec<Vec<u32>> = []
+            for level in snapshot.levels {
+                let ids: Vec<u32> = []
+                for item in level { ids.push(item.id) }
+                levels.push(move ids)
+            }
+            recovery_wait("after-sync ${std.json.encode(levels)}")?
+        }
+    }
+
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.ends_with(".sst") {
+            let name = path[root.len() + 1..]
+            recovery_wait("before-retire $name")?
+            std.sys.Fs.remove(path)?
+            recovery_wait("after-retire $name")?
+        } else { std.sys.Fs.remove(path)? }
+    }
+    ..
+}
+
+priv fn compaction_writer(root: str, mapped: bool, seed: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let path = std.path.join(root, "store")
+    let opts = vein.DatabaseOptions {
+        mapped, l0_trigger: 2, l1_max_bytes: 1, level_ratio: 128,
+        target_file_bytes: 4096, blob_threshold: 32,
+    }
+    let db = vein.Database.create_with(path, opts)?
+    {
+        errdefer db.close_quiet()
+        db.commit(vein.Batch { vertices: [recovery_vertex(1, seed), recovery_vertex(2)] })?
+        db.flush()?
+        db.commit(vein.Batch { vertices: [recovery_vertex(1, seed + 1)] })?
+        db.remove(2, .Restrict)?
+        if db.storage_stats().level_counts != [1, 0, 0, 0, 0] { fail Failure.WrongResult }
+        // All four revisions are acknowledged before entering the cut window.
+        recovery_wait("ready ${db.revision()?}")?
+        let pending = std.sync.Shared.new_mutex<bool>(false)
+        defer pending.release_mutex()
+        provide { CompactionRecoveryFs(path, pending.share()) } { db.flush()? }
+        let stats = db.storage_stats()
+        if stats.level_counts != [0, 0, 0, 1, 0] || stats.auto_compact_faults > 0 ||
+            stats.blob_files < 2 || stats.rewritten_table_bytes <= stats.level_bytes[3] { fail Failure.WrongResult }
+        recovery_wait("complete ${db.revision()?}")?
+    }
+    db.close()?
+}
