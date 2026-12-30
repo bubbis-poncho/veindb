@@ -55,16 +55,10 @@ fn workflows(path: &str, root: &std::path::Path) -> Result<(), Error> {
     assert!((first.parse::<f64>().unwrap() - 1.0).abs() < 1e-9);
     let score: f64 = second.strip_suffix("]]}").unwrap().parse().unwrap();
     assert!((score - 0.8).abs() < 1e-9);
+    assert_eq!(s.watch(&input("small_watch"), "[]"), Err(Error(-12)));
     let seed = s.watch(&input("ranked"), "[]")?;
     assert!(seed.contains(r#""initial":[{"id":101,"#));
-    let token: u64 = seed
-        .strip_prefix(r#"{"token":"#)
-        .unwrap()
-        .split_once(',')
-        .unwrap()
-        .0
-        .parse()
-        .unwrap();
+    let token = watch_token(&seed);
     assert_eq!(s.merge("draft")?, "3");
     assert_eq!(s.poll(token, 0), Err(Error(-1)));
     assert!(s.poll(token, 1)?.contains(r#""id":102,"#));
@@ -77,9 +71,38 @@ fn workflows(path: &str, root: &std::path::Path) -> Result<(), Error> {
     s.close()?;
     let mut reopened = db.connect()?;
     assert!(reopened.changes(2, 1)?.contains("corrected"));
+    reopened.branch("reject", "base")?;
+    reopened.edit_branch("reject", &input("reject"), false)?;
+    assert_eq!(reopened.merge("reject"), Err(Error(-13)));
+    assert!(reopened.diff("reject")?.contains("rival"));
+    reopened.discard("reject")?;
     reopened.discard("base")?;
     reopened.retain_from(3)?;
     assert_eq!(reopened.changes(2, 1), Err(Error(-13)));
     assert!(reopened.changes(3, 1)?.contains("atlas"));
+    let fresh = reopened.watch(&input("ranked"), "[]")?;
+    assert!(fresh.contains(r#""revision":4,"initial":[{"id":102,"#));
+    reopened.unwatch(watch_token(&fresh))?;
+    assert_eq!(reopened.vector_search(&input("limited")), Err(Error(-12)));
+    let query = input("vector");
+    assert!(reopened
+        .vector_search(&query)?
+        .contains(r#""cached":false,"hits":[{"id":101,"#));
+    assert!(reopened.vector_search(&query)?.contains(r#""cached":true"#));
+    assert_eq!(reopened.append_groups(&input("groups"))?, "6");
+    assert!(reopened
+        .vector_search(&query)?
+        .contains(r#""cached":false,"hits":[{"id":2001,"#));
+    assert!(reopened.maintain()?.contains(r#""auto_compact_faults":0"#));
     reopened.close()
+}
+
+fn watch_token(seed: &str) -> u64 {
+    seed.strip_prefix(r#"{"token":"#)
+        .unwrap()
+        .split_once(',')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap()
 }

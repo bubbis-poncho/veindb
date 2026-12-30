@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Exercise real process death and verify full and differential archives.
+
+Usage: scripts/recovery OUTPUT.jsonl [--smoke] [--pilot ./vein-pilot]
+All stores are disposable. A failure stops the run and preserves its directory.
+The witness tests process restarts on a live filesystem, never physical power loss.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+
+OPS = ("commit", "append", "merge", "discard", "migrate", "retain",
+       "flush", "compact", "blob", "restore")
+OWNERS = ("ordinary", "mapped")
+NEGATIVES = ("wrong-base", "damage-full", "truncate-full", "damage-delta", "truncate-delta")
+EDGE = {"src": 1, "dst": 2, "label": "Link", "props": "{}"}
+EMPTY = {"version": 0, "columns": [], "indexes": []}
+SCHEMA = {"version": 1, "columns": [], "indexes": [
+    {"name": "slots", "kind": "Row", "fields": ["slot"], "unique": True,
+     "where_true": "", "include": ["epoch"], "full_text": False}]}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def vertex(slot, epoch=0):
+    return {"id": slot, "kind": "Row", "name": "",
+            "props": f'{{"slot":{slot},"epoch":{epoch}}}'}
+
+
+def batch(vertices=(), linked=False, unlink=False):
+    return {"vertices": list(vertices), "edges": [EDGE] if linked else [],
+            "unlinks": [EDGE] if unlink else []}
+
+
+def event(revision, data=None, schema=None):
+    return {"revision": revision, "batch": data or batch(), "removed": None, "schema": schema}
+
+
+def model(op, seed, applied, rows=2):
+    """Construct exact expected events and overlays before launching the writer."""
+    events = [event(1, schema=EMPTY),
+              event(2, batch((vertex(i, seed if i == 1 else 0) for i in range(1, rows + 1)), True))]
+    marks = []
+    deleted = False
+    archive = op in ("03", "04")
+    if applied and op == "append":
+        events += [event(3, batch([vertex(3)])), event(4, batch([vertex(4), vertex(5)]))]
+        rows = 5
+    if op in ("retain", "blob", "compact") or (applied and op == "commit"):
+        events.append(event(3, batch([vertex(1, seed + 1)])))
+    if op == "blob":
+        events = [event(3, batch([vertex(1, seed + 1), vertex(2)], True), EMPTY)]
+    if archive or (applied and op == "retain"):
+        events = events[1:]
+        events[0]["schema"] = EMPTY
+    if archive or op in ("merge", "discard") or (applied and op == "migrate"):
+        events.append(event(3, schema=SCHEMA))
+    if archive or op in ("merge", "discard"):
+        marks.append({"name": "pin", "base": 3, "writable": False, "delta": batch()})
+        if archive or not applied:
+            edit = batch([vertex(1, 7)] if archive else [], unlink=op != "03")
+            marks.append({"name": "pending" if archive else "work", "base": 3, "writable": True,
+                          "delta": edit})
+            if op != "03":
+                marks[-1]["deleted"] = [2]
+        if op == "03":
+            events.append(event(4, batch([vertex(1, 9)])))
+        if op == "04" or (op == "merge" and applied):
+            deleted = True
+            events.append(event(4, batch(unlink=True)))
+            events[-1]["merge_deletes"] = [2]
+    extended = deleted or any(mark.get("deleted") for mark in marks)
+    if extended:
+        for record in events:
+            record.setdefault("merge_deletes", None)
+        for mark in marks:
+            mark.setdefault("deleted", [])
+            mark["schema"] = None
+    marks.sort(key=lambda mark: mark["name"])
+    return {"header": "VEINDB04" if extended else "VEINDB03",
+            "summary": [events[-1]["revision"], events[0]["revision"], rows - deleted, int(not deleted)],
+            "body": {"events": events, "marks": marks}}
+
+
+def digest(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def unique_object(pairs):
+    value = dict(pairs)
+    require(len(value) == len(pairs), "duplicate JSON key")
+    return value
+
+
+def read_export(path, summary):
+    raw = path.read_bytes()
+    return {"header": raw[:8].decode("ascii"), "summary": summary, "body": json.loads(raw[16:], object_pairs_hook=unique_object)}
+
+
+def compare(actual, choices):
+    for outcome, expected in choices.items():
+        if digest(actual) == digest(expected):
+            return outcome
+    raise ValueError(f"unrecognized state {digest(actual)} expected "
+                     f"{[(k, digest(v)) for k, v in choices.items()]}")
+
+
+def run_worker(command, root):
+    with open(root / "stderr", "ab") as errors:
+        return subprocess.run(command, stdout=subprocess.PIPE, stderr=errors, text=True,
+                              timeout=900, check=True).stdout.strip()
+
+
+def observe(pilot, root, name, rows, choices, optional=False):
+    reads = []
+    for owner in OWNERS:
+        report = run_worker([pilot, "recovery", "read", root, name, owner, str(rows)], root)
+        if report in ("absent", "unpublished"):
+            require(optional, f"missing {name}")
+            reads.append({"owner": owner, "outcome": report, "directory": (root / name).is_dir()})
+            continue
+        fields = list(map(int, report.split()))
+        require(len(fields) == 8, f"bad recovery response {report!r}")
+        actual = read_export(root / "export", fields[:4])
+        outcome = compare(actual, choices)
+        reads.append({"owner": owner, "outcome": outcome, "digest": digest(actual),
+                      "open_ns": fields[4], "point_ns": fields[5], "verify_ns": fields[6], "close_ns": fields[7]})
+    require(reads[0]["outcome"] == reads[1]["outcome"], "second reopen changed state")
+    return reads
+
+
+def interrupt(pilot, root, owner, op, seed, cut, clean, write, case):
+    before, after = model(op, seed, False), model(op, seed, True)
+    write("intent", case=case, op=op, owner=owner, seed=seed, cut=cut,
+          before=digest(before), after=digest(after))
+    command = [pilot, "recovery", "write", root, op, owner, str(seed)]
+    labels, ack = [], None
+    with open(root / "stderr", "ab") as errors, subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, bufsize=0) as child:
+        try:
+            while True:
+                require(select.select([child.stdout], [], [], 30)[0], "worker stalled")
+                response = child.stdout.readline().decode().strip().split()
+                require(response, f"writer exited early at {labels}")
+                label = response[0]
+                labels.append(label)
+                if len(labels) == 1:
+                    require(response == ["ready", str(before["summary"][0])], "bad setup revision")
+                    write("ready", case=case, head=int(response[1]))
+                elif label == "ack":
+                    ack = list(map(int, response[1:]))
+                    require(len(ack) == 4 and ack[0] == after["summary"][0], "bad acknowledgement")
+                    if op == "compact":
+                        require(ack[1] > 0, "compaction did no rewriting")
+                    if op == "blob":
+                        require(ack[2] > ack[3] > 0, "no obsolete blob bytes collected")
+                    write("ack", case=case, head=ack[0], rewritten=ack[1], blob_written=ack[2], blob_live=ack[3])
+                else:
+                    require(label in {"before-write-at", "after-write-at", "before-write-all",
+                                      "after-write-all"}, f"unknown boundary {label}")
+                if clean:
+                    require(labels == clean[:len(labels)], f"boundary drift {labels} vs {clean}")
+                if cut == len(labels) - 1:
+                    child.kill()
+                    break
+                child.stdin.write(b"g")
+                if ack:
+                    break
+            code = child.wait(timeout=30)
+            require(code == (0 if cut is None else -signal.SIGKILL), f"writer status {code}")
+            require(len(labels) > 2 and labels[-1] == "ack" if cut is None else len(labels) == cut + 1,
+                    "missing write boundary")
+        finally:
+            if child.poll() is None:
+                child.kill()
+    write("exit", case=case, status=code, labels=labels)
+    choices = {"applied": after}
+    if not ack and before != after:
+        choices["prior"] = before
+    reads = observe(pilot, root, "store", 5, choices)
+    copy = observe(pilot, root, "copy", 5, choices, optional=not ack) if op == "restore" else []
+    write("case", case=case, reads=reads, copy=copy)
+    return labels
+
+
+def archive(pilot, root, kind, rows, write, case):
+    expected = model(kind, 0, True, rows)
+    write("intent", case=case, archive=kind, rows=rows, expected=digest(expected))
+    run_worker([pilot, "recovery", "archive", root, kind, "ordinary", str(rows)], root)
+    target = root / "target"
+    compare(read_export(target, expected["summary"]), {"target": expected})
+    with open(root / "delta", "rb") as source:
+        require(source.read(8) == f"VEINDD{kind}".encode(), "unexpected differential format")
+    for op in (*NEGATIVES, "full", "diff"):
+        start = time.monotonic_ns()
+        run_worker([pilot, "recovery", "restore", root, op, "ordinary", str(rows)], root)
+        elapsed = time.monotonic_ns() - start
+        if op in NEGATIVES:
+            require(not (root / op).exists(), "rejected archive created a destination")
+            write("rejected", case=case, op=op)
+        else:
+            reads = observe(pilot, root, op, rows, {"target": expected})
+            require(target.read_bytes() == (root / "export").read_bytes(), "backup changed after reopen")
+            write("restored", case=case, op=op, reads=reads, process_ns=elapsed)
+    write("case", case=case, full_bytes=target.stat().st_size, delta_bytes=(root / "delta").stat().st_size)
+
+
+def cut_at(i, labels):
+    # The first interruption follows a persisted ACK. Later cases rotate through
+    # actual I/O boundaries, starting immediately after the first write.
+    if not i:
+        return None
+    if i == 1:
+        return len(labels) - 1
+    return 1 + (i - 1) % (len(labels) - 2)
+
+
+def replay(path):
+    """Regenerate the schedule and permitted logical states from the fixture."""
+    with path.open() as stream:
+        case = 0
+
+        def take(stage, **fields):
+            entry = json.loads(next(stream, "null"), object_pairs_hook=unique_object)
+            expected = dict(stage=stage, **fields)
+            if case and stage != "complete":
+                expected["case"] = case
+            require(entry and all(k in entry and entry[k] == v for k, v in expected.items()),
+                    f"missing or incorrect {stage} at case {case}")
+            return entry
+
+        def check_reads(reads, outcomes):
+            require([r["owner"] for r in reads] == list(OWNERS), "missing reopen")
+            for r in reads:
+                require(r["outcome"] in outcomes and r.get("digest") == outcomes[r["outcome"]],
+                        "unexpected recovered state")
+                if r["outcome"] not in ("absent", "unpublished"):
+                    require(min(r["open_ns"], r["point_ns"], r["verify_ns"], r["close_ns"]) >= 0, "negative latency")
+            require(reads[0]["outcome"] == reads[1]["outcome"], "unstable reopen")
+
+        start = take("start")
+        total = 3 if start["smoke"] else 50
+        sizes = [8] if start["smoke"] else [8, 100000]
+        deaths = total * len(OWNERS) * len(OPS)
+        require(start["deaths"] == deaths and start["archive_sizes"] == sizes, "matrix mismatch")
+        for owner in OWNERS:
+            for op in OPS:
+                clean = None
+                for i in range(total + 1):
+                    case += 1
+                    seed = 10000 + case
+                    before, after = model(op, seed, False), model(op, seed, True)
+                    cut = cut_at(i, clean)
+                    take("intent", op=op, owner=owner, seed=seed, cut=cut,
+                         before=digest(before), after=digest(after))
+                    take("ready", head=before["summary"][0])
+                    outcomes = {"applied": digest(after)}
+                    if i < 2:
+                        ack = take("ack", head=after["summary"][0])
+                        if op == "compact":
+                            require(ack["rewritten"] > 0, "no compaction")
+                        if op == "blob":
+                            require(ack["blob_written"] > ack["blob_live"] > 0, "no blob collection")
+                    elif before != after:
+                        outcomes["prior"] = digest(before)
+                    labels = take("exit", status=-signal.SIGKILL if i else 0)["labels"]
+                    if i:
+                        require(labels == clean[:cut + 1], "incorrect cut")
+                    else:
+                        require(len(labels) >= 4 and labels[0] == "ready" and labels[-1] == "ack",
+                                "missing clean control")
+                        require(len(labels) % 2 == 0, "incomplete boundary pair")
+                        for n in range(1, len(labels) - 1, 2):
+                            require(labels[n] in ("before-write-at", "before-write-all") and
+                                    labels[n+1] == labels[n].replace("before-", "after-"), "bad pair")
+                        clean = labels
+                    result = take("case")
+                    check_reads(result["reads"], outcomes)
+                    if op == "restore":
+                        if i >= 2:
+                            outcomes.update(absent=None, unpublished=None)
+                        check_reads(result["copy"], outcomes)
+                    else:
+                        require(not result["copy"], "unexpected copy")
+        for rows in sizes:
+            for kind in ("03", "04"):
+                case += 1
+                expected = digest(model(kind, 0, True, rows))
+                take("intent", archive=kind, rows=rows, expected=expected)
+                for op in NEGATIVES:
+                    take("rejected", op=op)
+                for op in ("full", "diff"):
+                    check_reads(take("restored", op=op)["reads"], {"target": expected})
+                sizes_record = take("case")
+                require(min(sizes_record["full_bytes"], sizes_record["delta_bytes"]) > 16, "empty archive")
+        take("complete", cases=case, deaths=deaths, clean=len(OWNERS) * len(OPS), archives=len(sizes) * 2)
+        require(next(stream, None) is None, "trailing evidence")
+        print(f"Verified {case} cases including {deaths} process deaths")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--pilot", type=Path, default=Path("./vein-pilot"))
+    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--replay", action="store_true", help="check the witness without a binary")
+    args = parser.parse_args()
+    if args.replay:
+        replay(args.output)
+        return
+    pilot = args.pilot.resolve(strict=True)
+    total = 3 if args.smoke else 50
+    sizes = [8] if args.smoke else [8, 100000]
+    case = deaths = 0
+    root = None
+    with args.output.open("x") as out:
+        def write(stage, **fields):
+            print(json.dumps(dict(stage=stage, **fields), separators=(",", ":")), file=out, flush=True)
+            os.fsync(out.fileno())
+
+        write("start", pilot_sha256=hashlib.sha256(pilot.read_bytes()).hexdigest(),
+              smoke=args.smoke, deaths=total * len(OWNERS) * len(OPS), archive_sizes=sizes)
+        try:
+            for owner in OWNERS:
+                for op in OPS:
+                    clean = None
+                    for i in range(total + 1):
+                        root = Path(tempfile.mkdtemp(prefix="vein-recovery-", dir=args.output.resolve().parent))
+                        case += 1
+                        cut = cut_at(i, clean)
+                        labels = interrupt(pilot, root, owner, op, 10000 + case, cut, clean, write, case)
+                        if cut is None:
+                            clean = labels
+                        else:
+                            deaths += 1
+                        shutil.rmtree(root)
+            for rows in sizes:
+                for kind in ("03", "04"):
+                    root = Path(tempfile.mkdtemp(prefix="vein-recovery-", dir=args.output.resolve().parent))
+                    case += 1
+                    archive(pilot, root, kind, rows, write, case)
+                    shutil.rmtree(root)
+        except BaseException as exc:
+            write("failed", case=case, error=str(exc), retained=str(root))
+            raise
+        write("complete", cases=case, deaths=deaths, clean=len(OWNERS) * len(OPS), archives=len(sizes) * 2)
+    replay(args.output)
+
+
+if __name__ == "__main__":
+    main()

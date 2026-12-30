@@ -102,7 +102,7 @@ def exercise(store, other):
             db.merge("draft")
         db.rollback()
         with status(-12):
-            db.watch(**f["ranked"], max_bytes=1)
+            db.watch(**f["small_watch"])
         vectors = stack.enter_context(db.watch("vectors", kind="Note", field="vec",
                                                vector=[1, 0], limit=1))
         rows = stack.enter_context(db.watch("rows", sql="SELECT name FROM Note WHERE stamp >= ?", args=[2]))
@@ -146,10 +146,34 @@ def exercise(store, other):
         with status(-1):
             db._call(31, old, b"1")
         assert [event["revision"] for event in db.changes(3)] == [4]
+        assert db.changes(2, 1)[0]["batch"]["vertices"][0]["name"] == "corrected"
+        db.branch("reject", "base")
+        db.edit_branch("reject", **f["reject"]["batch"])
+        with status(-13):
+            db.merge("reject")
+        assert db.diff("reject")["batch"]["vertices"][0]["name"] == "rival"
+        db.discard("reject")
+        db.discard("base")
+        db.retain_from(3)
+        with status(-13):
+            db.changes(2, 1)
+        assert db.changes(3, 1)[0]["revision"] == 4
+        with db.watch(**f["ranked"]) as fresh:
+            assert fresh.revision == 4 and fresh.initial[0]["id"] == 102
+        with status(-12):
+            db.vector_search(**f["limited"])
+        cold = db.vector_search(**f["vector"])
+        assert not cold["cached"] and cold["hits"][0]["id"] == 101
+        assert db.vector_search(**f["vector"])["cached"]
+        assert db.append_groups(f["groups"]) == 6
+        changed = db.vector_search(**f["vector"])
+        assert not changed["cached"] and changed["hits"][0]["id"] == 2001
+        assert db.maintain()["auto_compact_faults"] == 0
+        db.name_snapshot("base")
         db.branch("reject", "base")
         db.edit_branch("reject", vertices=[vertex(101, "draft", 3, [0, 1], 91)])
         db.begin()
-        db.stage(vertices=[vertex(101, "main", 4, [1, 0], 91)])
+        db.stage(vertices=[vertex(101, "main", 5, [1, 0], 91)])
         db.commit()
         assert db.compare("reject")["conflicts"]
         with status(-13):
@@ -158,11 +182,11 @@ def exercise(store, other):
         assert db.get(101)["name"] == "main"
         db.discard("reject")
         db.discard("base")
-        db.retain_from(5)
+        db.retain_from(7)
         with status(-13):
             db.changes(3)
         with db.watch(**f["ranked"]) as fresh:
-            assert fresh.revision == 5 and fresh.initial[0]["id"] == 101
+            assert fresh.revision == 7 and fresh.initial[0]["id"] == 101
         watches = [db.watch(**f["ranked"]) for _ in range(64)]
         with status(-12):
             db.watch(**f["ranked"])

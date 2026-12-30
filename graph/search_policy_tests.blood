@@ -124,3 +124,48 @@ test "custom graph options validate degree, survive refresh and bind topology ca
         }
     }
 }
+
+test "packed filtered fallback skips retired rows and rechecks the saved topology on reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-policy-reopen")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let cache = SearchCache.new("rank", .HnswPacked, SearchCachePolicy { topology_dir: tmp.path().clone() })
+        let policy = SearchPolicy { mode: .Auto }
+        let query = SearchQuery { vector: [1.0,0.0], limit: 3, ids: .Some([2,4,4,7]) }
+        let work = SearchWork {}
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            cache_seed(mut db)?
+            let before = db.cached_search_with_policy(mut cache, query, policy, mut work)?
+            assert before.len() == 2 && before[0].id == 2 && before[1].id == 4
+            assert work.fallback == .Filter && work.id_probes == 3 && work.cosines == 2
+            db.remove(2, .Restrict)?
+            db.commit(Batch { vertices: [
+                Vertex { id: 4, kind: "Doc", props: r#"{"vec":[1,0.001]}"# },
+                Vertex { id: 7, kind: "Doc", props: r#"{"vec":[1,0]}"# },
+            ] })?
+            let changed = db.cached_search_with_policy(mut cache, query, policy, mut work)?
+            assert cache.stats().refreshes == 1 && work.fallback == .Filter
+            assert changed.len() == 2 && changed[0].id == 7 && changed[1].id == 4
+            assert changed[0].score == 1.0 && changed[1].score < 1.0
+        }
+        db.close()?
+        let fresh = Database.open(path)?
+        defer fresh.close_quiet()
+        let exact = fresh.search_index(search_config(.Flat))?
+        for filtered in [true, false] {
+            if !filtered { query.ids = .None }
+            let expected = exact.search(query)?
+            let actual = fresh.cached_search_with_policy(mut cache, query,
+                if filtered { policy } else { SearchPolicy {} }, mut work)?
+            assert work.strategy == .Exhaustive && work.visited == 0
+            assert actual.len() == expected.len() && actual[0].id == 7
+            for i in 0..actual.len() {
+                assert actual[i].id == expected[i].id && actual[i].score == expected[i].score
+            }
+        }
+        assert cache.stats().topology_hits == 0 && cache.stats().topology_builds == 2
+    }
+}

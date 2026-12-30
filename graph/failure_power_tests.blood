@@ -1,7 +1,7 @@
 namespace vein
 
 @derive(std.Eq, std.Show, Copy)
-priv enum CrashTarget { Commit, Migrate, Flush, Compact, Restore }
+priv enum CrashTarget { Commit, Migrate, Append, Merge, Discard, Retain, Flush, Compact, Restore }
 
 // Run one operation on a fresh instance. Capture an acknowledged prefix with
 // a replacement spread across two immutable tables before compaction.
@@ -13,13 +13,25 @@ priv fn power_case(target: CrashTarget, at: u64, before: bool, seed: u64) -> (u6
     let original: Vec<u8> = []
     let setup: Vec<u8> = []
     let expected = product(1, "X", 21, true)
+    let branch = target == .Merge || target == .Discard
+    let frame = branch || target == .Append || target == .Retain || target == .Commit || target == .Migrate
     provide { std.sys.SimFs } {
         let db = Database.create("/source")?
         {
             errdefer db.close_quiet()
             db.commit(Batch { vertices: [product(1, "X", 20, true)] })?
             db.flush()?
-            db.commit(Batch { vertices: [expected.clone()] })?
+            let update = Batch { vertices: [expected.clone()] }
+            if branch {
+                update.vertices.push(product(2, "Y", 30, true))
+                update.edges.push(imports(1, 2))
+            }
+            db.commit(update)?
+            if branch {
+                db.name_snapshot("pin")?
+                db.branch("proposal", "pin")?
+                db.remove_branch("proposal", 2, .Cascade)?
+            }
             if target != .Flush { db.flush()? }
             setup = db.backup()?
             wal = db.raw.active_wal_path()
@@ -36,6 +48,16 @@ priv fn power_case(target: CrashTarget, at: u64, before: bool, seed: u64) -> (u6
                     let result: Option<()> = try db.migrate(products())
                     acknowledged = result.is_some()
                 }
+                .Append => {
+                    let result: Option<u64> = try db.append_groups([
+                        [product(2, "Y", 30, true)], [product(3, "Z", 40, true)],
+                    ])
+                    if result is .Some(revision) { assert revision == 5 }
+                    acknowledged = result.is_some()
+                }
+                .Merge => acknowledged = (try db.merge("proposal")).is_ok()
+                .Discard => acknowledged = (try db.drop_reference("proposal")).is_ok()
+                .Retain => acknowledged = (try db.retain_from(2)).is_ok()
                 .Flush => acknowledged = (try db.flush()).is_ok()
                 .Compact => acknowledged = (try db.raw.compact()).is_ok()
                 .Restore => {
@@ -58,7 +80,7 @@ priv fn power_case(target: CrashTarget, at: u64, before: bool, seed: u64) -> (u6
         // An interior sector hole is outside the kv torn-tail model.
         // Confirm the exact media pattern, fail closed without modifying
         // the WAL, then restore the acknowledged state separately.
-        if target == .Commit || target == .Migrate {
+        if frame {
             let damaged = std.sys.Fs.read(wal)?
             if damaged.len() > 512 && damaged[32] == 0 && damaged[512] == 165 {
                 assert !acknowledged && original.len() == 32
@@ -91,8 +113,43 @@ priv fn power_case(target: CrashTarget, at: u64, before: bool, seed: u64) -> (u6
         assert db.vertex_as_of(2, head)? == db.vertex(2)?
         assert db.edge_as_of(1, "Imports", 2, head)? == db.edge(1, "Imports", 2)?
         assert db.catalog_as_of(head)? == db.catalog()?
-        assert db.changes(0, 5)?.len() == head
-        if head == 3 {
+        let floor = db.history_start()?
+        if floor == 1 { assert db.changes(0, 5)?.len() == head }
+        else { assert target == .Retain && floor == 2 && db.changes(2, 5)?.len() == 1 }
+        if branch {
+            assert db.view("pin")?.vertex(2) == .Some(product(2, "Y", 30, true))
+            let overlay: Option<BranchDelta> = try db.branch_delta("proposal")
+            if overlay is .Some(change) {
+                assert !acknowledged && change.deleted == [2]
+                assert db.backup()? == setup
+                assert head == 3
+            } else {
+                let retry: Option<()> = try db.merge("proposal")
+                assert retry.is_none()
+                assert db.revision()? == head
+                if target == .Merge {
+                    assert head == 4 && count == Counts { vertices: 1, edges: 0 }
+                    assert db.changes(3, 1)?[0].deleted_ids() == [2]
+                } else {
+                    assert head == 3 && count == Counts { vertices: 2, edges: 1 }
+                }
+            }
+        } else if target == .Retain {
+            assert head == 3 && count == Counts { vertices: 1, edges: 0 }
+            if floor == 1 { assert !acknowledged && db.backup()? == setup }
+            else {
+                let expired: Option<Historical> = try db.as_of(1)
+                assert expired.is_none()
+            }
+        } else if target == .Append {
+            if head == 3 { assert !acknowledged && db.backup()? == setup }
+            else {
+                assert head == 5 && count == Counts { vertices: 3, edges: 0 }
+                assert db.vertex_as_of(2, 4)? == .Some(product(2, "Y", 30, true))
+                assert db.vertex_as_of(3, 4)?.is_none()
+                assert db.vertex_as_of(3, 5)? == .Some(product(3, "Z", 40, true))
+            }
+        } else if head == 3 {
             assert db.backup()? == setup
             if target == .Commit || target == .Migrate { assert !acknowledged }
         } else {
@@ -123,7 +180,7 @@ priv fn power_case(target: CrashTarget, at: u64, before: bool, seed: u64) -> (u6
 }
 
 test "power loss immediately before and after each storage mutation" {
-    let targets: Vec<CrashTarget> = [.Commit, .Migrate, .Flush, .Compact, .Restore]
+    let targets: Vec<CrashTarget> = [.Commit, .Migrate, .Append, .Merge, .Discard, .Retain, .Flush, .Compact, .Restore]
     for target in targets {
         let edges: u64 = 0
         provide { std.sim.SimDisk } {
@@ -143,7 +200,7 @@ test "power loss immediately before and after each storage mutation" {
             }
         }
         if target == .Commit || target == .Migrate { assert gaps > 0 }
-        else { assert gaps == 0 }
+        if target == .Flush || target == .Compact || target == .Restore { assert gaps == 0 }
         provide { std.sys.Host } {
             std.sys.Stdio.write_out("operation=$target edges=$edges cuts=${edges * 8} gaps=$gaps\n")?
         }

@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Tune raw uniform search, evaluate one frozen choice, and separately cost packed policies."""
+import argparse
+from collections import defaultdict
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import runpy
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+QUALITY = runpy.run_path(str(ROOT / 'scripts/quality'))
+REPORT = runpy.run_path(str(ROOT / 'scripts/quality-report'))
+require = REPORT['require']
+p95 = REPORT['p95']
+# Uniform vectors are generated from id + seed. Separate the entire ranges,
+# including the training points, the queries and the original seed-zero case.
+TUNE, HOLDOUT = 200003, 400009
+TARGET = 0.95
+
+
+def header(pilot):
+    def output(*cmd):
+        return sp.check_output(cmd, cwd=ROOT, text=True).strip()
+    return dict(rev=output('git', 'rev-parse', 'HEAD'), blood=output('blood', '--version'),
+                platform=platform.platform(), cpu=output('lscpu'),
+                binary_sha256=hashlib.sha256(pilot.read_bytes()).hexdigest())
+
+
+def packed(pilot, tmp, config):
+    with tempfile.TemporaryDirectory(dir=tmp) as store:
+        cmd = [pilot, 'quality', Path(store)/'db', *map(str, config)]
+        with tempfile.TemporaryFile() as output, sp.Popen(cmd, stdout=output) as proc:
+            _, status, usage = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            if proc.returncode:
+                raise sp.CalledProcessError(proc.returncode, cmd)
+            output.seek(0)
+            build, topology, *samples = output.read().decode().splitlines()
+        require(build.startswith('build ') and topology.startswith('topology '), 'missing packed telemetry')
+        return dict(config=config, build_ns=int(build.split()[1]), child_peak_kib=usage.ru_maxrss,
+                    topology=json.loads(topology.split(' ', 1)[1]), samples=list(map(json.loads, samples)))
+
+
+def replay_packed(record, rankings):
+    shape, _, _, probes, _, _, cap, _ = record['config']
+    require(len(record['samples']) == probes, 'incomplete packed trial')
+    groups = defaultdict(list)
+    rejected = False
+    for i, sample in enumerate(record['samples']):
+        ids, truth = sample['ids'], rankings[i][:5]
+        require(sample['probe'] == i and type(sample['ns']) is int and sample['ns'] > 0, 'bad packed observation')
+        require(len(ids) == len(set(ids)) == 5 and all(type(x) is int and 0 <= x < record['config'][1]
+                for x in ids), 'invalid packed IDs')
+        audit = shape == 'uniform-audit' and not rejected and i % 16 == 0
+        fallback = sample['fallback']
+        require(sample['audited'] is audit and type(fallback) is bool, 'unexpected audit state')
+        require(fallback == rejected or (audit and fallback), 'unexpected fallback')
+        require(0 <= sample['beam'] <= cap and (sample['reranked'] > 0) == (not rejected),
+                'invalid packed rerank')
+        if fallback or audit:
+            require(ids == truth, 'packed exact or audited answer differs from oracle')
+        rejected = fallback
+        groups['audit' if audit else 'fallback' if fallback else 'rerank'].append(
+            (sample['ns'], len(set(ids).intersection(truth)), sample['reranked']))
+    return dict(fallbacks=sum(x['fallback'] for x in record['samples']),
+                costs={name: dict(n=len(rows), p95_ns=p95([r[0] for r in rows]),
+                                  recall5=sum(r[1] for r in rows)/(5*len(rows)),
+                                  reranked=sum(r[2] for r in rows)) for name, rows in groups.items()})
+
+
+def run(args, tmp, oracle):
+    n, dims, tune, evaluate = (256, 64, 16, 32) if args.smoke else (4096, 384, 512, 10000)
+    beams = (32, 64) if args.smoke else (32, 64, 128, 256, 512)
+    with args.output.open('r' if args.verify else 'x') as stream:
+        def record(generate):
+            if args.verify:
+                return json.loads(stream.readline(), object_pairs_hook=REPORT['unique'])
+            row = generate()
+            print(json.dumps(row), file=stream, flush=True)
+            return row
+
+        meta = record(lambda: header(args.pilot))
+        require(meta['blood'].startswith('blood 0.0.27 ') and meta['platform'] and meta['cpu']
+                and re.fullmatch('[a-f0-9]{40}', meta['rev'])
+                and re.fullmatch('[a-f0-9]{64}', meta['binary_sha256']), 'missing provenance')
+        refs = {}
+
+        def trial(config):
+            shape, _, _, probes, _, _, _, seed = config
+            def measure():
+                if shape != 'uniform':
+                    return [packed(args.pilot, tmp, config)]
+                output = io.StringIO()
+                QUALITY['run'](output, oracle, tmp, *config, pilot=args.pilot)
+                return [json.loads(line) for line in output.getvalue().splitlines()]
+            raw, *summaries = record(measure)
+            require(all(r['config'] == config for r in [raw, *summaries]), 'wrong fixture')
+            require(raw['topology']['indexed'] == raw['topology']['reachable'] == n,
+                    'incomplete topology')
+            stats = {k: raw[k] for k in ('child_peak_kib', 'build_ns')}
+            require(all(type(v) is int and v > 0 for v in stats.values()), 'missing cost')
+            if (seed, probes) not in refs:
+                refs[seed, probes] = REPORT['reference'](oracle, config)
+            expected = refs[seed, probes]
+            if shape == 'uniform':
+                require(len(summaries) == 3, 'missing raw summaries')
+                results = REPORT['replay'](raw, summaries, expected)
+                stats.update(raw=results)
+            else:
+                require(not summaries, 'policy cannot supply raw summaries')
+                stats.update(replay_packed(raw, expected[1]))
+            print(json.dumps(dict(config=config, **stats)), flush=True)
+            return stats
+
+        candidates = []
+        for m in (16, 32):
+            for ef in beams:
+                rows = trial(['uniform', n, dims, tune, m, 128, ef, TUNE])['raw']
+                recall = min(r['recall'] for r in rows[:2])
+                # Lowest beam, then lowest degree meeting both targets. If
+                # all fail, show the highest tuning recall as a diagnostic.
+                candidates.append((recall < TARGET, -recall if recall < TARGET else 0, ef, m))
+        missed, _, ef, m = min(candidates)
+        for shape, cap in [('uniform-packed', 16), ('uniform-packed', 32), ('uniform-audit', 512)]:
+            trial([shape, n, dims, min(64, tune), m, 128, cap, TUNE])
+        selected = ['uniform', n, dims, evaluate, m, 128, ef, HOLDOUT]
+        held = trial(selected)['raw']
+        final = dict(selected=selected, target=TARGET, tuning_met=not missed,
+                     holdout_met=all(r['recall'] >= TARGET for r in held[:2]),
+                     complete=True, qualified=False)
+        require(record(lambda: final) == final and (not args.verify or not stream.read()), 'invalid decision')
+        print(json.dumps(final))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--verify', action='store_true', help='replay a receipt with a fresh oracle')
+    parser.add_argument('--smoke', action='store_true', help='use smaller disjoint test fixtures')
+    parser.add_argument('--pilot', type=Path, default=QUALITY['PILOT'])
+    args = parser.parse_args()
+    args.pilot = args.pilot.resolve()
+    with tempfile.TemporaryDirectory() as work:
+        tmp = Path(work)
+        oracle = tmp / 'reference'
+        sp.run(['c++', '-O3', '-march=native', '-std=c++17', ROOT / 'scripts/cosine-reference.cpp',
+                '-o', oracle], check=True)
+        run(args, tmp, oracle)
+
+
+if __name__ == '__main__':
+    main()
