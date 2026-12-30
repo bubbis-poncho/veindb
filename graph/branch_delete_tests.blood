@@ -26,7 +26,7 @@ test "head branch deletion retains prior overrides and unlinks only original edg
         }
         assert restricted && db.backup()? == before
         let edit = BranchDelta { deleted: [6,2] }
-        let base = deletion_base(mut db, reference(mut db, "cut")?, edit, db.catalog()?)?
+        let base = deletion_base(mut db, reference(mut db, "cut")?, edit.deleted, db.catalog()?)?
         assert !base.rows.contains(5) && base.edge(5, "Imports", 5)?.is_none()
         db.revise_branch("cut", edit, .Cascade)?
         let changes = db.branch_delta("cut")?
@@ -137,5 +137,104 @@ test "failed head deletion and merge leave overlay and both adjacency keys uncha
                 }
             }
         }
+    }
+}
+
+test "missing head primary cannot turn a pending tombstone into a converged merge" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("head-missing")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a"), named(2,"b")] })?
+        db.name_snapshot("pin")?
+        db.branch("cut","pin")?
+        db.edit_branch("cut", Batch { vertices: [named(1,"new")] })?
+        db.remove_branch("cut", 2, .Restrict)?
+        let prior = db.branch_delta("cut")?
+        // The journal and branch are valid. Only the live primary is missing.
+        db.raw.delete(vertex_key(2))?
+        let seq = db.raw.stats().next_seq
+        let corrupt = try { db.merge("cut")?; false } catch {
+            Error.Corrupt => true
+            e => fail e
+        }
+        assert corrupt && db.raw.stats().next_seq == seq
+        assert db.vertex(1)? == .Some(named(1,"a")) && db.branch_delta("cut")? == prior
+    }
+}
+
+test "head restriction checks incident edges before validating the replacement batch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("head-restrict")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a"), named(2,"b")], edges: [imports(1,2)] })?
+        db.name_snapshot("pin")?
+        db.branch("cut","pin")?
+        let edit = BranchDelta {
+            deleted: [2], batch: Batch { edges: [Edge { src: 1, dst: 1, label: "" }] },
+        }
+        for diverged in [false,true] {
+            if diverged { db.commit(Batch { vertices: [named(3,"c")] })? }
+            let seq = db.raw.stats().next_seq
+            let blocked = try { db.revise_branch("cut", edit, .Restrict)?; false } catch {
+                Error.HasEdges => true
+                Error.InvalidRecord => false
+                e => fail e
+            }
+            assert blocked && db.raw.stats().next_seq == seq
+        }
+    }
+}
+
+test "matching deletion on a divergent head still converges exactly once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("diverged-delete")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a"), named(2,"b")] })?
+        db.name_snapshot("pin")?
+        db.branch("cut","pin")?
+        db.edit_branch("cut", Batch { vertices: [named(1,"new")] })?
+        db.remove_branch("cut", 2, .Restrict)?
+        db.remove(2, .Restrict)?
+        let prior = db.revision()?
+        assert db.conflicts("cut")?.is_empty()
+        db.merge("cut")?
+        assert db.revision()? == prior + 1 && db.changes(prior, 1)?[0].deleted_ids().is_empty()
+        assert db.vertex(1)? == .Some(named(1,"new")) && db.vertex(2)?.is_none()
+        assert db.verify()? == Counts { vertices: 1, edges: 0 }
+    }
+}
+
+test "replacement witnesses cannot restore a deleted endpoint or overwrite an earlier overlay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("restricted-overlay")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [named(1,"a"), named(2,"b"), named(3,"c"), named(4,"d")] })?
+        db.name_snapshot("pin")?
+        db.branch("cut","pin")?
+        db.edit_branch("cut", Batch { vertices: [named(1,"staged")] })?
+        db.remove_branch("cut", 2, .Restrict)?
+        let seq = db.raw.stats().next_seq
+        let wrong = BranchDelta { deleted: [3], batch: Batch { edges: [imports(1,2)] } }
+        let missing = try { db.revise_branch("cut", wrong, .Restrict)?; false } catch {
+            Error.MissingVertex => true
+            e => fail e
+        }
+        assert missing && db.raw.stats().next_seq == seq
+        let edit = BranchDelta {
+            deleted: [3], batch: Batch { vertices: [named(5,"b")], edges: [imports(1,4)] },
+        }
+        db.revise_branch("cut", edit, .Restrict)?
+        assert db.branch_delta("cut")?.deleted == [2,3]
+        db.merge("cut")?
+        assert db.resolve("File","b")? == .Some(5) && db.vertex(1)? == .Some(named(1,"staged"))
+        assert db.verify()? == Counts { vertices: 3, edges: 1 }
     }
 }
