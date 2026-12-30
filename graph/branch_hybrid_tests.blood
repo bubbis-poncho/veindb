@@ -103,3 +103,106 @@ test "branch search refuses stale, oversized and conflicting proposals without l
         assert db.revision()? == revision + 1
     }
 }
+
+test "selective branch projection counts omitted rows and resolves isolated roots on cache hits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch-roots")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let docs = Batch {
+            vertices: [
+                Vertex { id: 1, kind: "Doc", props: r#"{"text":"ink","author":7}"# },
+                Vertex { id: 2, kind: "Doc", props: r#"{"text":"ink","author":8}"# },
+                named(7,"seven"), named(8,"eight"), named(9,"bridge"), named(10,"root"),
+            ],
+            edges: [imports(7,9), imports(9,10)],
+        }
+        for i in 100..600 { docs.vertices.push(Vertex { id: i, kind: "Item" }) }
+        db.commit(docs)?
+        db.name_snapshot("pin")?
+        db.branch("draft","pin")?
+        let options = SearchOptions { kind: "Doc", text_field: "text" }
+        let query = HybridQuery {
+            kind: "Doc", ranking: SearchQuery { text: "ink" },
+            neighborhood: .Some(Neighborhood {
+                roots: [10], label: "Imports", direction: .In, hops: 2, foreign_key: "author",
+            }),
+        }
+        let budget = QueryBudget { max_examined: 508, max_bytes: 8192 }
+        let cache = BranchSearchCache {}
+        let first = db.cached_branch_hybrid(mut cache, "draft", options, query, budget)?
+        assert first.rows.len() == 1 && first.rows[0].hit.id == 1
+        assert first.work.graph_visited == 3 && first.work.scalar_examined == 506
+        assert cache.entries[0].image.rows.len() == 5 && cache.stats().retained_bytes < 8192
+        query.neighborhood = .Some(Neighborhood {
+            roots: [8,8], label: "Imports", direction: .In, hops: 0, foreign_key: "author",
+        })
+        let second = db.cached_branch_hybrid(mut cache, "draft", options, query, budget)?
+        assert second.rows.len() == 1 && second.rows[0].hit.id == 2
+        assert second.rows[0].related == .Some(named(8,"eight"))
+        assert second.work.graph_visited == 1 && cache.stats().hits == 1
+        let tiny = QueryBudget { max_bytes: cache.stats().retained_bytes }
+        let large_root = try {
+            let _ = db.cached_branch_hybrid(mut cache, "draft", options, query, tiny)?
+            false
+        } catch { Error.TooLarge => true, e => fail e }
+        assert large_root
+        let short = QueryBudget { max_examined: 507 }
+        let small: Option<HybridResult> = try db.cached_branch_hybrid(mut cache, "draft", options, query, short)
+        let cold: Option<HybridResult> = try db.branch_hybrid("draft", options, query, short)
+        assert small.is_none() && cold.is_none()
+        db.remove_branch("draft", 8, .Restrict)?
+        let missing = try {
+            let _ = db.cached_branch_hybrid(mut cache, "draft", options, query, budget)?
+            false
+        } catch { Error.MissingVertex => true, e => fail e }
+        assert missing
+        query.neighborhood = .None
+        let ties = db.cached_branch_hybrid(mut cache, "draft", options, query, budget)?
+        assert ties.rows.len() == 2 && ties.rows[0].hit.id == 1 && ties.rows[1].hit.id == 2
+        db.commit(Batch { vertices: [named(8,"main")] })?
+        let replay = db.cached_branch_hybrid(mut cache, "draft", options, query, QueryBudget {})?
+        assert replay.rows.len() == 2 && replay.rows[0].hit.id == 1 && replay.rows[1].hit.id == 2
+        assert replay.work.scalar_examined == 505 && cache.entries[0].image.rows.len() == 505
+        assert replay.rows[0].hit.score == ties.rows[0].hit.score
+    }
+}
+
+test "projection reflects kind changes and new links while charging only the visible counts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("branch-kind")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [
+                Vertex { id: 1, kind: "Doc", props: r#"{"text":"ink","author":4}"# },
+                named(2,"old"), named(3,"deleted"), named(4,"target"), named(5,"new"), named(6,"isolated"),
+            ],
+            edges: [imports(4,3)],
+        })?
+        db.name_snapshot("pin")?
+        db.branch("draft","pin")?
+        db.revise_branch("draft", BranchDelta {
+            deleted: [3], batch: Batch {
+                vertices: [named(1,"retired"), Vertex { id: 2, kind: "Doc", props: r#"{"text":"ink","author":4}"# }],
+                edges: [imports(4,5)],
+            },
+        }, .Cascade)?
+        let options = SearchOptions { kind: "Doc", text_field: "text" }
+        let query = HybridQuery {
+            kind: "Doc", ranking: SearchQuery { text: "ink" },
+            neighborhood: .Some(Neighborhood {
+                roots: [5], label: "Imports", direction: .In, hops: 1, foreign_key: "author",
+            }),
+        }
+        let result = db.branch_hybrid("draft", options, query, QueryBudget { max_examined: 6 })?
+        assert result.work.scalar_examined == 5 && result.work.graph_visited == 2
+        assert result.rows.len() == 1 && result.rows[0].hit.id == 2
+        assert result.rows[0].related == .Some(named(4,"target"))
+        let short: Option<HybridResult> = try db.branch_hybrid("draft", options, query, QueryBudget { max_examined: 5 })
+        assert short.is_none()
+        assert db.branch_hybrid("pin", options, query, QueryBudget {})?.rows.is_empty()
+    }
+}
