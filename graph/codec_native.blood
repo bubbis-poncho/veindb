@@ -195,15 +195,13 @@ priv fn native_object(bytes: [u8], layout: VertexLayout) -> str fails { Error } 
             // Emit simple keys directly into the result. Unusual spelling
             // and escaping still go through the standard JSON encoder.
             out.push(if i == 0 { "{" } else { "," })
-            let simple = true
-            for j in 0..key.len() {
+            let simple = for j in 0..key.len() {
                 let b = key.byte(j)
                 if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
                     (b >= '0' && b <= '9') || b == '_') {
-                    simple = false
-                    break
+                    break false
                 }
-            }
+            } else { true }
             if simple {
                 out.push("\"")
                 out.push(key)
