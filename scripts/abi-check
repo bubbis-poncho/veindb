@@ -23,6 +23,7 @@ python3 -B bindings/workflow_fixtures.py "$VEIN_FIXTURES"
 "$work/smoke-cxx" "$work/cxx"
 scripts/wheel-check "$work/libvein.so"
 python3 -B bindings/workflows.py "$work/libvein.so"
+python3 -B bindings/model_tests.py "$work/libvein.so"
 python3 -B bindings/smoke.py "$work/libvein.so" "$work/python"
 (cd bindings/go && go test -count=1 -p=1 .)
 mkdir "$work/rust"

@@ -62,7 +62,7 @@ priv fn publish(mut db: Database, changes: Batch, fresh: bool, c: Catalog, merge
     let revision: u64 = if !saved.events.is_empty() { 0 }
         else if !fresh && head == 0 { 2 } else { head + 1 }
     let floor = if changes.edges.is_empty() && changes.unlinks.is_empty() { 1 } else { db.history_start()? }
-    stage_changes(mut db, mut batch, changes, [], c, fresh, revision, floor)?
+    stage_changes(mut db, mut batch, changes, Set.new(), Map.new(), c, fresh, revision, floor)?
     if !merged.is_empty() { erase_reference(mut db, mut batch, merged)? }
     if !saved.events.is_empty() {
         stage_archive(mut batch, saved)?
@@ -76,8 +76,9 @@ priv fn publish(mut db: Database, changes: Batch, fresh: bool, c: Catalog, merge
 }
 
 // Stage the final records, derived keys and links. Callers add the journal.
-priv fn stage_changes(mut db: Database, mut batch: kv.WriteBatch, changes: Batch, gone: Vec<Vertex>,
-    c: Catalog, fresh: bool, revision: u64, floor: u64)
+// They have already released the keys of the rows in `gone`.
+priv fn stage_changes(mut db: Database, mut batch: kv.WriteBatch, changes: Batch, gone: Set<u64>,
+    move removed: Map<str, Corpus>, c: Catalog, fresh: bool, revision: u64, floor: u64)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let known: Set<u64> = Set.new()
     let touched: Set<Vec<u8>> = Set.new()
@@ -92,8 +93,8 @@ priv fn stage_changes(mut db: Database, mut batch: kv.WriteBatch, changes: Batch
     }
     // A deleted row releases its keys to the rest of the batch. It cannot pass
     // as an endpoint below: branch_ids has refused edges that name it.
-    for v in gone { let _ = known.insert(v.id) }
-    stage_derived(mut db, mut batch, c, changes.vertices, gone, known, fresh, minimum)?
+    for id in gone.items_view() { let _ = known.insert(id) }
+    stage_derived_delta(mut db, mut batch, c, changes.vertices, known, fresh, minimum, move removed)?
     for e in changes.edges {
         stage_edge(mut db, mut batch, mut touched, known, e, false, revision, floor)?
     }
@@ -193,17 +194,18 @@ pub fn Database.commit_with(mut db: Database, changes: Batch, deletes: Vec<u64>,
     // The first write to a legacy store also publishes its checkpoint as 1.
     let revision: u64 = if head == 0 { 2 } else { head + 1 }
     let floor = db.history_start()?
+    let catalog = db.catalog()?
     let batch = kv.WriteBatch.new()
-    let gone: Vec<Vertex> = []
+    let removed: Map<str, Corpus> = Map.new()
     for id in order {
         let .Some(v) = displace_vertex(mut db, mut batch, id, floor)? else { fail Error.MissingVertex }
         batch.delete(vertex_key(id))
-        gone.push(v)
+        // Release old keys before any replacement claims them.
+        release_keys(mut batch, catalog, v, Set.new(), mut removed)?
     }
     let final = changes.clone()
     stage_cascade(mut db, mut final, ids, mode)?
-    let catalog = db.catalog()?
-    stage_changes(mut db, mut batch, final, gone, catalog, false, revision, floor)?
+    stage_changes(mut db, mut batch, final, ids, move removed, catalog, false, revision, floor)?
     record_change(mut db, mut batch, Change { batch: final, merge_deletes: .Some(order) })?
     publish_batch(mut db, batch)?
 }

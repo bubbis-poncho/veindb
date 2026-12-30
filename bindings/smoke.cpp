@@ -36,6 +36,10 @@ static void workflows(const std::string& path, const std::string& root) {
     score = std::stod(result.substr(next + second.size()), &consumed);
     assert(std::abs(score - 0.8) < 1e-9);
     assert(result.substr(next + second.size() + consumed) == "]]}");
+    try {
+        s.watch(input("small_watch"));
+        assert(false);
+    } catch (const vein::error& e) { assert(e.status == VEIN_LIMIT); }
     auto seed = s.watch(input("ranked"));
     assert(seed.find(R"("initial":[{"id":101,)") != std::string::npos);
     const std::string key = R"({"token":)";
@@ -59,6 +63,14 @@ static void workflows(const std::string& path, const std::string& root) {
     s.close();
     vein::session reopened(path);
     assert(reopened.changes(2, 1).find("corrected") != std::string::npos);
+    reopened.branch("reject", "base");
+    reopened.edit_branch("reject", input("reject"));
+    try {
+        reopened.merge("reject");
+        assert(false);
+    } catch (const vein::error& e) { assert(e.status == VEIN_CONFLICT); }
+    assert(reopened.diff("reject").find("rival") != std::string::npos);
+    reopened.discard("reject");
     reopened.discard("base");
     reopened.retain_from(3);
     try {
@@ -66,6 +78,20 @@ static void workflows(const std::string& path, const std::string& root) {
         assert(false);
     } catch (const vein::error& e) { assert(e.status == VEIN_CONFLICT); }
     assert(reopened.changes(3, 1).find("atlas") != std::string::npos);
+    seed = reopened.watch(input("ranked"));
+    assert(seed.find(R"("revision":4,)") != std::string::npos);
+    assert(seed.find(R"("initial":[{"id":102,)") != std::string::npos);
+    reopened.unwatch(std::stoull(seed.substr(key.size())));
+    try {
+        reopened.vector_search(input("limited"));
+        assert(false);
+    } catch (const vein::error& e) { assert(e.status == VEIN_LIMIT); }
+    auto query = input("vector");
+    assert(reopened.vector_search(query).find(R"("cached":false,"hits":[{"id":101,)") != std::string::npos);
+    assert(reopened.vector_search(query).find(R"("cached":true)") != std::string::npos);
+    assert(reopened.append_groups(input("groups")) == "6");
+    assert(reopened.vector_search(query).find(R"("cached":false,"hits":[{"id":2001,)") != std::string::npos);
+    assert(reopened.maintain().find(R"("auto_compact_faults":0)") != std::string::npos);
     reopened.close();
 }
 

@@ -140,6 +140,9 @@ func TestWorkflows(t *testing.T) {
 		math.Abs(result.Rows[1][2].(float64)-0.8) > 1e-9 {
 		t.Fatalf("unexpected hybrid rows %v", result.Rows)
 	}
+	if _, err := s.Watch(input("small_watch"), []byte("[]")); err != Error(-12) {
+		t.Fatalf("watch output limit: %v", err)
+	}
 	var seed struct {
 		Token   uint64
 		Initial []struct{ ID uint64 }
@@ -170,10 +173,32 @@ func TestWorkflows(t *testing.T) {
 	must(err)
 	defer reopened.Close()
 	check(read(reopened.Changes(2, 1)), "corrected")
+	read(reopened.Branch("reject", "base"))
+	read(reopened.EditBranch("reject", input("reject"), false))
+	if _, err := reopened.Merge("reject"); err != Error(-13) {
+		t.Fatalf("conflicting merge: %v", err)
+	}
+	check(read(reopened.Diff("reject")), "rival")
+	read(reopened.Discard("reject"))
 	read(reopened.Discard("base"))
 	read(reopened.RetainFrom(3))
 	if _, err := reopened.Changes(2, 1); err != Error(-13) {
 		t.Fatalf("expired feed: %v", err)
 	}
 	check(read(reopened.Changes(3, 1)), "atlas")
+	fresh := read(reopened.Watch(input("ranked"), []byte("[]")))
+	check(fresh, `"revision":4,"initial":[{"id":102,`)
+	must(json.Unmarshal(fresh, &seed))
+	read(reopened.Unwatch(seed.Token))
+	if _, err := reopened.VectorSearch(input("limited")); err != Error(-12) {
+		t.Fatalf("limited index: %v", err)
+	}
+	query := input("vector")
+	check(read(reopened.VectorSearch(query)), `"cached":false,"hits":[{"id":101,`)
+	check(read(reopened.VectorSearch(query)), `"cached":true`)
+	if string(read(reopened.AppendGroups(input("groups")))) != "6" {
+		t.Fatal("wrong append revision")
+	}
+	check(read(reopened.VectorSearch(query)), `"cached":false,"hits":[{"id":2001,`)
+	check(read(reopened.Maintain()), `"auto_compact_faults":0`)
 }

@@ -24,13 +24,15 @@ def capture(*args, cwd=ROOT):
     return sp.check_output(args, cwd=cwd, text=True).strip()
 
 
-def build(path, rev, stretch=False, *, count_allocations=False):
+def build(path, rev, stretch=False, *, count_allocations=False, overlays=()):
     path.mkdir()
     with tempfile.TemporaryFile() as archive:
         sp.run(["git", "archive", rev, "workspace.blood", "package.lock", "graph", "pilot",
                 "profiles", "examples", "cabi"], cwd=ROOT, stdout=archive, check=True)
         archive.seek(0)
         sp.run(["tar", "-xf", "-"], stdin=archive, cwd=path, check=True)
+    for source_file in overlays:
+        shutil.copyfile(ROOT / source_file, path / source_file)
     source = (ROOT / "pilot/scale.blood").read_text()
     if rev == BASE:
         # The baseline supports ascending keys only.

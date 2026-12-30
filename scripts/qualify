@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""Run the indexed mixed client and replay its evidence without the database."""
+import argparse
+import hashlib
+import json
+import math
+import multiprocessing as mp
+import os
+import random
+import resource
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'bindings'))
+from vein import Error, Store
+from workflow_fixtures import fixtures, link, vertex
+
+SEED = 7919
+LIMITS = dict(max_examined=30_000_000, max_bytes=2**31, max_buffered_rows=10_001)
+LATEST = "SELECT id, stamp FROM Item WHERE project=1 AND stamp>=0 ORDER BY stamp DESC LIMIT 20"
+WATCHES = [
+    fixtures["ranked"],
+    dict(mode="rows", sql="SELECT name FROM Note WHERE stamp >= 2"),
+    dict(mode="groups", sql="SUBSCRIBE SELECT category, SUM(stamp) FROM Note GROUP BY category"),
+    dict(mode="neighbors", root=90, label="PartOf", incoming=True),
+    dict(mode="vectors", kind="Note", field="vec", vector=[1, 0], limit=1),
+]
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def digest(value):
+    return hashlib.sha256(encode(value).encode()).hexdigest()
+
+
+def require(actual, expected):
+    if actual != expected:
+        raise ValueError(f"received {str(actual)[:650]}, expected {str(expected)[:650]}")
+
+
+def item(i):
+    return dict(id=10000+i, kind="Item", name="", props=f'{{"project":1,"stamp":{i}}}')
+
+
+def note(step):
+    if step == 0:
+        return fixtures['edit']['batch']['vertices'][0]
+    return vertex(102, f"v{step}", step+2, [1, 0], 92)
+
+
+def edit(step):
+    return dict(vertices=[note(step)], edges=[] if step % 2 else [link(92)],
+                unlinks=[link(92)] if step % 2 else [])
+
+
+def initial(step):
+    name = note(step)['name']
+    return [[dict(id=102, row=[name])], [dict(id=102, row=[name])],
+            [dict(key='city', total=dict(sum=step+2, count=1))], [92], [102]]
+
+
+def changes(step, revision):
+    return [dict(revision=revision+i, batch=edit(step+i), deleted=[]) for i in range(1, 5)]
+
+
+def opening(n):
+    rev = 2 + math.ceil(n/2000)
+    yield 'open', None, dict(revision=rev, floor=1)
+    yield 'check_seed', n, n
+    yield 'load', fixtures['seed'], rev+1
+    rev += 1
+    yield 'name_snapshot', 'base', rev
+    yield 'branch', ['draft', 'base'], rev
+    yield 'edit_branch', ['draft', fixtures['edit']['batch']], rev
+    yield 'compare', 'draft', []
+    yield 'search', 'draft', [False, rev, [[102, 'corrected', 1.0], [101, 'original', 0.8]]]
+    yield 'search', 'draft', [True, rev, [[102, 'corrected', 1.0], [101, 'original', 0.8]]]
+    yield 'edit_branch', ['draft', dict(deleted=[101])], rev
+    yield 'search', 'draft', [False, rev, [[102, 'corrected', 1.0]]]
+    yield 'merge', 'draft', rev+1
+    yield 'as_of', [10000+n-1, rev], item(n-1)
+    yield 'as_of', [101, rev], fixtures['seed']['vertices'][0]
+    yield 'get', 101, -5
+    yield 'retain_from', rev+1, -13
+    yield 'discard', 'base', rev+1
+    yield 'open', None, dict(revision=rev+1, floor=1)
+    yield 'journal', [rev, 1], [dict(revision=rev+1, batch=fixtures['edit']['batch'], deleted=[101])]
+    yield 'retain_from', rev+1, rev+1
+    rev += 1
+    yield 'open', None, dict(revision=rev, floor=rev)
+    yield 'journal', [rev-1, 1], -13
+    yield 'name_snapshot', 'pin', rev
+    yield 'branch', ['hold', 'pin'], rev
+    yield 'edit_branch', ['hold', dict(vertices=[note(1)])], rev
+    yield 'watch', None, [rev, initial(0)]
+
+
+def cycle(n, index):
+    rng = random.Random(SEED+index)
+    step = index*4
+    rev = 4+math.ceil(n/2000)+step
+    for i in range(6):
+        k = rng.randrange(max(n//100, 1) if i < 5 else n)
+        yield 'get', k+10000, item(k)
+    for _ in range(2):
+        yield 'latest', None, [[10000+k, k] for k in range(n-1, n-21, -1)]
+    for i in range(1, 5):
+        yield 'load', edit(step+i), rev+i
+    yield 'as_of', [102, rev], note(step)
+    yield 'diff', 'hold', [note(1)]
+    yield 'poll', 4, [rev+4, initial(step+4)]
+    yield 'journal', [rev, 4], changes(step, rev)
+    for cached in (False, True):
+        yield 'search', '', [cached, rev+4, [[102, note(step+4)['name'], 1.0]]]
+    yield 'stats', None, True
+    yield 'maintain' if index % 20 == 0 else 'head', None, dict(revision=rev+4, floor=rev-step)
+
+
+def restart(n, rounds):
+    floor = 4 + math.ceil(n/2000)
+    rev = floor+4*rounds
+    yield 'maintain', None, dict(revision=rev, floor=floor)
+    yield 'open', None, dict(revision=rev, floor=floor)
+    yield 'journal', [rev-4, 4], changes(rounds*4-4, rev-4)
+    yield 'watch', None, [rev, initial(rounds*4)]
+
+
+def closing(n, rounds):
+    floor = 4 + math.ceil(n/2000)
+    rev = floor+4*rounds
+    yield 'compare', 'hold', True
+    yield 'merge', 'hold', -13
+    yield 'discard', 'hold', rev
+    yield 'discard', 'pin', rev
+    yield from restart(n, rounds)
+    yield 'get', 102, note(rounds*4)
+    yield 'as_of', [102, floor], note(0)
+    yield 'as_of', [10000+n-1, floor], item(n-1)
+    yield 'scan', None, n
+    yield 'close', None, True
+
+
+def live(db):
+    watches = [db.watch(**opts, **LIMITS) for opts in WATCHES]
+    revisions = [w.revision for w in watches]
+    require(revisions, [revisions[0]]*5)
+    state = [w.initial for w in watches]
+    state[-1] = [h['id'] for h in state[-1]]
+    return watches, [revisions[0], state]
+
+
+def poll(watches, count, previous):
+    ranked, rows, groups, neighbors, vectors = [w.poll(count) for w in watches]
+    rev, old = previous
+    require([w.revision for w in watches], [rev+count]*5)
+    for page, before in zip([ranked, rows], old[:2], strict=True):
+        change, = page['delta']
+        require(change['before'], before[0]['row'])
+        require(change['id'], 102)
+    group, = groups['delta']
+    require(group['before'], old[2][0]['total'])
+    require(neighbors['delta'], dict(added=[], removed=[]))
+    return [rev+count, [[dict(id=102, row=p['delta'][0]['after'])] for p in (ranked, rows)] + [
+        [dict(key=group['key'], total=group['after'])], old[3], [h['id'] for h in vectors['hits']]]]
+
+
+class Writer:
+    def __init__(self, store):
+        self.store = store
+        self.db = None
+        self.watches = []
+        self.fds = len(os.listdir('/proc/self/fd'))
+
+    def close(self):
+        for watch in self.watches:
+            watch.close()
+        self.watches = []
+        if self.db:
+            self.db.close()
+            self.db = None
+        require(len(os.listdir('/proc/self/fd')), self.fds)
+        return True
+
+    def execute(self, op, arg):
+        db = self.db
+        if op == 'open':
+            self.close()
+            self.db = self.store.connect(options=dict(descriptor_budget=32))
+            return self.db.head()
+        if op == 'close':
+            return self.close()
+        if op == 'check_seed':
+            schema, = db.changes(1, 1)
+            require(schema['revision'], 2)
+            require(schema['schema']['version'], 1)
+            ix, = schema['schema']['indexes']
+            for field, value in dict(name="latest", kind="Item", fields=["project", "stamp"], descending=["stamp"]).items():
+                require(ix[field], value)
+            count = 0
+            for i in range(math.ceil(arg/2000)):
+                change, = db.changes(i+2, 1)
+                require(change['revision'], i+3)
+                for field in ('removed', 'merge_deletes', 'schema'):
+                    require(change.get(field), None)
+                stop = min(arg, count+2000)
+                require(change['batch'], dict(vertices=[item(k) for k in range(count, stop)], edges=[], unlinks=[]))
+                count = stop
+            return count
+        if op == 'load':
+            db.begin()
+            db.stage(**arg)
+            db.commit()
+            return db.head()['revision']
+        if op == 'latest':
+            return db.query(LATEST)['rows']
+        if op == 'scan':
+            size = 0
+            for row in db.rows("SELECT id, project, stamp FROM Item ORDER BY id", page_size=5000):
+                require(row, [size+10000, 1, size])
+                size += 1
+            return size
+        if op == 'search':
+            result = db.hybrid(values=fixtures['values'], **dict(fixtures['hybrid'], branch=arg), **LIMITS)
+            return [result['cached'], result['revision'], result['rows']]
+        if op == 'compare':
+            conflicts = db.compare(arg)['conflicts']
+            return bool(conflicts) if arg == 'hold' else conflicts
+        if op == 'edit_branch':
+            return db.edit_branch(arg[0], **arg[1])
+        if op == 'diff':
+            return db.diff(arg)['batch']['vertices']
+        if op == 'journal':
+            events = db.changes(*arg)
+            for e in events:
+                require(e.get('schema'), None)
+                require(e.get('removed'), None)
+            return [dict(revision=e['revision'], batch=e['batch'], deleted=e.get('merge_deletes') or [])
+                    for e in events]
+        if op == 'watch':
+            self.watches, self.previous = live(db)
+            return self.previous
+        if op == 'poll':
+            self.previous = poll(self.watches, arg, self.previous)
+            return self.previous
+        if op == 'stats':
+            return db.storage_stats()
+        if op == 'maintain':
+            validate_stats(db.maintain())
+            return db.head()
+        if op == 'head':
+            return db.head()
+        if op in ('as_of', 'branch'):
+            return getattr(db, op)(*arg)
+        return getattr(db, op)(arg)
+
+
+def worker(channel, library, path):
+    writer = Writer(Store(library, path))
+    try:
+        while True:
+            op, arg = channel.recv()
+            start = time.monotonic_ns()
+            try:
+                reply = writer.execute(op, arg)
+            except Error as exc:
+                reply = exc.status
+            elapsed = time.monotonic_ns()-start
+            channel.send((reply, elapsed))
+            if op == 'close':
+                return
+    finally:
+        writer.close()
+
+
+def resource_sample(pid):
+    d = Path('/proc')/str(pid)
+    status = {line.split(':')[0]: int(line.split()[1]) for line in (d/'status').read_text().splitlines()
+              if line.startswith(('VmRSS:', 'VmHWM:'))}
+    writes = next(int(line.split()[1]) for line in (d/'io').read_text().splitlines()
+                  if line.startswith('write_bytes:'))
+    return dict(rss_kib=status['VmRSS'], peak_kib=status['VmHWM'], fds=len(list((d/'fd').iterdir())),
+                write_bytes=writes)
+
+
+def summary(samples):
+    result = {}
+    for family, times in samples.items():
+        times.sort()
+        result[family] = [len(times)] + [times[math.ceil(len(times)*q)-1] for q in (0.50, 0.95, 0.99, 1)]
+    return result
+
+
+def seal(stream):
+    h = hashlib.sha256()
+    for entry in stream:
+        h.update(encode(entry).encode()+b'\n')
+    return h.hexdigest()
+
+
+def validate_stats(stats):
+    if stats['peak_descriptors'] > 32 or stats['budget_exhaustions'] or stats['auto_compact_faults']:
+        raise ValueError(f"storage incident {stats}")
+    return True
+
+
+def replay(path, quiet=False):
+    with open(path) as f:
+        lines = map(json.loads, f)
+        header = next(lines)
+        n = header['rows']
+        require(header['seed'], SEED)
+        require(header['limits'], LIMITS)
+        if not 100 <= n <= 10_000_000 or not 0 <= header['seconds'] <= 7200:
+            raise ValueError('invalid trial settings')
+        if not header['blood'].startswith(('blood 0.0.27 ', 'blood 0.0.28 ')):
+            raise ValueError('wrong toolchain')
+        require(next(lines)['seed_revision'], 2+math.ceil(n/2000))
+        def phase(ops):
+            for op, arg, expected in ops:
+                require(next(lines)['intent'], [op, arg])
+                reply = next(lines)
+                require(encode(reply['ack']), encode(expected))
+                if reply['ns'] <= 0:
+                    raise ValueError('invalid phase duration')
+        phase(opening(n))
+        count = 0
+        elapsed = 0
+        minute = 0
+        for record in lines:
+            if 'elapsed' not in record:
+                require(record['rounds'], count)
+                break
+            require(record['first'], count)
+            end = record['end']
+            if end <= count or record['elapsed'] <= elapsed:
+                raise ValueError('empty or reordered interval')
+            minute += 1
+            if record['elapsed'] < min(minute * 60, header['seconds']):
+                raise ValueError('premature interval')
+            counts = Counter()
+            def events(count=count, end=end, counts=counts):
+                for i in range(count, end):
+                    for op, arg, reply in cycle(n, i):
+                        counts[op] += 1
+                        yield op, arg, reply
+            require(record['seal'], seal(events()))
+            require({k: v[0] for k, v in record['ns'].items()}, dict(counts))
+            for _, *q in record['ns'].values():
+                if len(q) != 4 or q != sorted(q) or q[0] <= 0:
+                    raise ValueError('invalid quantiles')
+            validate_stats(record['storage'])
+            elapsed = record['elapsed']
+            count = end
+            if minute % 15 == 0 and elapsed < header['seconds']:
+                phase(restart(n, count))
+        if minute != max(1, math.ceil(header['seconds']/60)):
+            raise ValueError('missing minute')
+        if not count or elapsed < header['seconds']:
+            raise ValueError('short trial')
+        phase(closing(n, count))
+        floor = 4+math.ceil(n/2000)
+        require(next(lines)['copy'], [floor+4*count, floor, n+4, 1])
+        require(next(lines), dict(complete=True, rounds=count))
+        require(next(lines, None), None)
+        if not quiet:
+            print(f"replayed {n} rows, {count} rounds, {elapsed:.1f}s", flush=True)
+
+
+def controls(path):
+    rows = path.read_text().splitlines()
+    pos = next(i for i, t in enumerate(rows) if json.loads(t).get('intent', [None])[0] == 'search')
+    stale = rows.copy()
+    stale[pos+1] = encode(dict(ack=[True, 1, []], ns=10))
+    interval = next(i for i, t in enumerate(rows) if 'elapsed' in json.loads(t))
+    forged = rows.copy()
+    forged[interval] = encode(dict(json.loads(rows[interval]), seal='0'*64))
+    with tempfile.TemporaryDirectory() as work:
+        test = Path(work)/'negative.jsonl'
+        for altered in (rows[:3]+rows[4:], rows[:3]+rows[2:], rows[:2]+[rows[3],rows[2]]+rows[4:],
+                        stale, rows[:-1], forged):
+            test.write_text('\n'.join(altered)+'\n')
+            try:
+                replay(test, quiet=True)
+            except (ValueError, KeyError, StopIteration):
+                continue
+            raise ValueError("undetected tamper")
+
+
+def run(args, work, emit):
+    n = args.rows
+    path = work/'db'
+    emit(dict(rows=n, seed=SEED, seconds=args.seconds, limits=LIMITS, revision=sp.check_output(
+        ['git', 'rev-parse', 'HEAD'], text=True).strip(), kernel=os.uname().release,
+        hashes={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (args.library, args.pilot, ROOT/'package.lock')},
+        blood=sp.check_output(['blood', '--version'], text=True).strip(),
+        cpu=sp.check_output(['lscpu'], text=True).strip(),
+        fs=sp.check_output(['stat', '-f', '-c', '%T', work], text=True).strip(),
+        cgroup={f: Path('/sys/fs/cgroup', f).read_text().strip() for f in ('cpu.max', 'memory.max')
+                if Path('/sys/fs/cgroup', f).exists()}, nofile=resource.getrlimit(resource.RLIMIT_NOFILE)))
+    print('seeding', n, flush=True)
+    with sp.Popen([args.pilot, 'qualify-seed', path, str(n)], stdout=sp.PIPE, text=True) as seed:
+        for i in range(math.ceil(n/2000)):
+            line = seed.stdout.readline()
+            require(line.strip(), f"{min(n, (i+1)*2000)} {i+3}")
+        require(seed.communicate(), ('', None))
+        require(seed.returncode, 0)
+    emit(dict(seed_revision=i+3))
+    parent, child = mp.Pipe()
+    proc = mp.Process(target=worker, args=(child, args.library, path))
+    proc.start()
+    child.close()
+    ledger = (work/"witness").open("x+")
+    samples = defaultdict(list)
+    try:
+        stats = None
+        def execute(ops, batch=None):
+            nonlocal stats
+            for j, (op, arg, expected) in enumerate(ops):
+                if batch is None:
+                    print('phase', op, flush=True)
+                    emit(dict(intent=[op, arg]))
+                try:
+                    if batch is not None:
+                        # Keep a rolling external witness. Completed intervals are
+                        # represented in the receipt by their verified transcript hash.
+                        print(encode([rounds, j, op, arg]), file=ledger, flush=True)
+                    parent.send((op, arg))
+                    if not parent.poll(1800):
+                        raise TimeoutError(op)
+                    actual, elapsed = parent.recv()
+                    if op == 'stats':
+                        stats = actual
+                        actual = validate_stats(stats)
+                    if batch is not None:
+                        print(encode([rounds, j, actual]), file=ledger, flush=True)
+                    require(encode(actual), encode(expected))
+                except Exception:
+                    emit(dict(failed=op, phase=phase, round=rounds, prefix=j+1, exit=proc.exitcode, intent=arg,
+                              reproduce=dict(rows=n, seed=SEED, complete_rounds=rounds)))
+                    raise
+                if batch is None:
+                    emit(dict(ack=actual, ns=elapsed, resources=resource_sample(proc.pid) if op != 'close' else {}))
+                else:
+                    batch.update(encode([op, arg, actual]).encode()+b'\n')
+                    samples[op].append(elapsed)
+
+        rounds = first = 0
+        phase = 'opening'
+        if args.reproduce:
+            # Regenerate only the first failing prefix, using recorded reopen
+            # boundaries instead of this machine's wall clock.
+            from itertools import islice
+            failure, = [e for e in args.source if 'failed' in e]
+            require(failure['reproduce']['seed'], SEED)
+            limit = failure['prefix']
+            target = failure['round']
+            periods = [e['end'] for e in args.source if 'elapsed' in e]
+            restarts = set(periods[14::15])
+            if any('rounds' in e for e in args.source):
+                restarts.discard(target)
+            if failure['phase'] == phase:
+                execute(islice(opening(n), limit))
+            else:
+                execute(opening(n))
+                while rounds < target:
+                    phase = 'cycle'
+                    execute(cycle(n, rounds))
+                    rounds += 1
+                    if rounds in restarts:
+                        phase = 'restart'
+                        if rounds == target and failure['phase'] == phase:
+                            break
+                        execute(restart(n, rounds))
+                phase = failure['phase']
+                steps = dict(restart=restart, closing=closing, cycle=cycle)
+                execute(islice(steps[phase](n, rounds), limit))
+            emit(dict(prefix_completed=True, reproduced=False))
+            return
+        execute(opening(n))
+        start = time.monotonic()
+        boundary = 60
+        batch = hashlib.sha256()
+        while True:
+            phase = 'cycle'
+            execute(cycle(n, rounds), batch)
+            rounds += 1
+            elapsed = time.monotonic()-start
+            if elapsed >= min(boundary, args.seconds):
+                emit(dict(first=first, end=rounds, elapsed=elapsed, seal=batch.hexdigest(),
+                          ns=summary(samples), storage=stats, **resource_sample(proc.pid)))
+                print('interval', rounds, elapsed, flush=True)
+                ledger.seek(0)
+                ledger.truncate()
+                samples.clear()
+                first = rounds
+                batch = hashlib.sha256()
+                if boundary % 900 == 0 and elapsed < args.seconds:
+                    phase = 'restart'
+                    execute(restart(n, rounds))
+                boundary += 60
+            if elapsed >= args.seconds:
+                break
+        emit(dict(rounds=rounds))
+        phase = 'closing'
+        execute(closing(n, rounds))
+        proc.join(10)
+        require(proc.exitcode, 0)
+        print('phase scrub and copy', flush=True)
+        started = time.monotonic_ns()
+        info = sp.check_output([args.pilot, 'qualify-copy', path, work/'copy'], text=True, timeout=1800)
+        emit(dict(copy=list(map(int, info.split())), ns=time.monotonic_ns()-started))
+        emit(dict(complete=True, rounds=rounds))
+    finally:
+        ledger.close()
+        if proc.is_alive():
+            proc.terminate()
+            proc.join()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', type=Path)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--replay', action='store_true')
+    modes.add_argument('--reproduce', type=Path, help='rerun a failed client prefix from its receipt')
+    parser.add_argument('--library', type=Path, default=ROOT/'libvein.so')
+    parser.add_argument('--pilot', type=Path, default=ROOT/'vein-pilot')
+    parser.add_argument('--rows', type=int, default=100)
+    parser.add_argument('--seconds', type=int, default=0)
+    args = parser.parse_args()
+    if args.reproduce:
+        args.source = [json.loads(s) for s in args.reproduce.read_text().splitlines()]
+        args.rows = args.source[0]['rows']
+    if not args.replay:
+        if not 100 <= args.rows <= 10_000_000 or not 0 <= args.seconds <= 7200:
+            parser.error('outside fixture or duration limits')
+        with args.output.open('x') as out:
+            work = Path(tempfile.mkdtemp(prefix='vein-trial-', dir=args.output.resolve().parent))
+            try:
+                run(args, work, lambda event: print(encode(event), file=out, flush=True))
+                if not args.reproduce:
+                    replay(args.output)
+            except BaseException as exc:
+                print(encode(dict(error=type(exc).__name__, failed_store=work.name)), file=out, flush=True)
+                raise
+            shutil.rmtree(work)
+    else:
+        replay(args.output)
+    if not args.seconds and not args.replay and not args.reproduce:
+        controls(args.output)

@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Compare branch deletion and pinned retention in three alternating pairs."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import platform
+import runpy
+import statistics
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = '7b87aed6149cf0b4be605f09e83d4d776aca276b'
+SCALE = runpy.run_path(str(ROOT / 'scripts/scale'))
+capture = SCALE['capture']
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--rows', type=int, default=4096, choices=(4096, 100000))
+    parser.add_argument('--worktree', action='store_true',
+                        help='overlay history, branch, secondary and journal sources on HEAD')
+    args = parser.parse_args()
+    head = capture('git', 'rev-parse', 'HEAD')
+    overlays = ('graph/history.blood', 'graph/branch.blood', 'graph/secondary.blood',
+                'graph/journal.blood') if args.worktree else ()
+    sources = {path: digest(ROOT / path) for path in (*overlays, 'pilot/scale.blood',
+                                                      'scripts/scale', 'scripts/retention')}
+    n = args.rows
+    prior = 2 + (n + 1999) // 2000
+    expected = dict(delete_edit=[prior], delete_conflicts=[0], delete_merge=[prior + 1],
+                    pinned_retain=[prior + 1], checkpoint=[prior + 1])
+    ratios = {name: [] for name in expected}
+    with args.output.open('x') as out, tempfile.TemporaryDirectory() as work:
+        def save(**fields):
+            print(json.dumps(fields), file=out, flush=True)
+
+        save(baseline=BASE, candidate=head, overlays=overlays, sources=sources,
+             blood=capture('blood', '--version'), cpu=capture('lscpu'), kernel=platform.release(),
+             fs=capture('stat', '-f', '-c', '%T', work), rows=n, descriptor_limit=64,
+             cgroup={f: Path('/sys/fs/cgroup', f).read_text().strip()
+                     for f in ('cpu.max', 'memory.max') if Path('/sys/fs/cgroup', f).exists()})
+        binaries = {}
+        for role, rev in [('baseline', BASE), ('candidate', head)]:
+            path = Path(work) / role
+            binary = SCALE['build'](path, rev, overlays=overlays if role == 'candidate' else ())
+            binaries[role] = binary
+            save(role=role, rev=rev, binary=digest(binary), lock=digest(path / 'package.lock'))
+            if any(digest(ROOT / file) != value for file, value in sources.items()):
+                raise RuntimeError('source changed during build')
+        for pair in (1, 2, 3):
+            times = {}
+            answers = {}
+            order = list(binaries) if pair != 2 else list(reversed(binaries))
+            for role in order:
+                with tempfile.TemporaryDirectory(dir=work) as fixture:
+                    for phase in ('ingest', 'checkpoint'):
+                        result = SCALE['phase'](binaries[role], Path(fixture) / 'data', phase, n, 64)
+                        save(pair=pair, role=role, **result)
+                        if answers.setdefault(phase, result['answers']) != result['answers']:
+                            raise RuntimeError(f'pair {pair} {phase} answer mismatch')
+                        if phase == 'checkpoint':
+                            if result['answers'] != expected:
+                                raise RuntimeError(f'pair {pair} {role} unexpected checkpoint results')
+                            times[role] = {key: values[0] for key, values in result['samples_ns'].items()}
+            for key in ratios:
+                ratios[key].append(times['candidate'][key] / times['baseline'][key])
+        medians = {key: statistics.median(values) for key, values in ratios.items()}
+        save(complete=True, candidate_over_baseline=ratios, median_ratio=medians)
+        print(json.dumps(medians))
+
+
+if __name__ == '__main__':
+    main()

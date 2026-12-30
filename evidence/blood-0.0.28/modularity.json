@@ -1,6 +1,6 @@
 {
   "compiler": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
-  "source_sha256": "87565677d390aedd9c7be02b22cc99da0f088e3774c0d36336addc7d3c04bbc6",
+  "source_sha256": "a2f6ece57207018e33e83189c0a55ab6adfbe09c71b05f6bd8de78a4495a328c",
   "mode": "blood --frozen build --emit=ir",
   "complete_matrix": true,
   "feature_apis": {
@@ -75,6 +75,7 @@
       "SearchCache.clear",
       "SearchCache.new",
       "SearchCache.stats",
+      "SearchIndex.estimated_bytes",
       "SearchIndex.hnsw_stats"
     ],
     "geospatial": [
@@ -221,7 +222,7 @@
     "minimal": {
       "entry": "profiles.minimal.main",
       "shards": 75,
-      "specializations_including_client": 286,
+      "specializations_including_client": 288,
       "public_definitions": [
         "Change.deleted_ids",
         "Database.begin",
@@ -271,13 +272,13 @@
         "Transaction.savepoint",
         "typed_value"
       ],
-      "forbidden_apis_checked": 157,
+      "forbidden_apis_checked": 158,
       "passed": true
     },
     "sql": {
       "entry": "profiles.sql.main",
       "shards": 75,
-      "specializations_including_client": 346,
+      "specializations_including_client": 348,
       "public_definitions": [
         "Change.deleted_ids",
         "Database.begin",
@@ -333,13 +334,13 @@
         "Transaction.savepoint",
         "typed_value"
       ],
-      "forbidden_apis_checked": 148,
+      "forbidden_apis_checked": 149,
       "passed": true
     },
     "graph": {
       "entry": "profiles.graph.main",
       "shards": 75,
-      "specializations_including_client": 327,
+      "specializations_including_client": 329,
       "public_definitions": [
         "Change.deleted_ids",
         "Database.auto_walk",
@@ -402,13 +403,13 @@
         "Transaction.savepoint",
         "typed_value"
       ],
-      "forbidden_apis_checked": 124,
+      "forbidden_apis_checked": 125,
       "passed": true
     },
     "full_text": {
       "entry": "profiles.full_text.main",
-      "shards": 75,
-      "specializations_including_client": 308,
+      "shards": 76,
+      "specializations_including_client": 310,
       "public_definitions": [
         "Change.deleted_ids",
         "Database.begin",
@@ -461,13 +462,13 @@
         "Transaction.savepoint",
         "typed_value"
       ],
-      "forbidden_apis_checked": 154,
+      "forbidden_apis_checked": 155,
       "passed": true
     },
     "vector": {
       "entry": "profiles.vector.main",
-      "shards": 78,
-      "specializations_including_client": 320,
+      "shards": 77,
+      "specializations_including_client": 322,
       "public_definitions": [
         "Change.deleted_ids",
         "Database.begin",
@@ -527,8 +528,8 @@
     },
     "geospatial": {
       "entry": "profiles.geospatial.main",
-      "shards": 75,
-      "specializations_including_client": 306,
+      "shards": 76,
+      "specializations_including_client": 308,
       "public_definitions": [
         "Change.deleted_ids",
         "Database.begin",
@@ -584,13 +585,13 @@
         "Transaction.savepoint",
         "typed_value"
       ],
-      "forbidden_apis_checked": 146,
+      "forbidden_apis_checked": 147,
       "passed": true
     },
     "history": {
       "entry": "profiles.history.main",
-      "shards": 77,
-      "specializations_including_client": 315,
+      "shards": 76,
+      "specializations_including_client": 317,
       "public_definitions": [
         "Change.deleted_ids",
         "Database.as_of",
@@ -625,7 +626,6 @@
         "Database.vertex",
         "Database.vertex_as_of",
         "Database.view",
-        "Historical.edge",
         "Historical.vertex",
         "Index.projected",
         "Query.explain",
@@ -654,13 +654,13 @@
         "Transaction.savepoint",
         "typed_value"
       ],
-      "forbidden_apis_checked": 117,
+      "forbidden_apis_checked": 118,
       "passed": true
     },
     "columnar": {
       "entry": "profiles.columnar.main",
-      "shards": 74,
-      "specializations_including_client": 304,
+      "shards": 75,
+      "specializations_including_client": 306,
       "public_definitions": [
         "Change.deleted_ids",
         "ColumnCache.clear",
@@ -713,13 +713,13 @@
         "Transaction.savepoint",
         "typed_value"
       ],
-      "forbidden_apis_checked": 149,
+      "forbidden_apis_checked": 150,
       "passed": true
     },
     "reactive": {
       "entry": "profiles.reactive.main",
-      "shards": 78,
-      "specializations_including_client": 303,
+      "shards": 77,
+      "specializations_including_client": 305,
       "public_definitions": [
         "Change.deleted_ids",
         "Database.begin",
@@ -774,7 +774,7 @@
         "Transaction.savepoint",
         "typed_value"
       ],
-      "forbidden_apis_checked": 126,
+      "forbidden_apis_checked": 127,
       "passed": true
     }
   }

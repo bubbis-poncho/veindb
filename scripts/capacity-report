@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Attribute the optional capacity trial without extrapolating latency or durability."""
+import json
+import sys
+from pathlib import Path
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("incomplete or inconsistent capacity trial")
+
+
+def main():
+    header, result, trailer = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+    require(header["suite"] == "100m" and trailer == {"complete": True})
+    require(result["mode"] == "sequential" and result["n"] == 100_000_000)
+    points = result["samples"]
+    require([p["phase"] for p in points] == ["progress"] * 11 + ["ingest", "maintained", "pread", "mapped", "closed"])
+    require([p["rows"] for p in points[:11]] == [1_000_000] + list(range(10_000_000, 100_000_001, 10_000_000)))
+    maintained = points[-4]
+    require(result["write_ratio"] == round(result["write_bytes"]/maintained["props"], 4))
+    require(result["rows_s"] == round(1e17/maintained["elapsed_ns"]))
+    require(points[-1]["process_fds"] <= 3)
+    print(f'# Optional capacity trial at `{header["rev"]}`\n')
+    print("Cumulative live bytes by level and interval costs in decimal MB. "
+          "Engine counters and Linux process write accounting have different scopes.\n")
+    print("| Rows | Seconds | WAL | Flush | Rewrites | Blobs | Metadata | Reopens | Live levels |")
+    print("|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    last = {}
+    elapsed = 0
+    for p in points[1:11] + [maintained]:
+        stats = p['stats']
+        require(not stats["auto_compact_faults"] and not stats["budget_exhaustions"])
+        require(stats["peak_descriptors"] <= 32)
+        fields = ["wal_write_bytes","flush_table_bytes","rewritten_table_bytes","blob_write_bytes","metadata_write_bytes"]
+        delta = [stats[field]-last.get(field, 0) for field in fields]
+        require(min(delta) >= 0 and p['elapsed_ns'] >= elapsed)
+        label = "Maintenance" if p == maintained else f"{p['rows']//1_000_000}M"
+        values = [label, f"{(p['elapsed_ns']-elapsed)/1e9:.2f}"] + [f"{v/1e6:.2f}" for v in delta]
+        values += [str(stats["reopens"]-last.get("reopens",0)), " / ".join(f"{n/1e6:.1f}" for n in stats["level_bytes"])]
+        print("| " + " | ".join(values) + " |")
+        last = stats
+        elapsed = p['elapsed_ns']
+    passed = result['write_ratio'] <= 12 and result['rows_s'] >= 150000
+    print(f"\n{result['write_ratio']} kernel bytes/property byte, {result['rows_s']:,} rows/s, "
+          f"{result['peak_rss_kib']:,} KiB peak RSS, {result['peak_db_fds']} peak managed descriptors. "
+          f"Throughput and write targets {'met' if passed else 'missed'}. "
+          "This diagnostic does not qualify the 100M tier.")
+
+
+if __name__ == '__main__':
+    main()

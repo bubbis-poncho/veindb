@@ -17,15 +17,20 @@ pub struct SearchRefresh {
 
 // Coalescing by identity means only the final value must be projectable.
 // No list of intermediate vertex bodies is retained.
-priv fn search_changes(mut db: Database, after: u64, head: u64) -> Vec<u64>
+priv fn search_changes(mut db: Database, after: u64, head: u64, max_examined: u64 = std.u64.MAX) -> Vec<u64>
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let ids: Set<u64> = Set.new()
     let pos = after
+    let left = max_examined
     while pos < head {
-        let events = db.changes(pos, 32)?
+        let events = db.changes(pos, if max_examined == std.u64.MAX { 32 } else { 1 })?
         if events.is_empty() { fail Error.Corrupt }
         for event in events {
-            for id in event.deleted_ids() { let _ = ids.insert(id) }
+            let removed = event.deleted_ids()
+            let n = removed.len() + event.batch.vertices.len()
+            if n > left { fail Error.TooLarge }
+            left -= n
+            for id in removed { let _ = ids.insert(id) }
             for v in event.batch.vertices { let _ = ids.insert(v.id) }
             pos = event.revision
         }
@@ -83,7 +88,9 @@ pub fn Database.refresh_search(mut db: Database, mut index: SearchIndex) -> Sear
 
 /// A nonzero cap allows a small exact tail next to the read-only HNSW
 /// topology. Repack in ID order when retired plus tail slots exceed the cap.
-pub fn Database.refresh_search_bounded(mut db: Database, mut index: SearchIndex, cap: u64)
+/// max_examined charges each journal vertex or deletion before coalescing.
+pub fn Database.refresh_search_bounded(mut db: Database, mut index: SearchIndex, cap: u64,
+    max_examined: u64 = std.u64.MAX)
     -> SearchRefresh needs { std.sys.Fs } fails { Error, kv.Error } {
     if db.instance != index.instance { fail Error.Conflict }
     if index.words_only { fail Error.InvalidRecord }
@@ -94,7 +101,7 @@ pub fn Database.refresh_search_bounded(mut db: Database, mut index: SearchIndex,
     stats.recent = index.graph.recent
     let repair = index.calibration.repair && stats.retired + stats.recent > 0
     if head == index.generation && stats.retired + stats.recent <= cap && !repair { return stats }
-    let ids = search_changes(mut db, index.generation, head)?
+    let ids = search_changes(mut db, index.generation, head, max_examined)?
     stats.touched = ids.len()
     let options = index.options.clone()
     options.storage = .Flat

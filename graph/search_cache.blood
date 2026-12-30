@@ -56,6 +56,9 @@ priv fn search_weight(index: SearchIndex) -> u64 {
         64 * index.inverted.posting_count + 192 * (index.inverted.lists.len() + index.inverted.gram_lists.len())
 }
 
+/// Same estimated retained bytes charged by search_index_bounded.
+pub fn SearchIndex.estimated_bytes(index: SearchIndex) -> u64 { search_weight(index) }
+
 priv fn search_cache_ready(mut db: Database, mut cache: SearchCache)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let head = db.revision()?

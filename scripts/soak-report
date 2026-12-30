@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Replay all indexed receipts at one revision and check resource trends."""
+import json
+import runpy
+import statistics
+import sys
+from pathlib import Path
+
+client = runpy.run_path(str(Path(__file__).with_name("qualify")))
+require = client['require']
+
+
+def main(files):
+    revision = hashes = None
+    if len(files) != 4:
+        raise SystemExit("usage: scripts/soak-report SMALL MEDIUM PREFLIGHT SOAK")
+    sizes = [(100000,300), (1000000,600), (10000000,0), (10000000,7200)]
+    summaries = []
+    for path, spec in zip(files, sizes, strict=True):
+        data = [json.loads(line) for line in Path(path).read_text().splitlines()]
+        header = data[0]
+        require((header['rows'],header['seconds']),spec)
+        if revision is None:
+            revision = header['revision']
+            hashes = header['hashes']
+        require(header['revision'],revision)
+        require(header['hashes'],hashes)
+        client['replay'](path, quiet=True)
+        minutes = [e for e in data if 'elapsed' in e]
+        last = minutes[-1]
+        peak = max(m['peak_kib'] for m in minutes)
+        fd = max(m['storage']['peak_descriptors'] for m in minutes)
+        throughput = last['end']*20/last['elapsed']
+        summaries.append([spec[0], round(last['elapsed'],2), last['end'], round(throughput,2), peak, fd])
+    print(f'# Indexed workload at `{revision}`\n')
+    print('| Rows | Seconds | Cycles | Operations/s | High water KiB | Managed FD peak |')
+    print('|---:|---:|---:|---:|---:|---:|')
+    for row in summaries:
+        print('| ' + ' | '.join(map(str,row)) + ' |')
+    print('\nLatency by operation, in microseconds. Values are the worst complete minute for each percentile.\n')
+    print('| Request | Count | p50 | p95 | p99 | Maximum |')
+    print('|---|---:|---:|---:|---:|---:|')
+    operations = sorted(set().union(*(m['ns'] for m in minutes)))
+    for op in operations:
+        times = [m['ns'][op] for m in minutes if op in m['ns']]
+        values = [op, str(sum(t[0] for t in times))] + [f'{max(t[i] for t in times)/1000:.1f}' for i in range(1,5)]
+        print('| ' + ' | '.join(values) + ' |')
+    # Compare equal offsets in two post-reopen periods. The journal is
+    # allowed to grow, so a change above the threshold requires investigation.
+    early = statistics.median(m['rss_kib'] for m in minutes[15:30])
+    late = statistics.median(m['rss_kib'] for m in minutes[-15:])
+    print(f'\nMedian RSS from minutes 16–30 to 106–120 grew by {late/early-1:.2%}.')
+    if late > early*1.10:
+        raise SystemExit("RSS growth exceeds 10%, investigate before qualification")
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

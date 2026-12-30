@@ -1,5 +1,34 @@
 namespace vein
 
+test "sparse extended edits retain canonical order and merge over unrelated changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sparse")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch {
+            vertices: [named(4,"d"), named(3,"c"), named(1,"a"), named(2,"b")],
+            edges: [imports(3,2)],
+        })?
+        db.name_snapshot("base")?
+        db.branch("proposal", "base")?
+        db.revise_branch("proposal", BranchDelta {
+            deleted: [4], batch: Batch {
+                vertices: [named(3,"three"), named(1,"one")],
+                edges: [imports(3,1), imports(1,2), imports(3,2)],
+            },
+        }, .Restrict)?
+        let delta = db.branch_delta("proposal")?
+        assert delta.batch.vertices == [named(1,"one"), named(3,"three")]
+        assert delta.batch.edges == [imports(1,2), imports(3,1)]
+        db.commit(Batch { vertices: [named(2,"two")] })?
+        assert db.conflicts("proposal")?.is_empty()
+        db.merge("proposal")?
+        assert db.vertex(2)? == .Some(named(2,"two")) && db.vertex(4)?.is_none()
+        assert db.verify()? == Counts { vertices: 3, edges: 3 }
+    }
+}
+
 test "branch migration and cascade commit in one revision across reopen and restore" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("branch")?

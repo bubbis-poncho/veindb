@@ -32,9 +32,17 @@ fixtures = {
                    label="PartOf", branch="draft", text_weight=0.0),
     "values": dict(q=[1, 0], root=90),
     "ranked": dict(mode="ranked", sql="SELECT name FROM Note ORDER BY stamp DESC LIMIT 1"),
+    "reject": dict(batch=dict(vertices=[vertex(102, "rival", 3, [0, 1], 92)], edges=[], unlinks=[]),
+                   deleted=[], schema=None),
+    "groups": [[vertex(2001, "", 3, [0, 1], 92)], [vertex(2002, "", 4, [1, 1], 92)]],
+    "vector": dict(options=dict(kind="Note", dimensions=2, vector_field="vec"),
+                   query=dict(vector=[0, 1], limit=1), policy={}),
     "memory": dict(stream=1000, id=1001, key="capital", body="Paris", source="atlas", valid_from=1),
     "recall": dict(stream=1000, at=1, text="Paris"),
 }
+
+fixtures["small_watch"] = dict(fixtures["ranked"], max_bytes=1)
+fixtures["limited"] = dict(fixtures["vector"], max_bytes=1)
 
 if __name__ == "__main__":
     directory = Path(sys.argv[1])
