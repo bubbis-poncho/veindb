@@ -93,7 +93,7 @@ def main():
     shutil.copyfile(BASE/'merge_boundary_tests.blood.in', target)
     result = commit(pilot, f'Experiment at {rev} with KV {revision}')
     # Keep the official lock resolvable for the archived comparison builds.
-    shutil.copytree(src, cache/HASH, copy_function=shutil.copyfile)
+    require((cache/HASH).is_dir(), 'missing stock KV in isolated cache')
     print(f'Vein {rev}\nExperiment {result}\nKV {revision}\nBLOOD_PKG_CACHE={cache}\nWorkspace {pilot}')
 
 

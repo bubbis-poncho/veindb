@@ -9,7 +9,7 @@ diff --git a/pkg/kv/config.blood b/pkg/kv/config.blood
 +    /// less than this byte and keys at or above it. Flushes are unaffected.
 +    pub merge_split_before: Option<u8> = .None,
  }
- 
+
  pub struct SstFileMeta {
 diff --git a/pkg/kv/compact.blood b/pkg/kv/compact.blood
 --- a/pkg/kv/compact.blood

@@ -7,7 +7,7 @@ diff --git a/graph/storage_options.blood b/graph/storage_options.blood
      pub blob_file_max_bytes: u64 = kv.DEFAULT_BLOB_FILE_MAX,
 +    pub split_vertices: bool = true,
  }
- 
+
  @derive(std.Json)
 @@ -49,6 +50,7 @@ priv fn options_config(opts: DatabaseOptions) -> kv.Config fails { Error } {
          level_ratio: opts.level_ratio, l1_max_bytes: opts.l1_max_bytes,
@@ -16,7 +16,7 @@ diff --git a/graph/storage_options.blood b/graph/storage_options.blood
 +        merge_split_before: if opts.split_vertices { .Some('V') } else { .None },
      }
  }
- 
+
 diff --git a/graph/failure_multilevel_tests.blood b/graph/failure_multilevel_tests.blood
 index 6db1dc8..828c33b 100644
 --- a/graph/failure_multilevel_tests.blood
@@ -71,11 +71,11 @@ index 41c280f..ea75173 100755
  # Control, L1→2 publication, L2→3 publication, then two sides of L2 retirement.
 -CUTS = (None, *range(13, 17), *range(17, 21), 21, 22)
 +CUTS = (None, *range(5, 33))
- 
- 
+
+
  def expected(seed):
 @@ -32,36 +32,14 @@ def expected(seed):
- 
+
  def check_control(labels):
      """Prove the two identities on a clean run before selecting their cut indices."""
 -    require(len(labels) == 24 and labels[0] == 'ready 4' and labels[-1] == 'complete 4',
@@ -116,8 +116,8 @@ index 41c280f..ea75173 100755
 +            'after-sync '+json.dumps(levels,separators=(',',':'))],'bad publication')
 +    for pos,table in ((9,4),(11,8),(25,12),(31,13)):
 +        require(labels[pos:pos+2]==[f'{edge}-retire sst-{table:08x}.sst' for edge in ('before','after')],'bad retirement')
- 
- 
+
+
  def interrupt(pilot, root, owner, seed, control, cut, write):
 @@ -73,7 +51,7 @@ def interrupt(pilot, root, owner, seed, control, cut, write):
              while True:
@@ -131,7 +131,7 @@ index 41c280f..ea75173 100755
 diff --git a/scripts/compaction-trace-test b/scripts/compaction-trace-test
 --- a/scripts/compaction-trace-test
 +++ b/scripts/compaction-trace-test
-@@ -39,7 +39,7 @@ class TraceTest(unittest.TestCase):
+@@ -39,6 +39,6 @@ class TraceTest(unittest.TestCase):
          self.assertEqual(meta['rows'], 24000)
          self.assertGreater(trace.by_level[1, 2]['moved'], 0)
          self.assertGreater(trace.by_level[2, 3]['output'], 0)
@@ -139,4 +139,3 @@ diff --git a/scripts/compaction-trace-test b/scripts/compaction-trace-test
 +        self.assertEqual(trace.by_level[1, 2]['vertex'], 0)
          self.assertEqual(sum(v['output'] for v in trace.by_level.values()) + trace.total['gc_rewrite'],
                           trace.total['rewritten_table_bytes'])
- 
