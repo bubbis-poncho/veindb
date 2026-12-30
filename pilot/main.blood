@@ -3,6 +3,10 @@ namespace pilot
 pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len() == 3 && args[0] == "control" {
+            control(args[1], args[2])?
+            return
+        }
         if args.len() == 3 && args[0] == "read" {
             let db = vein.Database.open_mapped(args[1])?
             let response = {

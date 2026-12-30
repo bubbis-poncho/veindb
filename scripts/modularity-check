@@ -44,7 +44,7 @@ EXTRA = {
 }
 PUBLIC = re.compile(rb"(?m)^pub fn ([A-Za-z0-9_.]+)\(")
 NAME = re.compile(rb'^@\.fn_([0-9a-f]{32}) = .*c"(vein:vein|profiles:profiles)\.([^"\\]+)\\00"')
-SYMBOL = re.compile(rb'@blood\$(vein_vein|profiles_profiles)\.[^ (]*\$([a-f0-9]{32})\(')
+SYMBOL = re.compile(rb'@blood\$(vein_vein|profiles_profiles)\.([^ (]+)\$([a-f0-9]{32})\(')
 
 
 def check(condition, message):
@@ -82,11 +82,31 @@ def surfaces():
     return result, known
 
 
+def resolve_definitions(names, definitions, profile):
+    # Blood 0.0.27 shares one source name across multiple specializations.
+    # The LLVM symbol has a separate ID and a package-qualified stem capped
+    # at 64 bytes. Accept only complete names followed by a specialization hash.
+    metadata = set(names.values())
+    emitted = set()
+    for token, (prefix, stem) in definitions.items():
+        package = prefix.split(b"_")[0]
+        identity = (package, stem.decode())
+        if token in names:
+            check(names[token] == identity, f"{profile}: inconsistent symbol {stem!r}")
+        else:
+            base, _, suffix = stem.rpartition(b"_")
+            check(len(prefix) + 1 + len(stem) == 64 and re.fullmatch(rb"[0-9a-f]{16,}", suffix)
+                  and identity not in metadata, f"{profile}: unknown specialization {stem!r}")
+            identity = (package, base.decode())
+            check(identity in metadata, f"{profile}: missing metadata for {stem!r}")
+        emitted.add(identity)
+    check(emitted == metadata, f"{profile}: definition and metadata inventories disagree")
+    return emitted
+
+
 def inventory(folder: Path, profile: str):
-    # Blood specializes methods. Join their opaque IDs to the compiler's
-    # full source names instead of guessing truncated/mangled symbol names.
     names = {}
-    definitions = set()
+    definitions = {}
     shards = sorted(folder.glob("*.ll"))
     check(shards, f"{profile}: missing LLVM shards")
     for path in shards:
@@ -103,11 +123,13 @@ def inventory(folder: Path, profile: str):
                 ):
                     match = SYMBOL.search(line)
                     check(match, f"{profile}: unknown definition format in {path.name}")
-                    definitions.add(match[2])
-    check(definitions == names.keys(), f"{profile}: definition and metadata inventories disagree")
-    entries = {name for package, name in names.values() if package == b"profiles" and name.endswith(".main")}
+                    prefix, stem, token = match.groups()
+                    check(definitions.setdefault(token, (prefix, stem)) == (prefix, stem),
+                          f"{profile}: conflicting definitions for {token!r}")
+    resolved = resolve_definitions(names, definitions, profile)
+    entries = {name for package, name in resolved if package == b"profiles" and name.endswith(".main")}
     check(entries == {profile + ".main"}, f"{profile}: unexpected entry points {sorted(entries)}")
-    emitted = {name for package, name in names.values() if package == b"vein"}
+    emitted = {name for package, name in resolved if package == b"vein"}
     check(CORE <= emitted, f"{profile}: missing core definitions {sorted(CORE - emitted)}")
     return emitted, len(shards), len(definitions)
 

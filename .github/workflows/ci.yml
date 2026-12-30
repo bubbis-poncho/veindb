@@ -15,27 +15,29 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Install system toolchains (Clang, Go, Rust)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld golang-go python3 strace
 
-      - name: Install Blood 0.0.25 (SHA-256 verified)
+      - name: Install Blood 0.0.27 (SHA-256 verified)
         run: |
-          set -eu
-          ver="0.0.25"
+          set -euo pipefail
+          ver="0.0.27"
+          sha256="cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a"
           archive="blood-${ver}-linux-x86_64.tar.gz"
           base="https://github.com/anomalyco/blood/releases/download/v${ver}"
           tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
           curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
-          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
-          (cd "${tmp}" && grep "  ${archive}\$" SHA256SUMS.txt | sha256sum -c -)
+          printf '%s  %s\n' "$sha256" "${tmp}/${archive}" | sha256sum -c -
           mkdir -p "${HOME}/.local/blood"
           tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/blood"
           echo "${HOME}/.local/blood" >> "${GITHUB_PATH}"
-          "${HOME}/.local/blood/blood" --version
+          export PATH="${HOME}/.local/blood:${PATH}"
+          blood --version | grep -F "blood ${ver} "
 
       - name: Fetch locked Blood dependencies
         run: blood pkg fetch

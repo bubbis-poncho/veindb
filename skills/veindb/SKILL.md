@@ -1,23 +1,28 @@
 ---
 name: veindb
-description: Build apps, queries, and embedded storage with VeinDB — a compact multi-model database (documents, SQL, Cypher graph, BM25 full-text, HNSW vectors, spatial R-tree, columnar analytics, CoW branches, bitemporal time travel, and reactive subscriptions) written in Blood 0.0.25 with C, C++, Python, Go, and Rust bindings.
+description: Build apps, queries, and embedded storage with VeinDB — a compact multi-model database (documents, SQL, Cypher graph, BM25 full-text, HNSW vectors, spatial R-tree, columnar analytics, CoW branches, bitemporal time travel, and reactive subscriptions) written in Blood 0.0.27 with C, C++, Python, Go, and Rust bindings.
 ---
 
 # VeinDB
 
-In-process embedded multi-model database written in [Blood](https://github.com/anomalyco/blood) (`0.0.25`). One application owns each store directory — zero background daemon, zero network sockets (`caps: [.Fs]`), `1.38–1.93 MiB` native binaries via whole-program dead-code elimination.
+In-process embedded multi-model database written in [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27). One application owns each store directory. The core uses filesystem access only (`caps: [.Fs]`).
 
-> **Pre-alpha:** Storage formats (`vein/1`, `vein/2`) and Blood `0.0.25` APIs may change before 1.0. Use a trusted local filesystem; keep source data rebuildable.
+> **Pre-alpha.** Use a trusted local filesystem and keep source data rebuildable. Blood 0.0.25 stores can contain incompatible SST v3 files. Preserve those directories and rebuild from source in fresh directories.
 
 ## Quick Setup
 
-### In a Blood project (`package.blood`)
+Run `blood --version` at the repository root and confirm `0.0.27`. With Blood's toolchain manager, install the pin using `blood toolchain install 0.0.27`.
+
+### In a workspace member (`package.blood`)
+
+Add your application directory to the workspace members alongside `graph`. Refer to the local package by name.
+
 ```blood
 Package {
     name: "my_app"
     caps: [.Fs, .Stdio]
     deps: [
-        Dep { name: "vein", path: "../graph", caps: [.Fs] } // or git URL to bubbis-poncho/veindb
+        Dep { name: "vein", caps: [.Fs] }
         Dep { name: "kv", source: .Blood, caps: [.Fs] }
     ]
 }
@@ -34,8 +39,8 @@ blood --frozen build vein_abi --release --emit cdylib -o ./libvein.so
 1. **`Database`, `Transaction`, and `DiskProjection` are `linear struct`s:** You MUST consume every handle. Use `errdefer db.close_quiet()` inside a block and `db.close()?` outside on success.
 2. **Fresh directories for `create` and `restore`:** `Database.create(path)` refuses existing directories (fails `Error.AlreadyExists`). `Database.open(path)` / `Database.open_mapped(path)` require an existing `CURRENT`.
 3. **One exclusive owner per directory:** Never open the same store directory from two processes concurrently. Use `db.snapshot()` / `db.committed_image(...)` or `vein_v2` `SNAPSHOT` handles for concurrent readers.
-4. **Check `db.open_mapped(path)` vs `db.open(path)`:** Use `open_mapped` for sub-microsecond read latency (`0.158 µs` field, `0.491 µs` prepared SQL); use plain `open` under tight virtual address-space limits.
-5. **High-throughput durable writes:** Call `db.reserve_writes(2097152)?` once before write bursts to switch Linux WAL commits to `fdatasync` (~5,100 updates/s). Always finish with checked `db.close()?` so unused padding rotates cleanly.
+4. **Choose the open mode.** Use `Database.open(path)` under tight virtual address-space limits. [Blood 0.0.27 kv](https://github.com/anomalyco/blood/blob/v0.0.27/pkg/kv/README.md) can retain up to 4 MiB of metadata per eligible table plus an index. Compare `Database.open_mapped(path)` when the process has room for file mappings.
+5. **Durable writes.** Call `db.reserve_writes(2097152)?` once before write bursts to switch Linux WAL commits to `fdatasync` on the reserved segment. Always finish with checked `db.close()?` so unused padding rotates cleanly.
 
 ## Essential Blood Idioms
 

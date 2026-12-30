@@ -1,6 +1,8 @@
 # VeinDB Benchmark & Verification Evidence
 
-All measurements use Blood `0.0.25` on Linux x86-64 against fresh disposable stores with validated checksums and real WAL synchronization.
+The [Blood 0.0.27 upgrade report](../docs/BLOOD-0.0.27.md) covers the [new qualification results](blood-0.0.27/) and paired comparison with Blood 0.0.25.
+
+The historical measurements below use Blood `0.0.25` on Linux x86-64 against fresh disposable stores with validated checksums and real WAL synchronization.
 
 ## Summary of Recorded Measurements
 

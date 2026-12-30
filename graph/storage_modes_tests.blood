@@ -1,0 +1,140 @@
+namespace vein
+
+priv fn attachment_row(id: u64, name: str) -> Vertex {
+    let data = ""
+    for i in 0..256 { data.push("block-$i-") }
+    Vertex { id, kind: "Attachment", name: name.clone(), props: "{\"data\":\"$name-$data\"}" }
+}
+
+priv fn check_installed_rows(mut db: Database, current: Vertex, other: Vertex)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    assert db.raw.stats().blob_files > 0
+    // Alternate hits and in-range misses to exercise cold and cached probes.
+    for _ in 0..2 {
+        assert db.vertex(1)? == .Some(current.clone())
+        assert db.vertex(2)?.is_none()
+        assert db.vertex(3)? == .Some(other.clone())
+        assert db.resolve("Attachment", "before")?.is_none()
+        assert db.resolve("Attachment", "after")? == .Some(1)
+    }
+    let rows = db.raw.scan_prefix(b"V")?
+    assert rows.len() == 2
+    assert decode_vertex(rows[0].value, 1)? == current
+    assert decode_vertex(rows[1].value, 3)? == other
+    db.raw.fsck()?
+    assert db.verify()? == Counts { vertices: 2, edges: 0 }
+}
+
+test "ordinary and mapped owners read installed tables and blobs across compaction" {
+    provide { std.sys.Host } {
+        for mapped in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("vein-storage")?
+            defer tmp.close_quiet()
+            let path = tmp.join("db")?
+            let before = attachment_row(1, "before")
+            let after = attachment_row(1, "after")
+            let other = attachment_row(3, "other")
+            let seed = Database.create(path)?
+            {
+                errdefer seed.close_quiet()
+                seed.commit(Batch { vertices: [before.clone(), other.clone()] })?
+                seed.flush()?
+                assert seed.raw.stats().blob_files > 0
+            }
+            seed.close()?
+            let db = if mapped { Database.open_mapped(path)? } else { Database.open(path)? }
+            let image = {
+                errdefer db.close_quiet()
+                assert db.vertex(1)? == .Some(before.clone())
+                {
+                    let pin = db.snapshot()
+                    defer end_read(mut db, move pin)
+                    db.commit(Batch { vertices: [after.clone()] })?
+                    db.flush()?
+                    check_installed_rows(mut db, after, other)?
+                    db.raw.compact()?
+                    assert db.vertex_at(pin, 1)? == .Some(before.clone())
+                    assert db.resolve_at(pin, "Attachment", "before")? == .Some(1)
+                    assert db.resolve_at(pin, "Attachment", "after")?.is_none()
+                    check_installed_rows(mut db, after, other)?
+                }
+                // With the pin gone, compaction can reclaim the obsolete blob.
+                db.raw.compact()?
+                check_installed_rows(mut db, after, other)?
+                db.backup()?
+            }
+            db.close()?
+            let fresh = if mapped { Database.open(path)? } else { Database.open_mapped(path)? }
+            {
+                errdefer fresh.close_quiet()
+                check_installed_rows(mut fresh, after, other)?
+                assert fresh.backup()? == image
+            }
+            fresh.close()?
+        }
+    }
+}
+
+priv shareable service MappingLog {
+    fn calls() -> u64
+    fn record()
+}
+
+priv layer CountMappings: MappingLog {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn calls() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(count) { mut n => n }
+    }
+    fn record() {
+        std.sync.Shared.with_mutex<u64, ()>(count) { mut n => n += 1 }
+    }
+}
+
+// Intercept only the install phase. The handle opens against intact mappings.
+priv layer FaultyMapping(short: bool): std.sys.Fs needs { std.sys.Fs, MappingLog } {
+    fn mmap_ro_fd(_fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        MappingLog.record()
+        if short { return std.ReadMap.from_vec(Vec.new<u8>()) }
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    ..
+}
+
+test "mapped flush rejects invalid maps and falls back on unavailable mapping" {
+    for short in [true, false] {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let seed = Database.create("/store")?
+            {
+                errdefer seed.close_quiet()
+                seed.flush()?
+            }
+            seed.close()?
+            let db = Database.open_mapped("/store")?
+            let row = attachment_row(1, "saved")
+            {
+                errdefer db.close_quiet()
+                db.commit(Batch { vertices: [row.clone()] })?
+                let revision = db.revision()?
+                provide { CountMappings, FaultyMapping(short) } {
+                    if short {
+                        assert (try { db.flush()?; false } catch { e => e == .Corrupt })
+                        assert !db.raw.is_poisoned()
+                    } else {
+                        db.flush()?
+                        assert db.raw.stats().mem_entries == 0
+                    }
+                    assert MappingLog.calls() > 0
+                }
+                assert db.vertex(1)? == .Some(row.clone())
+                if short { db.flush()? }
+                assert db.revision()? == revision
+                db.raw.fsck()?
+            }
+            db.close()?
+            let fresh = Database.open_mapped("/store")?
+            defer fresh.close_quiet()
+            assert fresh.vertex(1)? == .Some(row.clone())
+            assert fresh.verify()? == Counts { vertices: 1, edges: 0 }
+        }
+    }
+}

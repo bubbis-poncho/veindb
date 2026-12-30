@@ -15,7 +15,7 @@
 </p>
 
 **VeinDB** is an embedded multi-model database written in [Blood](https://github.com/anomalyco/blood).
-The full **1.93 MiB** binary runs inside your application, with no background server.
+It runs inside your application, with no background server.
 
 Say you want to find articles about energy, filter them by vector similarity, and keep only authors
 within two hops of a collaborator. [One SQL query](#one-engine-every-model) can do all three
@@ -23,10 +23,14 @@ against the same snapshot. You can also branch the store, try an edit, and inspe
 
 > **Pre-alpha** · One process owns each store on a trusted local filesystem. The disk format can still change.
 > See the [current limits](#honest-boundaries-pre-alpha) before using VeinDB with data you need to keep.
+>
+> **Upgrading from Blood 0.0.25?** Keep your old directories untouched. Rebuild stores and disk projections from source data in fresh directories. The [new `kv` table format](https://github.com/anomalyco/blood/releases/tag/v0.0.26) rejects SST v3 tables with `Error.Corrupt`.
 
 ## The Receipts
 
-Every number below comes from reproducible local scripts (`scripts/v2-trials`, `scripts/profile-check`, `scripts/modularity-check`, `scripts/compare`, `scripts/guest-capacity`) on Linux x86-64 with Blood `0.0.25`. No magic cloud clusters, no disabled `fsync`.
+**Blood 0.0.27.** On a three-table fixture with 1,024 records, a batch of 1,024 warm field lookups through `Database.open` took 0.273 ms, down from 7.291 ms on 0.0.25. Mapped reads took about 0.214 ms on both versions. See the [upgrade results and reproduction steps](docs/BLOOD-0.0.27.md) for all 60 pairs, size checks and durability evidence.
+
+**Historical baseline with Blood 0.0.25.** These measurements come from local Linux x86-64 runs of `scripts/v2-trials`, `scripts/profile-check`, `scripts/modularity-check`, `scripts/compare` and `scripts/guest-capacity`. The current workspace uses Blood 0.0.27.
 
 | Metric | Measured Result | Notes & Conditions |
 |---|---:|---|
@@ -40,7 +44,7 @@ Every number below comes from reproducible local scripts (`scripts/v2-trials`, `
 | **Larger-than-RAM execution** | **128 MiB in 112 MiB VM** | QEMU Linux guest, **0 swap**: wrote, disk-spilled `ORDER BY`, scrubbed, copied, reopened |
 | **Crash & power-cut resilience** | **696 simulated cuts** | Blood algebraic-effect `SimFs` + `WitnessDisk`; **0** lost acknowledged commits + WAL prefix salvage |
 
-> **Honest caveat:** Unmapped explicit reads take ~10.4 µs (use `open_mapped` for sub-µs lookups). Plain unprepared writes use full `fsync` (~2,405/s vs SQLite's 4,948/s); prepared `reserve_writes` sustains 5,064–5,420 `fdatasync`/s on Linux. See [evidence/README.md](evidence/README.md) for raw logs and exact conditions.
+> In that baseline, unmapped explicit reads took ~10.4 µs. Plain writes with full `fsync` reached ~2,405/s vs SQLite's 4,948/s. Prepared `reserve_writes` sustained 5,064–5,420 `fdatasync`/s on Linux. See [evidence/README.md](evidence/README.md) for raw logs and exact conditions.
 
 ---
 
@@ -84,7 +88,7 @@ let past = db.read(
 )?
 ```
 
-### 3. Live Reactive Grouped Subscriptions & 12.7 µs Graph Walks
+### 3. Live Reactive Grouped Subscriptions & Reusable Graph Walks
 
 ```blood
 // Incremental grouped diffs on commit — no full-table rescan on poll
@@ -117,17 +121,18 @@ VeinDB isn't just "ported to Blood for fun"—Blood's type system solves four cl
        }
    }
    ```
-4. **Zero `#ifdef` Feature-Flag Hell:** One cohesive `vein` library compiles to **1.38 MiB** if you only use KV/documents, **1.53 MiB** with SQL + Graph, or **1.93 MiB** with all eight feature families enabled—verified automatically against emitted LLVM IR (`scripts/modularity-check`).
+4. **Compile only the features you call.** The compiler removes unreachable code from the `vein` library. [Modularity checks](docs/MODULARITY.md) inspect emitted LLVM IR for each feature. [Profile builds](profiles/README.md) measure the resulting binaries.
 
 ---
 
 ## 30-Second Quickstart
 
-Install [Blood `0.0.25`](https://blood-lang.org) (`curl -fsSL https://blood-lang.org/install.sh | sh`), then clone and run:
+Install [Blood 0.0.27](CONTRIBUTING.md#prerequisites) and use a fresh directory for the demo. If you already use Blood's toolchain manager, run `blood toolchain install 0.0.27`.
 
 ```sh
 git clone https://github.com/bubbis-poncho/veindb.git
 cd veindb
+blood --version  # Expect blood 0.0.27
 blood pkg fetch
 
 # Run the full test suite, typecheck, lint, and build ./vein-pilot
@@ -140,7 +145,7 @@ run=$(mktemp -d)
 ./vein-pilot read "$run/sample/graph" 'EXPLAIN ANALYZE SELECT name FROM RepoFile WHERE id=1'
 ```
 
-### Build the 1.64 MiB Shared Library (`libvein.so`) for C, C++, Python, Go & Rust
+### Build the Shared Library (`libvein.so`) for C, C++, Python, Go & Rust
 
 ```sh
 blood --frozen build vein_abi --release --emit cdylib -o ./libvein.so
@@ -157,9 +162,11 @@ scripts/abi-check
 <summary><strong>Python example</strong> (zero-dependency <code>ctypes</code> + concurrent snapshots)</summary>
 
 ```python
+from tempfile import TemporaryDirectory
 from bindings.vein import Store
 
-db = Store("./libvein.so", "/tmp/my-vein-store")
+run = TemporaryDirectory()
+db = Store("./libvein.so", f"{run.name}/store")
 db.create()
 
 with db.connect() as w:
@@ -227,7 +234,7 @@ All three live in [`examples/`](examples/README.md) as workspace members (keepin
 | Example App | What It Does | VeinDB + Blood Superpowers Used |
 |---|---|---|
 | [**`examples/agent-brain`**](examples/agent-brain/README.md) | **Local AI Agent Memory & Codebase MCP Server** — plug straight into Claude Code, OpenCode, Cursor, or Antigravity over stdio MCP | Stdio MCP JSON-RPC 2.0, 1-query Hybrid SQL (`BM25 + HNSW + Graph`), **Agent Sandbox Branches** (`branch`/`diff`/`merge` before mutating main memory), Bitemporal recall (`VALID AT ... AS OF`) |
-| [**`examples/web-explorer`**](examples/web-explorer/README.md) | **Single-Binary Hybrid Web Explorer & Playground** — zero Node, zero Docker, zero external DB; one ~2 MiB Blood executable serving a live browser UI | Pure-`std` `std.sys.Net` HTTP server, live SQL / Cypher `MATCH` / Hybrid SQL runner, 2D Spatial R-tree + Interval bitmap canvas, visual `EXPLAIN ANALYZE`, interactive Branch & Diff UI |
+| [**`examples/web-explorer`**](examples/web-explorer/README.md) | **Single-Binary Hybrid Web Explorer & Playground** — zero Node, zero Docker, zero external DB; one Blood executable serving a live browser UI | Pure-`std` `std.sys.Net` HTTP server, live SQL / Cypher `MATCH` / Hybrid SQL runner, 2D Spatial R-tree + Interval bitmap canvas, visual `EXPLAIN ANALYZE`, interactive Branch & Diff UI |
 | [**`examples/sbom-radar`**](examples/sbom-radar/README.md) | **Supply-Chain CVE Blast-Radius & Patch Time-Machine** — parses real lockfiles (`package.lock`, `Cargo.lock`, `go.mod`) to trace zero-day exposure | V2 `walk_into` + Cypher `MATCH` transitive blast radius, Bitemporal breach-window audit (`VALID AT ... AS OF` + V2 Historical SQL), CoW patch-preview branches, live `SUBSCRIBE` team risk budgets |
 
 ```sh
@@ -256,13 +263,13 @@ blood --frozen run web_explorer.main -- --db "$(mktemp -d)/atlas" --port 8080
 
 ## Honest Boundaries (Pre-Alpha)
 
-VeinDB is experimental and built on pre-alpha Blood `0.0.25`. Know the sharp edges before using it:
+VeinDB is experimental and built on pre-alpha Blood `0.0.27`. Know the sharp edges before using it:
 
 - **Single-process store ownership:** One application owns each directory on a trusted local filesystem. No network server, replication, or clustering (by design).
 - **Pre-1.0 disk format:** `vein/1` and `vein/2` formats may evolve before 1.0. Keep source data rebuildable and test restores into fresh directories.
 - **No encryption at rest yet:** `xxh64` protects against accidental corruption, not adversarial tampering. See [SECURITY.md](SECURITY.md).
 - **Bounded SQL & C ABI surface:** SQL covers 1 inner equi-`JOIN`, 1 `GROUP BY` key, rank windows, and uncorrelated `IN` subqueries. `libvein.so` currently targets Linux (`pthreads` for ABI v2 sessions) and exposes CRUD, transactions, optimistic concurrency, cursors, snapshots, and `SELECT`/`MATCH`/`EXPLAIN`; branches, hybrid SQL, and `SUBSCRIBE` are Blood-native today.
-- **Hardware qualification:** Crash resilience is proven across 696 simulated power cuts and `SIGKILL` tests, not yet on physical power-loss test rigs.
+- **Hardware qualification:** [Fault tests](docs/FAULTS.md) cover simulated power cuts and process termination. Physical power-loss testing remains open.
 
 ---
 

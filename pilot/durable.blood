@@ -36,7 +36,8 @@ priv fn update_one(mut tx: vein.Transaction, rows: u64, step: u64)
     tx.commit()?
 }
 
-priv fn durable(path: str, mode: str) needs { std.sys.Fs, std.sys.Stdio }
+priv fn durable(path: str, mode: str, reserve: bool = true, sample: bool = false)
+    needs { std.sys.Fs, std.sys.Stdio }
     fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     let timed = mode == "durable"
     let rows: u64 = if timed { 32 } else { 8 }
@@ -60,23 +61,36 @@ priv fn durable(path: str, mode: str) needs { std.sys.Fs, std.sys.Stdio }
             }
             db.commit(batch)?
             let prepare = std.perf.now_ns()
-            db.reserve_writes(2097152)?
-            if timed { std.sys.Stdio.write_out("reserve_ns=${std.perf.now_ns() - prepare}\n")? }
+            if reserve { db.reserve_writes(2097152)? }
+            if timed {
+                let cost = if reserve { std.perf.now_ns() - prepare } else { 0 }
+                std.sys.Stdio.write_out("reserve_ns=$cost\n")?
+            }
         }
         let tx = db.begin()
         {
             errdefer tx.close_quiet()
             for step in 0..warmup { update_one(mut tx, rows, step)? }
-            let start = std.perf.now_ns()
-            for step in warmup..warmup + updates {
-                if !timed { std.sys.Stdio.write_out("BEGIN_TX\n")? }
-                update_one(mut tx, rows, step)?
-                if !timed { std.sys.Stdio.write_out("ACK\n")? }
+            // Collect individual transaction latencies in a separate run.
+            if sample {
+                let samples = Vec.with_capacity<u64>(updates)
+                for step in warmup..warmup + updates {
+                    let start = std.perf.now_ns()
+                    update_one(mut tx, rows, step)?
+                    samples.push(std.perf.now_ns() - start)
+                }
+                std.sys.Stdio.write_out("LATENCY_NS ${std.json.encode(samples)}\n")?
+            } else {
+                let start = std.perf.now_ns()
+                for step in warmup..warmup + updates {
+                    if !timed { std.sys.Stdio.write_out("BEGIN_TX\n")? }
+                    update_one(mut tx, rows, step)?
+                    if !timed { std.sys.Stdio.write_out("ACK\n")? }
+                }
+                let elapsed = std.perf.now_ns() - start
+                if timed { std.sys.Stdio.write_out("wall_ns=$elapsed\n")? }
             }
-            let elapsed = std.perf.now_ns() - start
-            if timed {
-                std.sys.Stdio.write_out("wall_ns=$elapsed\n")?
-            } else if mode == "durable-ack" {
+            if mode == "durable-ack" {
                 // Parent terminates this disposable worker after ACK. No close or checkpoint.
                 let input = std.bytes.Bytes.new()
                 let _ = std.sys.Stdio.read_in(mut input)?
@@ -88,7 +102,9 @@ priv fn durable(path: str, mode: str) needs { std.sys.Fs, std.sys.Stdio }
             errdefer final_db.close_quiet()
             let _ = checked_rows(mut final_db, rows, warmup + updates)?
         }
+        let closing = std.perf.now_ns()
         final_db.close()?
+        if sample { std.sys.Stdio.write_out("close_ns=${std.perf.now_ns() - closing}\n")? }
     }
     let reader = vein.Database.open(path)?
     {

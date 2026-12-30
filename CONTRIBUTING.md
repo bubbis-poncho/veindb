@@ -4,9 +4,13 @@ Welcome! VeinDB is an experimental embedded multi-model database written in [Blo
 
 ## Prerequisites
 
-- **Blood `0.0.25`** on `PATH` — install from [blood-lang.org](https://blood-lang.org) (`curl -fsSL https://blood-lang.org/install.sh | sh`)
+- **[Blood `0.0.27`](https://github.com/anomalyco/blood/releases/tag/v0.0.27)** on `PATH`
 - **Clang 16+** (for Blood native codegen and C/C++ ABI checks)
 - **Python 3**, **Go 1.20+**, and **Rust/Cargo** (only needed if running the full 5-language `scripts/abi-check`)
+
+With Blood's toolchain manager, run `blood toolchain install 0.0.27`. The workspace selects this version automatically. For a manual install, download the matching platform archive and `SHA256SUMS.txt` from the linked release. Verify the archive checksum before extracting it into a fresh directory. Keep the executable, `std-store` and `share` together and add that directory to `PATH`. The [Linux x86-64 CI install](.github/workflows/ci.yml) pins the archive digest.
+
+Run `blood --version` from the repository root and confirm `0.0.27`. Use `blood pkg fetch` to populate the locked dependencies. Rebuild any data from older releases in fresh directories because `kv` now requires SST v4 tables.
 
 ## Local Development Loop
 

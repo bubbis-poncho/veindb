@@ -16,11 +16,14 @@ blood --frozen build profiles.minimal.main --emit=ir -o /path/to/temporary-outpu
 
 Blood writes several LLVM shards. A function can appear in more than one
 shard and a single source method can have several compiled specializations.
-The script collects actual function definitions, deduplicates symbol IDs
-and joins those IDs to the compiler's full names in the `.blood_blame`
-metadata. A name string alone and an external declaration alone provide
-no positive evidence. An unknown definition format, unresolved ID or
-missing consumer entry point fails the check.
+The script collects actual function definitions and deduplicates symbol IDs.
+Blood 0.0.27 can give several specializations distinct IDs while sharing one
+source name in `.blood_blame`. For a direct ID match the package and name
+must agree. For a specialized symbol the checker requires a 64-byte
+package-qualified stem, a hexadecimal suffix of at least 16 digits and an
+exact metadata entry for the complete name preceding that suffix. It
+rejects ambiguous matches, unknown definitions and leftover metadata.
+Declarations alone cannot satisfy the positive checks.
 
 Every consumer must emit core database operations including publication,
 migration, field selection and native queries. Minimal must exclude every

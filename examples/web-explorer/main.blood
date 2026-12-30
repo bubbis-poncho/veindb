@@ -229,6 +229,52 @@ pub fn parse_http_request(raw: str) -> (str, str, str) {
     (parts[0].clone(), parts[1].clone(), body)
 }
 
+// One bounded, fixed-length request per connection. A TCP read can end in
+// the headers, before the body, or part way through a UTF-8 character.
+priv const REQUEST_LIMIT: u64 = 65536
+
+priv fn request_size(head: str) -> Option<u64> {
+    let start = head.len() + 4
+    if start > REQUEST_LIMIT { return .None }
+    let length: Option<u64> = .None
+    for line in head.lines() {
+        let colon = line.find(":") catch { NotFound { .. } => continue }
+        let key = line[..colon]
+        if std.text.eq_ignore_ascii_case(key, "transfer-encoding") { return .None }
+        if !std.text.eq_ignore_ascii_case(key, "content-length") { continue }
+        if length.is_some() { return .None }
+        let n = std.num.parse_u64(line[colon + 1..].trim()) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if n > REQUEST_LIMIT - start { return .None }
+        length = .Some(n)
+    }
+    .Some(start + (length ?? 0))
+}
+
+priv fn receive_request(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let limit = REQUEST_LIMIT
+    let have_header = false
+    while rx.len() < limit {
+        let previous = rx.len()
+        if std.sys.Net.recv_upto(fd, mut rx, limit - previous)? == 0 { return false }
+        if !have_header {
+            let from = if previous > 3 { previous - 3 } else { 0 }
+            let split = std.bytes.find(rx, from, rx.len(), b"\r\n\r\n")
+            if split == rx.len() { continue }
+            let head = std.text.from_utf8_slice(rx.view_of()[..split]) catch {
+                std.Malformed { .. } => return false
+            }
+            let .Some(total) = request_size(head) else { return false }
+            limit = total
+            have_header = true
+        }
+    }
+    have_header && rx.len() == limit
+}
+
 priv fn send_all(fd: std.os.Fd, data: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
     loop (off: u64 = 0) {
         if off >= data.len() { return }
@@ -256,8 +302,7 @@ priv fn serve(path: str, port: u16)
             {
                 defer { std.sys.Net.close_quiet(move peer) }
                 let rx = std.bytes.Bytes.with_capacity(8192)
-                let read_n = std.sys.Net.recv_upto(peer, mut rx, 65536) catch { std.sys.IoError { .. } => 0u64 }
-                if read_n > 0 {
+                if receive_request(peer, mut rx) catch { std.sys.IoError { .. } => false } {
                     if (try rx.to_str()) is .Ok(raw) && !raw.is_empty() {
                         let (method, route, body) = parse_http_request(raw)
                         let (status, ctype, payload): (u64, str, str) = handle_http_route(mut db, method, route, body) catch {

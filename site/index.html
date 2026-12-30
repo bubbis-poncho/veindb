@@ -4,14 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>VeinDB — Yet another database that no-one asked for.</title>
-  <meta name="description" content="An embedded multi-model database written in Blood. SQL, Cypher graph, BM25, HNSW vectors, spatial R-tree, CoW branches, bitemporal time travel, and reactive SUBSCRIBE in a 1.93 MiB binary." />
+  <meta name="description" content="An embedded multi-model database written in Blood. SQL, Cypher graph, BM25, HNSW vectors, spatial R-tree, CoW branches, bitemporal time travel, and reactive SUBSCRIBE in one process." />
   <meta property="og:title" content="VeinDB — Yet another database that no-one asked for." />
-  <meta property="og:description" content="1.93 MiB full binary. 158 ns mapped reads. 5,127 durable fdatasync/s. 0.189 ms for 128 live graph walks. Built in Blood with C, C++, Python, Go, and Rust bindings." />
+  <meta property="og:description" content="Query tables, traverse graphs and search text and vectors in one process. Built in Blood with C, C++, Python, Go, and Rust bindings." />
   <meta property="og:image" content="https://bubbis-poncho.github.io/veindb/assets/og-image.png" />
   <meta property="og:type" content="website" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="VeinDB — Yet another database that no-one asked for." />
-  <meta name="twitter:description" content="Embedded multi-model DB in 1.93 MiB of Blood. 158 ns reads. 5,127 sync/s. Zero daemon." />
+  <meta name="twitter:description" content="An embedded multi-model database written in Blood. Query tables, graphs, text and vectors in one process." />
   <meta name="twitter:image" content="https://bubbis-poncho.github.io/veindb/assets/og-image.png" />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <meta name="theme-color" content="#fbf5e9" />
@@ -105,11 +105,12 @@
 
     <div class="metrics">
       <dl class="container stat-grid">
-        <div><dt>Full binary</dt><dd>1.93 <span>MiB</span></dd></div>
-        <div><dt>Mapped field read</dt><dd>158 <span>ns</span></dd></div>
-        <div><dt>Durable updates</dt><dd>5,127 <span>/s</span></dd></div>
-        <div><dt>128 warm graph walks</dt><dd>0.189 <span>ms</span></dd></div>
+        <div><dt>Full binary</dt><dd>1.79 <span>MiB</span></dd></div>
+        <div><dt>Mapped field read</dt><dd>208 <span>ns</span></dd></div>
+        <div><dt>Durable updates</dt><dd>4,611 <span>/s</span></dd></div>
+        <div><dt>128 warm graph walks</dt><dd>0.138 <span>ms</span></dd></div>
       </dl>
+      <p class="container eyebrow"><a href="https://github.com/bubbis-poncho/veindb/tree/main/evidence/blood-0.0.27">Blood 0.0.27 · Linux x86-64 · Six local trials</a></p>
     </div>
 
     <section id="quickstart" class="section">
@@ -117,7 +118,8 @@
         <div class="section-head">
           <span class="eyebrow">Quickstart</span>
           <h2>Run it locally.</h2>
-          <p>Install <a href="https://blood-lang.org/">Blood 0.0.25</a> and try the demo on Linux. For Python, start in the cloned repository.</p>
+          <p>Install <a href="https://github.com/bubbis-poncho/veindb/blob/main/CONTRIBUTING.md#prerequisites">Blood 0.0.27</a> and try the demo on Linux. For Python, start in the cloned repository.</p>
+          <p>Keep existing stores untouched. Rebuild data in a fresh directory because the new storage engine rejects older SST v3 tables.</p>
         </div>
         <div class="command-box">
           <div class="command-tabs" role="tablist" aria-label="Quickstart method">
@@ -141,7 +143,7 @@ blood pkg fetch &amp;&amp; scripts/check
         <div class="section-head">
           <span class="eyebrow">Query models</span>
           <h2>One snapshot, many ways to query.</h2>
-          <p>Combine a relational join, BM25 text search, HNSW vectors and graph distance in one query. Every model shares the same transaction log and snapshot.</p>
+          <p>Combine a relational join, BM25 text search, HNSW vectors and graph distance in one query. Every model shares the same transaction log and snapshot. Measurements in these examples use Blood 0.0.25.</p>
         </div>
 
         <div class="code-shell">
@@ -168,7 +170,7 @@ blood pkg fetch &amp;&amp; scripts/check
         <div class="section-head">
           <span class="eyebrow">Binary size</span>
           <h2>Pay only for the models you call.</h2>
-          <p>Blood’s compiler removes unreachable code. The modularity check verifies <strong>912</strong> API exclusions in LLVM IR. Pick a profile or toggle features to estimate the size of your build.</p>
+          <p>Blood’s compiler removes unreachable code. The Blood 0.0.25 baseline verified <strong>912</strong> API exclusions in LLVM IR. Pick a profile or toggle features to explore sizes from that build.</p>
         </div>
 
         <div class="composer-grid">
@@ -210,7 +212,8 @@ blood pkg fetch &amp;&amp; scripts/check
         <div class="section-head">
           <span class="eyebrow">The receipts</span>
           <h2>How fast is it?</h2>
-          <p>Compare reads, graph walks and synchronized updates on Linux x86-64 with Blood 0.0.25. See the <a href="https://github.com/bubbis-poncho/veindb/tree/main/evidence">benchmark notes</a> for test conditions and scripts.</p>
+          <p>With Blood 0.0.27, 1,024 warm field lookups across three tables took 0.273 ms with <code>Database.open</code>, down from 7.291 ms. Mapped reads stayed near 0.214 ms. See the <a href="https://github.com/bubbis-poncho/veindb/blob/main/docs/BLOOD-0.0.27.md">60-pair comparison</a>.</p>
+          <p>The charts below show the historical Blood 0.0.25 baseline. See the <a href="https://github.com/bubbis-poncho/veindb/tree/main/evidence">benchmark notes</a> for test conditions and scripts.</p>
         </div>
 
         <div class="bench-tabs" role="tablist" aria-label="Benchmark workload">
@@ -277,7 +280,7 @@ blood pkg fetch &amp;&amp; scripts/check
         <div class="section-head">
           <span class="eyebrow">Examples</span>
           <h2>Three apps built with VeinDB.</h2>
-          <p>Each example compiles to a standalone native executable of about 2 MiB using VeinDB and Blood’s standard library.</p>
+          <p>Each example compiles to a standalone native executable using VeinDB and Blood’s standard library.</p>
         </div>
 
         <div class="examples-grid">

@@ -1,6 +1,8 @@
 # VeinDB — Agent Contributor Guide
 
-VeinDB is an embedded multi-model database written in [Blood](https://github.com/anomalyco/blood) (`0.0.25`). If you are building an application **using** VeinDB, read [skills/veindb/SKILL.md](skills/veindb/SKILL.md) first. If you are modifying VeinDB itself, follow the rules below.
+VeinDB is an embedded multi-model database written in [Blood](https://github.com/anomalyco/blood) (`0.0.27`). If you are building an application **using** VeinDB, read [skills/veindb/SKILL.md](skills/veindb/SKILL.md) first. If you are modifying VeinDB itself, follow the rules below.
+
+Use the [pinned toolchain](CONTRIBUTING.md#prerequisites) and locked `kv`. Rebuild stores and disk projections from source data in fresh directories. Blood 0.0.25 stores can contain incompatible SST v3 files.
 
 ## Workspace Layout
 

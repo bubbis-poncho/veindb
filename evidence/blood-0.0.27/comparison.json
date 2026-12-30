@@ -1,0 +1,934 @@
+{
+  "cpu": "AMD Ryzen 7 7800X3D 8-Core Processor",
+  "platform": "Linux-6.8.0-155-generic-x86_64-with-glibc2.39",
+  "filesystem": "ext2/ext3",
+  "binary_sha256": {
+    "baseline": "f042f783496a81123fdf14c0540677c5e83b043a80554a6c67e4e717455a889d",
+    "candidate": "2b758f9feb508f0c680a95041a749f786cf7ec7d334fa251ea59125d64d84b94"
+  },
+  "trace": {
+    "baseline": {
+      "sst": {
+        "default": {
+          "pread64": 37391,
+          "mmap": 0
+        },
+        "mapped": {
+          "pread64": 0,
+          "mmap": 3
+        }
+      },
+      "synced_before_ack": {
+        "ordinary": {
+          "method": "fsync",
+          "count": 50
+        },
+        "reserved": {
+          "method": "fdatasync",
+          "count": 50
+        }
+      }
+    },
+    "candidate": {
+      "sst": {
+        "default": {
+          "pread64": 26,
+          "mmap": 0
+        },
+        "mapped": {
+          "pread64": 0,
+          "mmap": 3
+        }
+      },
+      "synced_before_ack": {
+        "ordinary": {
+          "method": "fsync",
+          "count": 50
+        },
+        "reserved": {
+          "method": "fdatasync",
+          "count": 50
+        }
+      }
+    }
+  },
+  "date_utc": "2026-12-30",
+  "baseline_commit": "bb5fce63beaccc635af44cc0eb7088fda816cd35",
+  "toolchains": {
+    "baseline": "blood 0.0.25 (store vintage #e480e909)",
+    "candidate": "blood 0.0.27 (#b574eb11, store vintage #b6a0044a)"
+  },
+  "lock_sha256": {
+    "baseline": "208fd32d6faf48f04b3278d393a20351657d27397ba0b6972c406af67d265a54",
+    "candidate": "0d150bcc457426fa16b26878efe48260ed6f44892b47de7176e187e37db7562e"
+  },
+  "build": "blood --frozen build pilot.main --release -o ./vein-pilot",
+  "pilot_source_sha256": {
+    "pilot/capacity.blood": "ecf987016232be8485b1b26b0f56f0bef47444396ff0bad657fd67c0147d9e94",
+    "pilot/control.blood": "5e24d465d24df7bedf5d52becb33ea88c50f63de6f71019f44909a518dc95f1f",
+    "pilot/demo.blood": "70a87d272896a6d53f12ed362f710ac0af3ebf500428600598948e3d076f5cb5",
+    "pilot/durable.blood": "3cd15d8476a56e0c463e32f9c9405bda24331588f788ec2305c2c24ed5a7c10a",
+    "pilot/impact.blood": "462aed86a3f6f63ec695a7e4ae43b2d69ae7ba1214799c05c173d7b096ca3825",
+    "pilot/main.blood": "126d517015858e324fedc9fcd6f5f4846603de32aa7ebca2128f354a55b3a845",
+    "pilot/measure.blood": "53ca9ed61091939f8992bc2dc907e77c5d22b3ae74c46500821430cb7d4b085f",
+    "pilot/metrics.blood": "03c08d9be94226dac77719312edc41117e804a433ff1ac21477100348bf03331",
+    "pilot/package.blood": "e369370c7bbe249b5356e1d6a47a993b6d138fe550617ed249bf1ecf86949ab8"
+  },
+  "runner_sha256": "ed846aecf12a3ec523bcdc32d07b8923808fde2a06651190b869311b6566228c",
+  "v2_inputs_sha256": "a3a3e378b345503847bd01c596ce81f09ad56977758fb2ac873a7fd14a7b1910",
+  "read_trials": {
+    "raw_sha256": "4eebdedd3e70e6e48262d9adc102895eb1b1774e6a78fca8da122a1bdf8d7bcb",
+    "initial_load": [
+      10.21728515625,
+      7.21533203125,
+      4.74365234375
+    ],
+    "order": [
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ]
+    ],
+    "medians": {
+      "baseline": {
+        "default": {
+          "count": 1024.0,
+          "sum": 1571328.0,
+          "open_ns": 678422.5,
+          "first_ns": 7504868.0,
+          "hits_ns": 7291003.0,
+          "misses_ns": 2060441.5,
+          "sql_ns": 7578932.5,
+          "tables": 3.0,
+          "peak_rss_kib": 3584.0
+        },
+        "mapped": {
+          "count": 1024.0,
+          "sum": 1571328.0,
+          "open_ns": 698661.5,
+          "first_ns": 234287.5,
+          "hits_ns": 214380.0,
+          "misses_ns": 54273.0,
+          "sql_ns": 667857.5,
+          "tables": 3.0,
+          "peak_rss_kib": 3584.0
+        }
+      },
+      "candidate": {
+        "default": {
+          "count": 1024.0,
+          "sum": 1571328.0,
+          "open_ns": 681338.5,
+          "first_ns": 345408.5,
+          "hits_ns": 273072.0,
+          "misses_ns": 105074.0,
+          "sql_ns": 707663.0,
+          "tables": 3.0,
+          "peak_rss_kib": 3584.0
+        },
+        "mapped": {
+          "count": 1024.0,
+          "sum": 1571328.0,
+          "open_ns": 693211.0,
+          "first_ns": 240595.5,
+          "hits_ns": 214411.0,
+          "misses_ns": 55886.0,
+          "sql_ns": 668239.0,
+          "tables": 3.0,
+          "peak_rss_kib": 3456.0
+        }
+      }
+    },
+    "affinity": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ]
+  },
+  "full_trials": {
+    "paired": {
+      "raw_sha256": "7cb25fbae4283a9d92e512f20965b1a04fc9b9953999c91cc61a1526a9a0e9e1",
+      "initial_load": [
+        3.74072265625,
+        4.52685546875,
+        3.21728515625
+      ],
+      "order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
+      ],
+      "medians": {
+        "baseline": {
+          "point": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 500365.0,
+            "reads_ns": 189007.0,
+            "reserve_ns": 528242.5,
+            "named_ns": 190169.5,
+            "sql_reads_ns": 603439.5,
+            "idle_rss_kib": 3518.0
+          },
+          "graph": {
+            "vertices": 4096.0,
+            "edges": 12288.0,
+            "queries": 128.0,
+            "visits": 8233.0,
+            "fixture_flush_ns": 25648007.5,
+            "projection_ns": 916971.5,
+            "payload_bytes": 98308.0,
+            "direct_ns": 146391.5,
+            "projected_ns": 18720.5,
+            "cold_direct_ns": 1460994.0,
+            "reused_ns": 12283.0,
+            "buffered_ns": 10840.5
+          },
+          "snapshots": {
+            "reserve_ns": 1108629.0
+          },
+          "default": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 664811.0,
+            "first_ns": 7254842.5,
+            "hits_ns": 6823533.0,
+            "misses_ns": 2141660.0,
+            "sql_ns": 7301080.0,
+            "tables": 3.0,
+            "peak_rss_kib": 3584.0
+          },
+          "mapped": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 671027.5,
+            "first_ns": 224629.5,
+            "hits_ns": 204867.0,
+            "misses_ns": 48792.0,
+            "sql_ns": 602447.5,
+            "tables": 3.0,
+            "peak_rss_kib": 3584.0
+          },
+          "ordinary": {
+            "reserve_ns": 0.0,
+            "wall_ns": 897847501.0,
+            "revision": 3003.0,
+            "verified": 32.0,
+            "steps": 3000.0,
+            "updates_per_second": 2227.6311512100674,
+            "close_ns": 11452.0,
+            "p99_ns": 1401903.0
+          },
+          "reserved": {
+            "reserve_ns": 2148954.0,
+            "wall_ns": 395548849.5,
+            "revision": 3003.0,
+            "verified": 32.0,
+            "steps": 3000.0,
+            "updates_per_second": 5056.467757695882,
+            "close_ns": 7394826.5,
+            "p99_ns": 269133.5
+          }
+        },
+        "candidate": {
+          "point": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 517797.5,
+            "reads_ns": 204621.5,
+            "reserve_ns": 533938.5,
+            "named_ns": 189056.5,
+            "sql_reads_ns": 602879.0,
+            "idle_rss_kib": 3398.0
+          },
+          "graph": {
+            "vertices": 4096.0,
+            "edges": 12288.0,
+            "queries": 128.0,
+            "visits": 8233.0,
+            "fixture_flush_ns": 24117606.0,
+            "projection_ns": 945636.5,
+            "payload_bytes": 98308.0,
+            "direct_ns": 140280.0,
+            "projected_ns": 18445.0,
+            "cold_direct_ns": 1480611.5,
+            "reused_ns": 12393.5,
+            "buffered_ns": 10735.0
+          },
+          "snapshots": {
+            "reserve_ns": 1077059.0
+          },
+          "default": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 637774.5,
+            "first_ns": 331406.0,
+            "hits_ns": 239918.0,
+            "misses_ns": 93256.0,
+            "sql_ns": 585285.5,
+            "tables": 3.0,
+            "peak_rss_kib": 3520.0
+          },
+          "mapped": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 638776.5,
+            "first_ns": 192914.5,
+            "hits_ns": 183036.0,
+            "misses_ns": 45185.0,
+            "sql_ns": 568028.0,
+            "tables": 3.0,
+            "peak_rss_kib": 3456.0
+          },
+          "ordinary": {
+            "reserve_ns": 0.0,
+            "wall_ns": 896517965.5,
+            "revision": 3003.0,
+            "verified": 32.0,
+            "steps": 3000.0,
+            "updates_per_second": 2231.0166421520007,
+            "close_ns": 12153.0,
+            "p99_ns": 845912.5
+          },
+          "reserved": {
+            "reserve_ns": 2527648.5,
+            "wall_ns": 394087096.5,
+            "revision": 3003.0,
+            "verified": 32.0,
+            "steps": 3000.0,
+            "updates_per_second": 5075.03024990136,
+            "close_ns": 7105921.5,
+            "p99_ns": 263277.5
+          }
+        }
+      }
+    },
+    "recheck": {
+      "raw_sha256": "011597c8ddd19ad141951e81fca9794563a1330faffc9a37a00c0f2b260577f6",
+      "initial_load": [
+        5.33154296875,
+        4.8134765625,
+        3.42333984375
+      ],
+      "order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
+      ],
+      "medians": {
+        "baseline": {
+          "point": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 535537.0,
+            "reads_ns": 241366.5,
+            "reserve_ns": 539804.5,
+            "named_ns": 192974.0,
+            "sql_reads_ns": 765310.0,
+            "idle_rss_kib": 3528.0
+          },
+          "graph": {
+            "vertices": 4096.0,
+            "edges": 12288.0,
+            "queries": 128.0,
+            "visits": 8233.0,
+            "fixture_flush_ns": 32481028.5,
+            "projection_ns": 1203047.5,
+            "payload_bytes": 98308.0,
+            "direct_ns": 179153.0,
+            "projected_ns": 23579.5,
+            "cold_direct_ns": 1931423.0,
+            "reused_ns": 18620.0,
+            "buffered_ns": 13841.0
+          },
+          "snapshots": {
+            "reserve_ns": 1197221.0
+          },
+          "default": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 659199.5,
+            "first_ns": 6980965.0,
+            "hits_ns": 6890153.5,
+            "misses_ns": 2009470.5,
+            "sql_ns": 7393639.5,
+            "tables": 3.0,
+            "peak_rss_kib": 3584.0
+          },
+          "mapped": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 684072.5,
+            "first_ns": 232524.0,
+            "hits_ns": 212356.0,
+            "misses_ns": 53100.5,
+            "sql_ns": 677570.0,
+            "tables": 3.0,
+            "peak_rss_kib": 3584.0
+          },
+          "ordinary": {
+            "reserve_ns": 0.0,
+            "wall_ns": 963645314.5,
+            "revision": 3003.0,
+            "verified": 32.0,
+            "steps": 3000.0,
+            "updates_per_second": 2076.7301995751486,
+            "close_ns": 11191.0,
+            "p99_ns": 1591892.0
+          },
+          "reserved": {
+            "reserve_ns": 2608371.5,
+            "wall_ns": 435489417.0,
+            "revision": 3003.0,
+            "verified": 32.0,
+            "steps": 3000.0,
+            "updates_per_second": 4592.535361056154,
+            "close_ns": 7961522.0,
+            "p99_ns": 419467.5
+          }
+        },
+        "candidate": {
+          "point": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 531469.0,
+            "reads_ns": 203850.0,
+            "reserve_ns": 533698.5,
+            "named_ns": 197302.5,
+            "sql_reads_ns": 607872.5,
+            "idle_rss_kib": 3394.0
+          },
+          "graph": {
+            "vertices": 4096.0,
+            "edges": 12288.0,
+            "queries": 128.0,
+            "visits": 8233.0,
+            "fixture_flush_ns": 26706541.5,
+            "projection_ns": 983843.5,
+            "payload_bytes": 98308.0,
+            "direct_ns": 139724.0,
+            "projected_ns": 17743.5,
+            "cold_direct_ns": 1414877.5,
+            "reused_ns": 12163.0,
+            "buffered_ns": 10540.0
+          },
+          "snapshots": {
+            "reserve_ns": 1110723.0
+          },
+          "default": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 676287.5,
+            "first_ns": 421290.5,
+            "hits_ns": 345472.5,
+            "misses_ns": 150099.0,
+            "sql_ns": 887430.5,
+            "tables": 3.0,
+            "peak_rss_kib": 3456.0
+          },
+          "mapped": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 710638.0,
+            "first_ns": 319663.5,
+            "hits_ns": 313077.0,
+            "misses_ns": 93502.0,
+            "sql_ns": 846294.0,
+            "tables": 3.0,
+            "peak_rss_kib": 3456.0
+          },
+          "ordinary": {
+            "reserve_ns": 0.0,
+            "wall_ns": 998691003.0,
+            "revision": 3003.0,
+            "verified": 32.0,
+            "steps": 3000.0,
+            "updates_per_second": 2002.770877869986,
+            "close_ns": 11937.0,
+            "p99_ns": 1931938.5
+          },
+          "reserved": {
+            "reserve_ns": 2453614.5,
+            "wall_ns": 408381779.5,
+            "revision": 3003.0,
+            "verified": 32.0,
+            "steps": 3000.0,
+            "updates_per_second": 4899.011086795126,
+            "close_ns": 8428043.5,
+            "p99_ns": 374322.0
+          }
+        }
+      }
+    },
+    "affinity": {
+      "raw_sha256": "41c111fe0e58160bca2d4f0213103872df349c7e9fcfed67fc67a8f1058e2065",
+      "initial_load": [
+        9.1494140625,
+        6.40673828125,
+        4.21728515625
+      ],
+      "order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
+      ],
+      "medians": {
+        "baseline": {
+          "point": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 544905.5,
+            "reads_ns": 211310.0,
+            "reserve_ns": 537857.5,
+            "named_ns": 199677.5,
+            "sql_reads_ns": 626990.5,
+            "idle_rss_kib": 3496.0
+          },
+          "graph": {
+            "vertices": 4096.0,
+            "edges": 12288.0,
+            "queries": 128.0,
+            "visits": 8233.0,
+            "fixture_flush_ns": 36235097.5,
+            "projection_ns": 1259642.5,
+            "payload_bytes": 98308.0,
+            "direct_ns": 185776.0,
+            "projected_ns": 21992.0,
+            "cold_direct_ns": 2096666.0,
+            "reused_ns": 15268.5,
+            "buffered_ns": 13350.0
+          },
+          "snapshots": {
+            "reserve_ns": 1083439.5
+          },
+          "default": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 661406.0,
+            "first_ns": 9551760.5,
+            "hits_ns": 9555954.5,
+            "misses_ns": 2057316.5,
+            "sql_ns": 7619422.0,
+            "tables": 3.0,
+            "peak_rss_kib": 3712.0
+          },
+          "mapped": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 708810.5,
+            "first_ns": 212832.5,
+            "hits_ns": 193931.5,
+            "misses_ns": 50144.5,
+            "sql_ns": 584936.0,
+            "tables": 3.0,
+            "peak_rss_kib": 3584.0
+          },
+          "ordinary": {
+            "reserve_ns": 0.0,
+            "wall_ns": 1621863582.0,
+            "revision": 3003.0,
+            "verified": 32.0,
+            "steps": 3000.0,
+            "updates_per_second": 1246.2316887661639,
+            "close_ns": 11772.0,
+            "p99_ns": 3931681.5
+          },
+          "reserved": {
+            "reserve_ns": 3566190.0,
+            "wall_ns": 554611284.5,
+            "revision": 3003.0,
+            "verified": 32.0,
+            "steps": 3000.0,
+            "updates_per_second": 3606.1321176644233,
+            "close_ns": 10993943.0,
+            "p99_ns": 2008323.5
+          }
+        },
+        "candidate": {
+          "point": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 526826.0,
+            "reads_ns": 206175.0,
+            "reserve_ns": 535703.0,
+            "named_ns": 195259.5,
+            "sql_reads_ns": 619907.5,
+            "idle_rss_kib": 3342.0
+          },
+          "graph": {
+            "vertices": 4096.0,
+            "edges": 12288.0,
+            "queries": 128.0,
+            "visits": 8233.0,
+            "fixture_flush_ns": 30322782.0,
+            "projection_ns": 992703.0,
+            "payload_bytes": 98308.0,
+            "direct_ns": 228076.5,
+            "projected_ns": 31916.0,
+            "cold_direct_ns": 1783819.0,
+            "reused_ns": 22347.0,
+            "buffered_ns": 18765.5
+          },
+          "snapshots": {
+            "reserve_ns": 1068050.0
+          },
+          "default": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 682350.5,
+            "first_ns": 419017.5,
+            "hits_ns": 337909.0,
+            "misses_ns": 142164.0,
+            "sql_ns": 989396.5,
+            "tables": 3.0,
+            "peak_rss_kib": 3584.0
+          },
+          "mapped": {
+            "count": 1024.0,
+            "sum": 1571328.0,
+            "open_ns": 723914.5,
+            "first_ns": 316013.0,
+            "hits_ns": 269239.0,
+            "misses_ns": 67878.5,
+            "sql_ns": 732380.0,
+            "tables": 3.0,
+            "peak_rss_kib": 3456.0
+          },
+          "ordinary": {
+            "reserve_ns": 0.0,
+            "wall_ns": 1147898816.0,
+            "revision": 3003.0,
+            "verified": 32.0,
+            "steps": 3000.0,
+            "updates_per_second": 1742.3589109381312,
+            "close_ns": 11030.5,
+            "p99_ns": 3696276.0
+          },
+          "reserved": {
+            "reserve_ns": 2427837.5,
+            "wall_ns": 465795437.5,
+            "revision": 3003.0,
+            "verified": 32.0,
+            "steps": 3000.0,
+            "updates_per_second": 4298.630084566214,
+            "close_ns": 7941075.0,
+            "p99_ns": 1570139.0
+          }
+        }
+      },
+      "logical_cpu": 6
+    }
+  }
+}

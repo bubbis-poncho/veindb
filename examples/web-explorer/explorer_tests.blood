@@ -1,5 +1,15 @@
 namespace web_explorer
 
+test "web explorer waits for the full byte count of a fixed-length request" {
+    let head = "POST /api/query HTTP/1.1\r\nHost: localhost\r\ncontent-Length: 12"
+    assert request_size(head) == .Some(head.len() + 4 + 12)
+    let get = "GET / HTTP/1.1"
+    assert request_size(get) == .Some(get.len() + 4)
+    assert request_size("$head\r\nContent-Length: 2").is_none()
+    assert request_size("$get\r\nContent-Length: 65536").is_none()
+    assert request_size("$get\r\nTransfer-Encoding: chunked").is_none()
+}
+
 test "web explorer routes handle SQL, Cypher, Spatial+Interval, Hybrid SQL, and CoW branches" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("vein-web-explorer")?

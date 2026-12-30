@@ -1,11 +1,11 @@
 # Replayable storage failures
 
-The Blood 0.0.25 tests use disposable virtual disks. No fault injection touches a user's graph or host filesystem.
+The tests use disposable virtual disks. No fault injection touches a user's graph or host filesystem. The recorded counts below come from the Blood 0.0.25 baseline and can change with the storage engine.
 
 ## Run
 
 ```sh
-blood test graph/failure_disk_tests.blood graph/failure_tests.blood graph/failure_power_tests.blood graph/failure_corruption_tests.blood
+blood --frozen test graph/failure_disk_tests.blood graph/failure_tests.blood graph/failure_power_tests.blood graph/failure_corruption_tests.blood
 ```
 
 ## Error evidence
@@ -42,6 +42,6 @@ The [paged-copy cut sweep](../evidence/copy-power.log) separately measured 87 mu
 
 ## Recovery from an independently recorded WAL boundary
 
-The additional [salvage tests](../graph/salvage_tests.blood) exercise 64 commit and migration schedules, using two cut positions and seeds 0 through 15 for both operations. The [workspace log](../evidence/check.log) records four cases with an interior gap in an unacknowledged append. Each recovered the recorded revision into a new sibling, compared its full backup with the original and checked that the damaged WAL bytes stayed unchanged. The other cases reopened normally and verified that acknowledged work survived.
+The additional [salvage tests](../graph/salvage_tests.blood) exercise 64 commit and migration schedules, using two cut positions and seeds 0 through 15 for both operations. The [baseline notes](../evidence/README.md) record four cases with an interior gap in an unacknowledged append. Each recovered the recorded revision into a new sibling, compared its full backup with the original and checked that the damaged WAL bytes stayed unchanged. The other cases reopened normally and verified that acknowledged work survived.
 
 Use [a WAL receipt](SALVAGE.md) only if it was captured before the fault and stored independently. The procedure deliberately excludes every byte after the receipt, so later acknowledged writes require other recovery evidence. Keep independent backups and preserve the original directory.

@@ -1,0 +1,81 @@
+namespace pilot
+
+// Keep setup out of the reader process so its peak RSS excludes the writer.
+// Interleaving three flushes makes their key ranges overlap. Odd IDs are misses.
+priv fn control_seed(path: str) needs { std.sys.Fs }
+    fails { vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.create(path)?
+    {
+        errdefer db.close_quiet()
+        for part in 0..3 {
+            let batch = vein.Batch {}
+            for i in 0..1024 {
+                if i % 3 == part {
+                    batch.vertices.push(vein.Vertex {
+                        id: i * 2, kind: "Item", props: "{\"value\":${i * 3}}",
+                    })
+                }
+            }
+            db.commit(batch)?
+            db.flush()?
+        }
+    }
+    db.close()?
+}
+
+priv fn control_hits(mut db: vein.Database) -> u64 needs { std.sys.Fs }
+    fails { Failure, vein.Error, kv.Error } {
+    let sum: u64 = 0
+    for i in 0..1024 {
+        let index = (i * 997) % 1024
+        let .Some(v) = db.field(index * 2, "value", .Unsigned)? else { fail Failure.WrongResult }
+        let .Unsigned(n) = v else { fail Failure.WrongResult }
+        if n != index * 3 { fail Failure.WrongResult }
+        sum += n
+    }
+    sum
+}
+
+priv fn control_read(path: str, mapped: bool) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let db = if mapped { vein.Database.open_mapped(path)? } else { vein.Database.open(path)? }
+    let opened = std.perf.now_ns()
+    {
+        errdefer db.close_quiet()
+        let sum = control_hits(mut db)?
+        let warmed = std.perf.now_ns()
+        if control_hits(mut db)? != sum { fail Failure.WrongResult }
+        let hits = std.perf.now_ns()
+        for i in 0..1024 {
+            let id = (i * 997) % 1024 * 2 + 1
+            if db.field(id, "value", .Unsigned)?.is_some() { fail Failure.WrongResult }
+        }
+        let misses = std.perf.now_ns()
+        let sql = vein.Query.prepare("SELECT value FROM Item WHERE id = ?")?
+        let budget = vein.QueryBudget {}
+        let prepared = std.perf.now_ns()
+        for i in 0..1024 {
+            let index = (i * 997) % 1024
+            let row = db.query(sql.bind([.UInt(index * 2)])?, budget)?
+            if row.rows.len() != 1 || row.rows[0][0] != .UInt(index * 3) || row.stats.examined != 1 {
+                fail Failure.WrongResult
+            }
+        }
+        let done = std.perf.now_ns()
+        std.sys.Stdio.write_out("count=1024 sum=$sum open_ns=${opened - start} first_ns=${warmed - opened} hits_ns=${hits - warmed} misses_ns=${misses - hits} sql_ns=${done - prepared}\n")?
+    }
+    db.close()?
+}
+
+priv fn control(mode: str, path: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    if mode == "seed" { control_seed(path)? }
+    else if mode == "mapped" || mode == "default" { control_read(path, mode == "mapped")? }
+    else if mode == "ordinary" { durable(path, "durable", false)? }
+    else if mode == "ordinary-trace" { durable(path, "durable-trace", false)? }
+    else if mode == "ordinary-sample" || mode == "reserved-sample" {
+        durable(path, "durable", mode == "reserved-sample", true)?
+    }
+    else { fail Failure.Usage }
+}

@@ -1,0 +1,5 @@
+scrub_pages=135 scrub_keys=16899 max_page_bytes=1041264
+sort_rows=16384 sort_bytes=135102464 page_rows=32 verified=descending
+rows=16384 payload_bytes=134217728 sum=134209536 batches=128
+copy_rows=16384 copy_sum=134209536
+address_space_bytes=100663296 peak_rss_kib=18176 store_apparent_bytes=136487625

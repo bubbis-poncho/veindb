@@ -139,6 +139,9 @@ test "power loss immediately before and after each storage mutation" {
         }
         if target == .Commit || target == .Migrate { assert gaps > 0 }
         else { assert gaps == 0 }
+        provide { std.sys.Host } {
+            std.sys.Stdio.write_out("operation=$target edges=$edges cuts=${edges * 8} gaps=$gaps\n")?
+        }
     }
 }
 

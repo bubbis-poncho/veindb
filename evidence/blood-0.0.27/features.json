@@ -1,0 +1,71 @@
+{
+  "platform": "Linux x86_64",
+  "toolchain": "blood 0.0.27 (#b574eb11, store vintage #b6a0044a)",
+  "source_sha256": "3e98d40e268474540805bd6d59626cf11bfb4dd56da988cf591a5a67516aa77b",
+  "mode": "release",
+  "features": {
+    "minimal": {
+      "entry": "profiles.minimal.main",
+      "sha256": "ddba1df835ddc09f7e4fa27bf0585a86fd1b65720305c0b8cb2159c6611250e1",
+      "bytes": 1368192,
+      "delta_from_minimal_bytes": 0,
+      "smoke_passed": true
+    },
+    "sql": {
+      "entry": "profiles.sql.main",
+      "sha256": "98bfb1e18b860bd4ca4dd81add49a4043fbb6824ab544b407991c018e63f1975",
+      "bytes": 1439680,
+      "delta_from_minimal_bytes": 71488,
+      "smoke_passed": true
+    },
+    "graph": {
+      "entry": "profiles.graph.main",
+      "sha256": "a08b785a8c4d7491eb5b622d070b00e3962e6f4bba591c1eae8a69482bb26eac",
+      "bytes": 1411392,
+      "delta_from_minimal_bytes": 43200,
+      "smoke_passed": true
+    },
+    "full_text": {
+      "entry": "profiles.full_text.main",
+      "sha256": "f3a4be0c32b63d14a9b27df7b6c62436a681c4aadcdf6bf17e4ac7c5c31eba30",
+      "bytes": 1398848,
+      "delta_from_minimal_bytes": 30656,
+      "smoke_passed": true
+    },
+    "vector": {
+      "entry": "profiles.vector.main",
+      "sha256": "2af572e94ee32cc9c3caad660ac0e21378586beb6c4608b3550d00980d89f75e",
+      "bytes": 1400512,
+      "delta_from_minimal_bytes": 32320,
+      "smoke_passed": true
+    },
+    "geospatial": {
+      "entry": "profiles.geospatial.main",
+      "sha256": "f828957fc35fb8c26f01309b1926e8e2ddab47698d4a67015ab07f211afb5bde",
+      "bytes": 1407616,
+      "delta_from_minimal_bytes": 39424,
+      "smoke_passed": true
+    },
+    "history": {
+      "entry": "profiles.history.main",
+      "sha256": "16799d9d33d428390e7617aa6eac97a9cf91a9d89d8e7496de1ab6c1e06e6ba0",
+      "bytes": 1412288,
+      "delta_from_minimal_bytes": 44096,
+      "smoke_passed": true
+    },
+    "columnar": {
+      "entry": "profiles.columnar.main",
+      "sha256": "d80c0c17639763528cbde9818e112dbc220b82bf94baed6b5bdd835117940d68",
+      "bytes": 1390272,
+      "delta_from_minimal_bytes": 22080,
+      "smoke_passed": true
+    },
+    "reactive": {
+      "entry": "profiles.reactive.main",
+      "sha256": "6612dbef56df90971963250d59f4a8a003672cae0e2bc7e364b42c08089dfe50",
+      "bytes": 1391936,
+      "delta_from_minimal_bytes": 23744,
+      "smoke_passed": true
+    }
+  }
+}
