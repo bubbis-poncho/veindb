@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Pair the indexed branch setup with v0.2.0 and independently replay all six full receipts."""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import statistics
+import subprocess as sp
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+QUALIFY = runpy.run_path(str(ROOT/'scripts/qualify'))
+BASE = 'befe7c5cee95396b5c4ed76f407fc323d10a6722'
+ORDER = ('release','candidate','candidate','release','release','candidate')
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def measure(args):
+    with args.file.open('x') as out:
+        work = Path(tempfile.mkdtemp(prefix='history-pairs-',dir=args.file.resolve().parent))
+        for i,role in enumerate(ORDER):
+            source = (args.release if role=='release' else args.candidate).resolve()
+            library = source/args.library
+            require(library.name=='libvein.so' and library.is_file(), 'missing library')
+            require(not sp.check_output(['git','status','--porcelain','--','graph','cabi','pilot',
+                                         'package.lock','workspace.blood'],cwd=source),'dirty engine source')
+            rev = sp.check_output(['git','rev-parse','HEAD'],cwd=source,text=True).strip()
+            require((rev==BASE)==(role=='release'),'wrong checkout')
+            path = Path(work)/f'{i}.jsonl'
+            # The common pilot only seeds the store and checks the final copy.
+            # All measured branch operations run through each checkout's library.
+            cmd = [ROOT/'scripts/qualify',path,'--rows',str(args.rows),'--library',library,
+                   '--pilot',args.pilot.resolve()]
+            print(i+1,role,rev,flush=True)
+            try:
+                sp.run(cmd,cwd=source,check=True,env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1'))
+            finally:
+                if path.exists():
+                    print(json.dumps(dict(role=role,records=[json.loads(s) for s in path.read_text().splitlines()])),
+                          file=out,flush=True)
+            path.unlink()  # The complete transcript is now in the combined receipt.
+        work.rmdir()
+        print(json.dumps(dict(complete=True)),file=out)
+
+
+def environment(header):
+    # lscpu includes the instantaneous frequency percentage in its hardware listing.
+    # Preserve it in the receipt, compare the stable hardware and resource fields.
+    return dict(header,cpu=[s for s in header['cpu'].splitlines() if not s.startswith('CPU(s) scaling MHz:')])
+
+
+def replay(path):
+    trials = [json.loads(line) for line in path.read_text().splitlines()]
+    require(len(trials)==7 and trials[-1]==dict(complete=True), 'missing trial')
+    meta = environment(trials[0]['records'][0])
+    n = meta['rows']
+    require(n in (100000,1000000) and meta['seconds']==0,'wrong fixture')
+    builds = {}
+    observations = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for i,role in enumerate(ORDER):
+            trial = trials[i]
+            rows = trial['records']
+            h = environment(rows[0])
+            require(trial['role']==role and (h['revision']==BASE)==(role=='release'), 'order mismatch')
+            require(builds.setdefault(role,h)==h and dict(h,revision=meta['revision'],hashes=meta['hashes'])==meta
+                    and h['hashes']['vein-pilot']==meta['hashes']['vein-pilot']
+                    and all(len(h['hashes'][k])==64 for k in ('vein-pilot','libvein.so','package.lock')),
+                    'environment or binary mismatch')
+            receipt = Path(tmp)/str(i)
+            receipt.write_text(''.join(json.dumps(r)+'\n' for r in rows))
+            QUALIFY['replay'](receipt)
+            phases = {}
+            for j,(op,arg,_) in enumerate(QUALIFY['opening'](n)):
+                reply = rows[3+2*j]
+                resources = reply['resources']
+                phases.setdefault(op,[]).append(reply['ns'])
+                if op=='edit_branch' and len(phases[op])==2:
+                    phases['delete_peak_kib'] = [resources['peak_kib']]
+            observations.append(dict(cold_ns=phases['search'][0],warm_ns=phases['search'][1],
+                delete_ns=phases['edit_branch'][1],merge_ns=phases['merge'][0],
+                through_delete_peak_kib=phases['delete_peak_kib'][0],checkpoint_ns=phases['retain_from'][1],
+                blocked_ns=phases['retain_from'][0], setup_peak_kib=max(
+                    r['resources']['peak_kib'] for r in rows[2:2+2*len(list(QUALIFY['opening'](n)))] if r.get('resources'))))
+    for key in observations[0]:
+        pairs = [(observations[a][key],observations[b][key]) for a,b in [(0,1),(3,2),(4,5)]]
+        require(all(a>0 and b>0 for a,b in pairs),'missing measurement')
+        print(key, 'release', statistics.median(a for a,b in pairs), 'candidate',
+              statistics.median(b for a,b in pairs),'median ratio',statistics.median(b/a for a,b in pairs))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('file',type=Path)
+    parser.add_argument('--replay',action='store_true')
+    parser.add_argument('--rows',type=int,choices=(100000,1000000),default=100000)
+    parser.add_argument('--release',type=Path)
+    parser.add_argument('--candidate',type=Path,default=ROOT)
+    parser.add_argument('--library',default='libvein.so',choices=['libvein.so','.local-plans/libvein.so'])
+    parser.add_argument('--pilot',type=Path,default=ROOT/'vein-pilot')
+    args = parser.parse_args()
+    if not args.replay:
+        if not args.release or args.pilot.name!='vein-pilot':
+            parser.error('specify --release checkout and the common vein-pilot')
+        measure(args)
+    replay(args.file)

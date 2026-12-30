@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import resource
 import runpy
 import subprocess as sp
@@ -66,7 +67,12 @@ def main():
     args = parser.parse_args()
     with args.output.open('x') as out:
         capture = scale['capture']
-        print(json.dumps(dict(rev=capture('git','rev-parse','HEAD'),cpu=capture('lscpu'),suite=args.suite,
+        with tempfile.TemporaryDirectory() as work:
+            environment = dict(kernel=platform.release(), fs=capture('stat','-f','-c','%T',work),
+                               cgroup={f: Path('/sys/fs/cgroup',f).read_text().strip() for f in ('cpu.max','memory.max')
+                                       if Path('/sys/fs/cgroup',f).exists()},
+                               lock_sha256=hashlib.sha256((ROOT/'package.lock').read_bytes()).hexdigest())
+        print(json.dumps(dict(**environment,rev=capture('git','rev-parse','HEAD'),cpu=capture('lscpu'),suite=args.suite,
                     blood=capture('blood','--version'),binary_sha256=hashlib.sha256(pilot.read_bytes()).hexdigest())),file=out,flush=True)
         if args.suite == 'tune':
             for mb in (2,4,8,16,32):
@@ -75,7 +81,8 @@ def main():
                 run(out,1000000,dict(memtable_bytes=8*MiB,l0_trigger=trigger,target_file_bytes=target*MiB,
                                     l1_max_bytes=level*MiB,level_ratio=64,blob_threshold=blob))
         elif args.suite == '100m':
-            run(out,100000000,{})
+            # Stream to the log as well, so an interrupted job retains progress.
+            run(out,100000000,{},verify=True,observe=lambda row: print(json.dumps(row),flush=True))
         elif args.suite == 'qualify':
             for mode in ('random','hot','group','large'):
                 run(out,10000 if mode=='large' else 1000000,{},mode)
