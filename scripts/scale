@@ -146,6 +146,7 @@ def recall(result, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline-only", action="store_true", help="measure the pre-qualification engine alone")
     parser.add_argument("--rows", type=int, nargs="+", default=[100000])
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -178,7 +179,8 @@ def main():
              cgroup=limits, filesystem=capture("stat", "-f", "-c", "%T", root),
              rows=args.rows, seed=7919, source_sha256=hashlib.sha256((ROOT / "pilot/scale.blood").read_bytes()).hexdigest())
         builds = {}
-        for rev in (BASE, HEAD):
+        revisions = ["b265f6bf1df0625a38c64314d28eb4ce96ea13cb"] if args.baseline_only else [BASE, HEAD]
+        for rev in revisions:
             binary = build(root / rev, rev)
             save(rev=rev, binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
             builds[rev] = binary

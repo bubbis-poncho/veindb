@@ -1,7 +1,7 @@
 name: VeinDB scale
 on:
   push:
-    branches: [ci/scale]
+    branches: [ci/scale, ci/baseline]
   workflow_dispatch:
 
 permissions:
@@ -50,6 +50,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/ci/baseline ]]; then
+            scripts/scale --baseline-only --rows 100000 1000000 10000000 --output scale.jsonl
+            exit 0
+          fi
           scripts/scale --rows 100000 1000000 10000000 --output scale.jsonl
           scripts/scale-report scale.jsonl
       - name: Preserve raw samples in the run log
