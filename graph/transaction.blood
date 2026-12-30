@@ -97,12 +97,7 @@ pub fn Transaction.unlink(mut tx: Transaction, src: u64, label: str, dst: u64) f
 pub fn Transaction.vertex(mut tx: Transaction, id: u64) -> Option<Vertex>
     needs { std.sys.Fs } fails { Error, kv.Error } {
     if tx.by_id.lookup(id) is .Some(i) { return .Some(tx.vertices[i].clone()) }
-    let row = tx.db.vertex(id)?
-    if tx.db.reserved_log != 0 && row is .Some(v) && v.name.is_empty() {
-        tx.db.unnamed_id = id
-        tx.db.unnamed_seq = tx.db.raw.stats().next_seq
-    }
-    row
+    tx.db.vertex(id)?
 }
 
 /// Uniqueness is deferred to commit so that renames can swap keys. A lookup

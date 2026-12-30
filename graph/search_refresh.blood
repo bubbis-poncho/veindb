@@ -50,7 +50,7 @@ priv fn rebuild_links(mut db: Database, index: SearchIndex, changed: Set<u64>,
     }
     for node in staged.graph.nodes { ids.push(staged.docs[node.slot].id) }
     ids.sort()
-    let graph = VectorGraph {}
+    let graph = VectorGraph { options: index.options.hnsw }
     for id in ids {
         // Slots are fixed up once the old documents have been detached.
         if staged.by_id.lookup(id) is .Some(slot) {
@@ -92,7 +92,8 @@ pub fn Database.refresh_search_bounded(mut db: Database, mut index: SearchIndex,
     let stats = SearchRefresh { from_revision: index.generation, revision: head }
     stats.retired = index.graph.retired
     stats.recent = index.graph.recent
-    if head == index.generation && stats.retired + stats.recent <= cap { return stats }
+    let repair = index.calibration.repair && stats.retired + stats.recent > 0
+    if head == index.generation && stats.retired + stats.recent <= cap && !repair { return stats }
     let ids = search_changes(mut db, index.generation, head)?
     stats.touched = ids.len()
     let options = index.options.clone()
@@ -121,7 +122,7 @@ pub fn Database.refresh_search_bounded(mut db: Database, mut index: SearchIndex,
         if staged.docs[first].id <= index.docs[last].id { rebuild = true }
     }
     let linked_index = linked(index.options.storage)
-    let buffer = rebuild && linked_index && cap > 0 &&
+    let buffer = rebuild && linked_index && cap > 0 && !repair &&
         stats.retired + retiring + stats.recent + staged.graph.nodes.len() <= cap
     let graph = if rebuild && linked_index && !buffer {
         rebuild_links(mut db, index, changed, staged, mut stats)?
@@ -129,6 +130,7 @@ pub fn Database.refresh_search_bounded(mut db: Database, mut index: SearchIndex,
 
     // All reads, journal validation and potentially failing conversions
     // have finished. The in-memory changes below cannot return an error.
+    index.graph.options = index.options.hnsw
     if linked_index && rebuild {
         for id in ids {
             let .Some(slot) = index.by_id.lookup(id) else { continue }
@@ -173,6 +175,7 @@ pub fn Database.refresh_search_bounded(mut db: Database, mut index: SearchIndex,
     }
     stats.retired = index.graph.retired
     stats.recent = index.graph.recent
+    index.calibration = Calibration {}
     index.generation = head
     stats
 }

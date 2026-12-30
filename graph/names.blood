@@ -39,13 +39,15 @@ priv fn stage_names(mut db: Database, mut batch: kv.WriteBatch, rows: Vec<Vertex
         if !reserved.insert(std.bytes.Bytes.into_vec(move key)) { fail Error.Duplicate }
     }
     if fresh { return }
+    if rows.is_empty() { return }
+    if rows.len() >= 16 {
+        let minimum = std.u64.MAX
+        for v in rows { minimum = std.num.min(minimum, v.id) }
+        if append_range(db, minimum)? { return }
+    }
+    let floor = db.history_start()?
     for v in rows {
-        // A read-modify-write may already have decoded the previous vertex.
-        // Only reuse proof of an absent name at that exact KV sequence.
-        if db.unnamed_seq != 0 && db.unnamed_id == v.id && db.unnamed_seq == db.raw.stats().next_seq {
-            continue
-        }
-        let .Some(old) = db.vertex(v.id)? else { continue }
+        let .Some(old) = displace_vertex(mut db, mut batch, v.id, floor)? else { continue }
         if old.name.is_empty() { continue }
         let key = name_key(old.kind, old.name)?
         let bytes = std.bytes.Bytes.into_vec(move key)

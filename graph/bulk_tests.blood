@@ -1,0 +1,31 @@
+namespace vein
+
+test "ordered append groups share durability and keep revision boundaries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("append-groups")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let one = Vertex { kind: "Note", id: 1 }
+        let two = Vertex { kind: "Note", id: 2 }
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            let bad: Option<u64> = try db.append_groups([[one.clone()], [one.clone()]])
+            assert bad.is_none() && db.revision()? == 1 && db.vertex(1)?.is_none()
+            let empty: Option<u64> = try db.append_groups([[one.clone()], []])
+            assert empty.is_none() && db.revision()? == 1
+            assert db.append_groups([[one.clone()], [two.clone()]])? == 3
+            let overlap: Option<u64> = try db.append_groups([[two.clone()]])
+            assert overlap.is_none() && db.revision()? == 3
+        }
+        db.close()?
+        let reopened = Database.open(path)?
+        defer reopened.close_quiet()
+        assert reopened.vertex_as_of(1, 2)? == .Some(one.clone())
+        assert reopened.vertex_as_of(2, 2)?.is_none()
+        assert reopened.vertex_as_of(2, 3)? == .Some(two.clone())
+        let changes = reopened.changes(1, 2)?
+        assert changes.len() == 2 && changes[0].revision == 2 && changes[1].revision == 3
+        assert reopened.verify()?.vertices == 2
+    }
+}

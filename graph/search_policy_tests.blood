@@ -1,0 +1,115 @@
+namespace vein
+
+test "packed quality audit widens its beam and rejects an insufficient cap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-policy")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        // The two vectors collide after quantization. Only id 2 is exact.
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Doc", props: r#"{"vec":[1,0.001]}"# },
+            Vertex { id: 2, kind: "Doc", props: r#"{"vec":[1,0]}"# },
+        ] })?
+        let index = db.search_index(search_config(.HnswPacked))?
+        let q = SearchQuery { vector: [1.0,0.0], limit: 1 }
+        let work = SearchWork {}
+        let policy = SearchPolicy { mode: .Auto, max_ef: 1 }
+        assert db.search_with_policy(mut index, q, SearchPolicy {}, mut work)?[0].id == 2
+        assert work.strategy == .Exhaustive && work.cosines == 2
+        assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 2
+        assert work.audited && work.recall == 0.0 && work.fallback == .Recall
+        assert work.reranked == 1 && work.visited > 0
+        assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 2
+        assert !work.audited && work.visited == 0 && work.fallback == .Recall
+        policy.mode = .Fast
+        assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 1
+        assert !work.audited && work.strategy == .Reranked
+        policy.mode = .HighRecall
+        policy.max_ef = 2
+        assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 2
+        assert work.audited && work.recall == 1.0 && work.reranked == 2
+        q.ids = .Some([1,1,2])
+        q.min_cosine = 1.0
+        assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 2
+        assert work.id_probes == 2 && work.fallback == .Filter
+        q.ids = .Some([])
+        assert db.search_with_policy(mut index, q, policy, mut work)?.is_empty()
+        q.ids = .None
+        q.ef = 1
+        let invalid_ef: Option<Vec<SearchHit>> = try db.search_with_policy(mut index, q, policy, mut work)
+        assert invalid_ef.is_none()
+        q.ef = 0
+        policy.audit_every = 0
+        let invalid_audit: Option<Vec<SearchHit>> = try db.search_with_policy(mut index, q, policy, mut work)
+        assert invalid_audit.is_none()
+    }
+}
+
+test "policy expansion survives quantization ties and resets on refresh" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-expansion")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for id in 1..=64 {
+            batch.vertices.push(Vertex { id, kind: "Doc", props: r#"{"vec":[1,0.001]}"# })
+        }
+        batch.vertices.push(Vertex { id: 65, kind: "Doc", props: r#"{"vec":[1,0]}"# })
+        db.commit(batch)?
+        let index = db.search_index(search_config(.HnswPacked))?
+        let q = SearchQuery { vector: [1.0,0.0], limit: 1 }
+        let work = SearchWork {}
+        let policy = SearchPolicy { mode: .Auto, max_ef: 128 }
+        assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 65
+        assert work.expansions == 1 && work.audited && work.recall == 1.0
+        assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 65
+        assert work.expansions == 0 && !work.audited && work.effective_ef == 65
+        db.remove(65, .Restrict)?
+        let stale: Option<Vec<SearchHit>> = try db.search_with_policy(mut index, q, policy, mut work)
+        assert stale.is_none()
+        let _ = db.refresh_search_bounded(mut index, 10)?
+        assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 1
+        assert work.audited
+    }
+}
+
+test "custom graph options validate degree, survive refresh and bind topology cache" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-custom")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        cache_seed(mut db)?
+        let opts = search_config(.Hnsw)
+        opts.hnsw.neighbors = 0
+        let invalid: Option<SearchIndex> = try db.search_index(opts)
+        assert invalid.is_none()
+        opts.hnsw = HnswOptions { neighbors: 2, base_neighbors: 2, construction_ef: 4 }
+        let index = db.search_index(opts)?
+        let q = SearchQuery { vector: [1.0,0.0], limit: 2 }
+        let work = SearchWork {}
+        let policy = SearchPolicy { mode: .Balanced }
+        let config = SearchCachePolicy { topology_dir: tmp.path().clone(), hnsw: opts.hnsw }
+        let cache = SearchCache.new("rank", .Hnsw, config)
+        assert db.cached_search_with_policy(mut cache, q, policy, mut work)?[0].id == 2
+        assert work.strategy == .Graph && work.visited > 0 && work.audited
+        assert db.cached_search_with_policy(mut cache, q, policy, mut work)?[0].id == 2
+        assert !work.audited && cache.stats().hits == 1
+        config.hnsw.construction_ef = 8
+        let changed = SearchCache.new("rank", .Hnsw, config)
+        assert db.cached_search_with_policy(mut changed, q, policy, mut work)?[0].id == 2
+        assert changed.stats().topology_hits == 0 && changed.stats().topology_builds == 1
+        db.remove(4, .Restrict)?
+        assert db.refresh_search(mut index)?.rebuilt_graph
+        assert index.graph.options == opts.hnsw
+        let topology = index.hnsw_stats()
+        assert topology.indexed == 3 && topology.reachable == 3 && topology.links >= 4
+        assert db.search_with_policy(mut index, q, SearchPolicy { mode: .Fast, max_ef: 1 }, mut work)?[0].id == 2
+        assert work.fallback == .Budget
+        for node in index.graph.nodes {
+            for layer in node.links { assert layer.len() <= 2 }
+        }
+    }
+}

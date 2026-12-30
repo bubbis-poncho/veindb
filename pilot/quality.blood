@@ -1,0 +1,88 @@
+namespace pilot
+
+// Generate integer-valued vectors so an independent integer dot product
+// can verify routing without sharing the engine's floating point code.
+priv fn synthetic(id: u64, dims: u64, shape: str, seed: u64) -> Vec<f64> {
+    let topics: u64 = if shape == "skew" && id % 5 != 0 { 32 } else { 512 }
+    let topic = (id * 7919) % topics
+    let a = topic + 1 + seed
+    let b = (topic + 1) % topics + 1 + seed
+    let x = id + 1 + seed
+    let v: Vec<f64> = Vec.with_capacity(dims)
+    for _ in 0..dims {
+        x = (x * 48271) % 2147483647
+        a = (a * 16807) % 2147483647
+        b = (b * 16807) % 2147483647
+        let z = (x % 127).to_f64() - 63.0
+        if shape != "uniform" {
+            let gain = if shape == "near" { 128.0 } else { 2.0 }
+            z += gain * ((a % 127).to_f64() - 63.0)
+            if shape == "overlap" { z += (b % 127).to_f64() - 63.0 }
+        }
+        v.push(z)
+    }
+    v
+}
+
+priv fn quality_probe(index: vein.SearchIndex, vector: Vec<f64>, id: u64, ef: u64, k: u64)
+    needs { std.sys.Stdio } fails { vein.Error, std.sys.IoError, Failure } {
+    let query = vein.SearchQuery { vector: vector.clone(), limit: k, ef }
+    let work = vein.SearchWork {}
+    let start = std.perf.now_ns()
+    let hits = index.search_analyze(query, mut work)?
+    let elapsed = std.perf.now_ns() - start
+    if hits.len() != k { fail Failure.WrongResult }
+    let ids: Vec<u64> = []
+    for hit in hits { ids.push(hit.id) }
+    std.sys.Stdio.write_out("$id $ef $k $elapsed ${work.cosines} ${std.json.encode(ids)}\n")?
+}
+
+pub fn quality(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
+    fails { vein.Error, kv.Error, std.sys.IoError, Failure } {
+    if args.len() != 10 { fail Failure.Usage }
+    let numbers: Vec<u64> = []
+    for i in 3..10 {
+        numbers.push(std.num.parse_u64(args[i]) catch { _ => fail Failure.Usage })
+    }
+    let n = numbers[0]
+    let dims = numbers[1]
+    let probes = numbers[2]
+    let m = numbers[3]
+    let ef = numbers[5]
+    let seed = numbers[6]
+    if n < 100 || n > 1000000 || dims == 0 || dims > 1536 || probes == 0 ||
+        probes > 100000 || m > 64 || ef < 10 || seed > 100000000 { fail Failure.Usage }
+    let db = vein.Database.create(args[1])?
+    {
+        errdefer db.close_quiet()
+        let id: u64 = 0
+        while id < n {
+            let input = vein.Batch {}
+            let stop = std.num.min(id + 256, n)
+            while id < stop {
+                let v = synthetic(id, dims, args[2], seed)
+                input.vertices.push(vein.Vertex { id, kind: "Doc", props: "{\"vec\":${std.json.encode(v)}}" })
+                id += 1
+            }
+            db.commit(input)?
+        }
+        db.flush()?
+        let begin = std.perf.now_ns()
+        let index = db.search_index(vein.SearchOptions {
+            kind: "Doc", vector_field: "vec", dimensions: dims, storage: .Hnsw,
+            hnsw: vein.HnswOptions { neighbors: m, base_neighbors: m * 2, construction_ef: numbers[4] },
+        })?
+        if index.len() != n { fail Failure.WrongResult }
+        std.sys.Stdio.write_out("build ${std.perf.now_ns() - begin}\n")?
+        let stride = std.num.max(1, probes / 256)
+        for i in 0..probes {
+            let q = synthetic(n + i, dims, args[2], seed)
+            for k in [5u64, 10u64, 100u64] {
+                if k == 100 && i % stride != 0 { continue }
+                if i % stride == 0 { quality_probe(index, q, i, 0, k)? }
+                quality_probe(index, q, i, std.num.max(ef, k), k)?
+            }
+        }
+    }
+    db.close()?
+}

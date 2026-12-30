@@ -27,10 +27,8 @@ pub struct Edge {
 pub enum Direction { Out, In }
 
 pub linear struct Database {
-    priv raw: kv.KvDb,
+    priv raw: StorageEngine,
     priv reserved_log: u32 = 0,
-    priv unnamed_id: u64 = 0,
-    priv unnamed_seq: u64 = 0,
     priv instance: u64 = std.sync.next_unique_id(),
     priv walk_cache: WalkCache = WalkCache {},
 }
@@ -101,13 +99,24 @@ pub fn Database.create(path: str) -> Database
 
 priv fn initialize(path: str, seed: Batch, catalog: Catalog, saved: Archive) -> Database
     needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    initialize_with(path, seed, catalog, saved, DatabaseOptions {})?
+}
+
+pub fn Database.create_with(path: str, options: DatabaseOptions) -> Database
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    initialize_with(path, Batch {}, Catalog {}, Archive {}, options)?
+}
+
+priv fn initialize_with(path: str, seed: Batch, catalog: Catalog, saved: Archive, options: DatabaseOptions) -> Database
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    let cfg = options_config(options)?
     std.sys.Fs.create_dir(path) catch { e => {
         if e.kind is .Exists { fail Error.AlreadyExists }
         fail e
     } }
     let parent = std.path.parent(path) ?? "."
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
-    let db = Database { raw: kv.KvDb.open_with(path, config())? }
+    let db = Database { raw: open_engine(path, cfg, options.descriptor_budget, options.mapped)? }
     errdefer db.close_quiet()
     publish(mut db, seed, true, catalog, "", saved)?
     move db
@@ -115,23 +124,23 @@ priv fn initialize(path: str, seed: Batch, catalog: Catalog, saved: Archive) -> 
 
 pub fn Database.open(path: str) -> Database
     needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
-    existing(path, false)?
+    Database.open_with(path, DatabaseOptions {})?
 }
 
 /// Opt into read-only mappings of immutable files. Reserve this for stores
 /// where the process has sufficient virtual address space.
 pub fn Database.open_mapped(path: str) -> Database
     needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
-    existing(path, true)?
+    Database.open_with(path, DatabaseOptions { mapped: true })?
 }
 
-priv fn existing(path: str, mapped: bool) -> Database
+pub fn Database.open_with(path: str, options: DatabaseOptions) -> Database
     needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
     if !std.sys.Fs.exists(std.path.join(path, "CURRENT"))? { fail Error.MissingStore }
-    let raw = if mapped { kv.KvDb.open_mapped(path, config())? } else { kv.KvDb.open_with(path, config())? }
+    let raw = open_engine(path, options_config(options)?, options.descriptor_budget, options.mapped)?
     errdefer raw.close_quiet()
     let .Some(tag) = raw.get(b"!")? else { fail Error.WrongFormat }
-    if std.bytes.eq(tag, b"vein/3") {
+    if std.bytes.eq(tag, b"vein/4") {
         let .Some(seq) = raw.get(b"S")? else { fail Error.Corrupt }
         if seq.len() != 8 || std.bytes.load_u64_be(seq, 0) == 0 { fail Error.Corrupt }
     } else if !std.bytes.eq(tag, b"vein/1") { fail Error.WrongFormat }

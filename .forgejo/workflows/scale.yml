@@ -1,7 +1,7 @@
 name: VeinDB scale
 on:
   push:
-    branches: [ci/scale, ci/baseline]
+    branches: [ci/scale, ci/baseline, ci/quality, ci/stress]
   workflow_dispatch:
 
 permissions:
@@ -50,6 +50,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/ci/quality || "$GITHUB_REF" == refs/heads/ci/stress ]]; then
+            blood --frozen build pilot.main --release -o ./vein-pilot
+            if [[ "$GITHUB_REF" == refs/heads/ci/stress ]]; then
+              scripts/quality tune scale.jsonl
+              scripts/quality stress stress.jsonl
+              cat stress.jsonl >> scale.jsonl
+            else
+              status=0
+              scripts/quality cluster scale.jsonl || status=1
+              scripts/quality overlap overlap.jsonl || status=1
+              cat overlap.jsonl >> scale.jsonl
+              exit "$status"
+            fi
+            exit 0
+          fi
           if [[ "$GITHUB_REF" == refs/heads/ci/baseline ]]; then
             scripts/scale --baseline-only --rows 100000 1000000 10000000 --output scale.jsonl
             exit 0

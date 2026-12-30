@@ -1,0 +1,79 @@
+namespace vein
+
+@derive(std.Json, Copy)
+pub struct DatabaseOptions {
+    pub descriptor_budget: u64 = 32,
+    pub mapped: bool = false,
+    pub memtable_bytes: u64 = 2097152,
+    pub l0_trigger: u32 = kv.DEFAULT_L0_TRIGGER,
+    pub l1_max_bytes: u64 = kv.DEFAULT_L1_MAX_BYTES,
+    pub level_ratio: u64 = kv.DEFAULT_LEVEL_RATIO,
+    pub target_file_bytes: u64 = kv.DEFAULT_TARGET_FILE_BYTES,
+    pub blob_threshold: u64 = kv.DEFAULT_BLOB_THRESHOLD,
+    pub blob_file_max_bytes: u64 = kv.DEFAULT_BLOB_FILE_MAX,
+}
+
+@derive(std.Json)
+pub struct StorageStats {
+    pub descriptor_budget: u64,
+    pub open_descriptors: u64 = 0,
+    pub peak_descriptors: u64 = 0,
+    pub evictions: u64 = 0,
+    pub reopens: u64 = 0,
+    pub budget_exhaustions: u64 = 0,
+    pub wal_write_bytes: u64 = 0,
+    pub table_write_bytes: u64 = 0,
+    pub blob_write_bytes: u64 = 0,
+    pub metadata_write_bytes: u64 = 0,
+    pub table_files: u64 = 0,
+    pub table_bytes: u64 = 0,
+    pub blob_files: u64 = 0,
+    pub blob_bytes: u64 = 0,
+    pub auto_compact_faults: u64 = 0,
+    pub mem_bytes: u64 = 0,
+    pub active_snapshots: u64 = 0,
+    pub level_counts: Vec<u32> = [],
+    pub level_bytes: Vec<u64> = [],
+}
+
+priv fn options_config(opts: DatabaseOptions) -> kv.Config fails { Error } {
+    if opts.descriptor_budget < 8 || opts.memtable_bytes < 1024 || opts.l0_trigger == 0 ||
+        opts.level_ratio < 2 || opts.target_file_bytes == 0 || opts.blob_file_max_bytes == 0 ||
+        opts.l1_max_bytes == 0 { fail Error.InvalidLimit }
+    kv.Config {
+        durability: .Stable, block_cache_slots: 128,
+        memtable_bytes: opts.memtable_bytes, l0_trigger: opts.l0_trigger,
+        level_ratio: opts.level_ratio, l1_max_bytes: opts.l1_max_bytes,
+        target_file_bytes: opts.target_file_bytes,
+        blob_threshold: opts.blob_threshold, blob_file_max_bytes: opts.blob_file_max_bytes,
+    }
+}
+
+/// Counters are local to this owner. Written bytes are successful Fs writes,
+/// excluding filesystem block rounding, journal overhead and cancelled I/O.
+pub fn Database.storage_stats(db: Database) -> StorageStats {
+    let s = std.sync.Shared.with_mutex<HandlePool, StorageStats>(db.raw.pool) { mut p => p.stats.clone() }
+    let raw = db.raw.stats()
+    s.blob_files = raw.blob_files.to_u64()
+    s.blob_bytes = raw.blob_bytes
+    s.auto_compact_faults = raw.auto_compact_faults
+    s.mem_bytes = raw.mem_bytes
+    s.active_snapshots = raw.active_snapshots
+
+
+    for i in 0..5 {
+        s.level_counts.push(raw.level_counts[i])
+        s.level_bytes.push(raw.level_bytes[i])
+        s.table_files += s.level_counts[i].to_u64()
+        s.table_bytes += s.level_bytes[i]
+    }
+    s
+}
+
+/// Drain outstanding level work, then collect blobs whose dead share reaches
+/// one percent. The caller chooses when to pay this potentially long cost.
+pub fn Database.maintain(mut db: Database) needs { std.sys.Fs } fails { kv.Error } {
+    db.raw.flush()?
+    while db.raw.compact_step()? {}
+    let _ = db.raw.blob_gc(1)?
+}

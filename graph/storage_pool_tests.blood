@@ -1,0 +1,71 @@
+namespace vein
+
+test "pool lifecycle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pool")?
+        defer tmp.close_quiet()
+        let pool = std.sync.Shared.new_mutex<HandlePool>(HandlePool { stats: StorageStats { descriptor_budget: 8 } })
+        defer pool.release_mutex()
+        let path = tmp.join("a.sst")?
+        std.sys.Fs.write(path, [1,2,3])?
+        provide { StorageFs(pool.share()) } {
+            let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.stat_fd(fd)?.len == 3
+            let bytes = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_at(fd,0,3,mut bytes)? == 3
+        }
+        assert pool.strong_count() == 1
+        assert std.sync.Shared.with_mutex<HandlePool,u64>(pool) { mut p => p.stats.open_descriptors } == 0
+    }
+}
+
+test "descriptor-budgeted owners evict read handles and preserve snapshots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("descriptor")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let opts = DatabaseOptions { descriptor_budget: 12, memtable_bytes: 4096, target_file_bytes: 4096 }
+        let db = Database.create_with(path, opts)?
+        {
+            errdefer db.close_quiet()
+            for id in 1..81 {
+                db.commit(Batch { vertices: [attachment_row(id, "doc-$id")] })?
+                db.flush()?
+            }
+            {
+                let pin = db.snapshot()
+                defer end_read(mut db, move pin)
+                db.commit(Batch { vertices: [attachment_row(1, "changed")] })?
+                db.maintain()?
+                assert db.vertex_at(pin, 1)? == .Some(attachment_row(1, "doc-1"))
+            }
+            for i in 1..81 {
+                let id = (i * 43) % 80 + 1
+                let name = if id == 1 { "changed" } else { "doc-$id" }
+                assert db.vertex(id)? == .Some(attachment_row(id, name))
+            }
+            let stats = db.storage_stats()
+            assert stats.blob_files > opts.descriptor_budget
+            assert stats.evictions > 0 && stats.reopens > 0
+            assert stats.open_descriptors <= stats.peak_descriptors
+            assert stats.peak_descriptors <= opts.descriptor_budget
+            assert stats.budget_exhaustions == 0
+            assert stats.wal_write_bytes > 0 && stats.table_write_bytes > 0 && stats.blob_write_bytes > 0
+        }
+        db.close()?
+        for mapped in [false,true] {
+            opts.mapped = mapped
+            let reopened = Database.open_with(path, opts)?
+            {
+                errdefer reopened.close_quiet()
+                assert reopened.vertex(1)? == .Some(attachment_row(1, "changed"))
+                assert reopened.verify()?.vertices == 80
+                let stats = reopened.storage_stats()
+                assert stats.peak_descriptors <= opts.descriptor_budget
+                assert stats.budget_exhaustions == 0
+            }
+            reopened.close()?
+        }
+    }
+}

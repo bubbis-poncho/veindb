@@ -99,7 +99,7 @@ pub fn Database.spill_history_each(mut db: Database, path: str, revision: u64,
         cfg.block_cache_slots = 2
         let rows = std.path.join(path, "rows")
         std.sys.Fs.create_dir(rows)?
-        let scratch = Database { raw: kv.KvDb.open_with(rows, cfg)? }
+        let scratch = Database { raw: open_engine(rows, cfg, 32, false)? }
         let used = HistoryScratch {}
         let result = {
             errdefer scratch.close_quiet()

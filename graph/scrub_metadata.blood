@@ -4,7 +4,7 @@ priv fn scrub_metadata(mut cursor: ScrubCursor, item: kv.Entry) fails { Error } 
     if item.key.len() != 1 { fail .Corrupt }
     match item.key[0] {
         '!' => {
-            let tag = if cursor.head == 0 { "vein/1" } else { "vein/3" }
+            let tag = if cursor.head == 0 { "vein/1" } else { "vein/4" }
             if !std.bytes.eq(item.value, tag) { fail .Corrupt }
             cursor.header = true
         }

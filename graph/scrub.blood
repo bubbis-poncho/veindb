@@ -58,7 +58,7 @@ pub fn Database.scrub(mut db: Database) -> ScrubCursor needs { std.sys.Fs } fail
 
 priv fn check_scrub_end(cursor: ScrubCursor) fails { Error } {
     if !cursor.header || cursor.journal != cursor.head || cursor.names != cursor.expected_names ||
-       cursor.versions != cursor.expected_versions || cursor.branch_owners != cursor.expected_branch_owners ||
+       cursor.versions + (if cursor.head == 0 { 0 } else { cursor.live.vertices + cursor.live.edges }) != cursor.expected_versions || cursor.branch_owners != cursor.expected_branch_owners ||
        cursor.back != cursor.live.edges || cursor.indexes != cursor.expected_indexes ||
        !cursor.pending.is_empty() || cursor.history != cursor.catalog { fail .Corrupt }
 }
@@ -125,9 +125,7 @@ priv fn scrub_item(mut db: Database, mut cursor: ScrubCursor, item: kv.Entry,
         'X' => scrub_secondary(mut cursor, item)?
         'J' => {
             let event = scrub_journal(mut cursor, item, budget.max_bytes)?
-            let before = page.probes
-            verify_revision(mut db, event, mut page, budget)?
-            cursor.expected_versions += page.probes - before
+            cursor.expected_versions += verify_revision(mut db, event, cursor.floor, mut page, budget)?
         }
         'R' => { cursor.versions += 1 }
         'H' => scrub_reference(cursor, item)?

@@ -27,7 +27,9 @@ priv fn decode_edge(key: [u8], value: [u8]) -> Edge fails { Error } {
     let cut = 3 + std.bytes.load_u16_be(key, 1).to_u64()
     if cut + 16 != key.len() { fail Error.Corrupt }
     let label = std.text.from_utf8_slice(key[3..cut]) catch { _ => fail Error.Corrupt }
-    let props = std.text.from_utf8_slice(value) catch { _ => fail Error.Corrupt }
+    let _ = edge_origin(value)?
+    let offset: u64 = if value[0] == 0 { 9 } else { 0 }
+    let props = std.text.from_utf8_slice(value[offset..]) catch { _ => fail Error.Corrupt }
     Edge {
         src: std.bytes.load_u64_be(key, cut),
         dst: std.bytes.load_u64_be(key, cut + 8),
@@ -45,7 +47,7 @@ priv fn inspect(mut db: Database) -> Image needs { std.sys.Fs } fails { Error, k
     let .Some(tag) = db.raw.get(b"!")? else { fail Error.Corrupt }
     if head == 0 && !std.bytes.eq(tag, b"vein/1") { fail Error.Corrupt }
     if head > 0 {
-        if !std.bytes.eq(tag, b"vein/3") { fail Error.Corrupt }
+        if !std.bytes.eq(tag, b"vein/4") { fail Error.Corrupt }
         let floor = db.history_start()?
         if floor == 0 || floor > head { fail Error.Corrupt }
         if floor > 1 { extra += 1 }
@@ -94,8 +96,13 @@ priv fn inspect(mut db: Database) -> Image needs { std.sys.Fs } fails { Error, k
         if replay_archive(saved)? != out { fail Error.Corrupt }
         let page = ScrubPage {}
         let budget = ScrubBudget { max_probes: std.u64.MAX }
-        for event in saved.events { verify_revision(mut db, event, mut page, budget)? }
-        extra += page.probes
+        let versions: u64 = 0
+        for event in saved.events {
+            versions += verify_revision(mut db, event, saved.events[0].revision, mut page, budget)?
+        }
+        let current = out.vertices.len() + out.edges.len()
+        if versions < current { fail Error.Corrupt }
+        extra += versions - current
     }
     if db.raw.count()? != 1 + names + extra + out.vertices.len() + 2 * out.edges.len() { fail Error.Corrupt }
     out

@@ -1,7 +1,13 @@
 namespace vein
 
+// The primary key already supplies the ID. Bind it to the checksum and
+// reuse its eight bytes in the header for the retained revision.
+priv fn stamped_vertex(bytes: [u8]) -> bool {
+    bytes.len() >= 4 && std.bytes.eq(bytes[..4], b"EV04")
+}
+
 priv fn native_vertex(bytes: [u8]) -> bool {
-    bytes.len() >= 4 && std.bytes.eq(bytes[..4], b"EV03")
+    stamped_vertex(bytes) || (bytes.len() >= 4 && std.bytes.eq(bytes[..4], b"EV03"))
 }
 
 priv fn binary_vertex(bytes: [u8]) -> bool {
@@ -10,7 +16,8 @@ priv fn binary_vertex(bytes: [u8]) -> bool {
 
 priv fn verify_vertex_encoding(bytes: [u8], v: Vertex) fails { Error } {
     if !binary_vertex(bytes) { return }
-    let canonical = if native_vertex(bytes) { encode_vertex(v)? } else { encode_ev02(v)? }
+    let canonical = if stamped_vertex(bytes) { encode_at(v, vertex_origin(bytes)?)? }
+        else if native_vertex(bytes) { encode_vertex(v)? } else { encode_ev02(v)? }
     if !std.bytes.eq(bytes, canonical) { fail Error.Corrupt }
 }
 
@@ -53,6 +60,10 @@ priv fn compact_load(data: [u8], pos: u64, width: u64) -> u64 {
 // EV03 stores the segments in source order. The sorted directory holds
 // one compact offset per key. Noncanonical gaps never include value bodies.
 priv fn encode_vertex(v: Vertex) -> Vec<u8> fails { Error } {
+    encode_at(v, 0)?
+}
+
+priv fn encode_at(v: Vertex, revision: u64) -> Vec<u8> fails { Error } {
     if v.kind.is_empty() || v.kind.len() > 1024 || v.name.len() > 8192 { fail .InvalidRecord }
     let props: view str = v.props
     if props.len() > std.u32.MAX.to_u64() { fail .TooLarge }
@@ -96,8 +107,8 @@ priv fn encode_vertex(v: Vertex) -> Vec<u8> fails { Error } {
     let total = content + 3 * width * n + gaps.len() + 8
     if n > 1073741823 || total > std.u32.MAX.to_u64() { fail .TooLarge }
     let out = std.bytes.Bytes.with_capacity(total)
-    out.push_str("EV03")
-    out.push_u64_be(v.id)
+    out.push_str(if revision == 0 { "EV03" } else { "EV04" })
+    out.push_u64_be(if revision == 0 { v.id } else { revision })
     out.push_u16_be(v.kind.len().to_u16())
     out.push_u16_be(v.name.len().to_u16())
     out.push_u32_be(gaps.len().to_u32())
@@ -121,7 +132,7 @@ priv fn encode_vertex(v: Vertex) -> Vec<u8> fails { Error } {
         out.push_bytes(field.body)
     }
     out.push_bytes(gaps)
-    let sum = std.hash.xxh64(out, 0)
+    let sum = std.hash.xxh64(out, if revision == 0 { 0 } else { v.id })
     out.push_u64_be(sum)
     out.into_vec()
 }

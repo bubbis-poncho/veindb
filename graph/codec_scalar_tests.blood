@@ -136,11 +136,11 @@ test "EV02 fragments and primary rows survive a mixed-format reopen, scrub, roll
         assert owner.backup()? == prior
         assert owner.raw.get(vertex_key(8))? == .Some(encode_ev02(row)?)
         owner.commit(Batch { vertices: [row.clone()] })?
-        assert owner.raw.get(vertex_key(8))? == .Some(encode_vertex(row)?)
+        assert owner.raw.get(vertex_key(8))? == .Some(encode_at(row, 2)?)
         assert owner.verify()?.vertices == 2
         let restored = Database.restore(tmp.join("restored")?, prior)?
         defer restored.close_quiet()
         assert restored.vertex(8)? == .Some(row.clone()) && restored.backup()? == prior
-        assert restored.raw.get(vertex_key(8))? == .Some(encode_vertex(row)?)
+        assert restored.raw.get(vertex_key(8))? == .Some(encode_at(row, 1)?)
     }
 }

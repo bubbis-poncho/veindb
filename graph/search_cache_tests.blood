@@ -35,7 +35,7 @@ test "cache reuses topology on reopen, rebuilds damaged or foreign topology and 
             assert actual[i].id == expected[i].id && actual[i].score == expected[i].score
         }
         cache.clear()
-        std.sys.Fs.write(tmp.join("vein-hnsw-v1.cache")?, b"VHN1")?
+        std.sys.Fs.write(tmp.join("vein-hnsw-v2.cache")?, b"VHN2")?
         assert reopened.cached_search(mut cache, q)?[0].id == 2
         assert cache.stats().topology_builds == 2
         let other = Database.create(tmp.join("other")?)?
@@ -83,12 +83,12 @@ test "topology rechecks degree and level bounds even for an intact checksum" {
         let policy = SearchCachePolicy { topology_dir: tmp.path().clone() }
         let cache = SearchCache.new("rank", .Hnsw, policy)
         let q = SearchQuery { vector: [1.0,0.0], ef: 4, limit: 3 }
-        let path = tmp.join("vein-hnsw-v1.cache")?
+        let path = tmp.join("vein-hnsw-v2.cache")?
         assert db.cached_search(mut cache, q)?[0].id == 2
         let valid = std.sys.Fs.read(path)?
         let size = valid.len() - 8
         let body = valid.slice(0, size)
-        body[28] = 9
+        body[28] = 33
         let bad = std.bytes.Bytes.new()
         bad.push_bytes(body)
         bad.push_u64_be(std.hash.xxh64(body, 0))

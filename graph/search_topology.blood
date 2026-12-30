@@ -6,7 +6,7 @@ namespace vein
 priv fn topology_payload(index: SearchIndex, fingerprint: u64, limit: u64)
     -> Vec<u8> fails { Error } {
     let out = std.bytes.Bytes.new()
-    out.push_str("VHN1")
+    out.push_str("VHN2")
     out.push_u64_be(index.generation)
     out.push_u64_be(fingerprint)
     out.push_u64_be(index.graph.nodes.len())
@@ -26,7 +26,7 @@ priv fn topology_payload(index: SearchIndex, fingerprint: u64, limit: u64)
 // Height and entry depend only on ID and insertion order. Reject malformed
 // ordinals before any graph traversal. Discard partial links on a miss.
 priv fn restore_topology(mut index: SearchIndex, data: [u8], fingerprint: u64) -> bool {
-    if data.len() < 36 || !std.bytes.eq(data[..4], b"VHN1") { return false }
+    if data.len() < 36 || !std.bytes.eq(data[..4], b"VHN2") { return false }
     let end = data.len() - 8
     if std.bytes.load_u64_be(data, 4) != index.generation ||
        std.bytes.load_u64_be(data, 12) != fingerprint ||
@@ -42,7 +42,7 @@ priv fn restore_topology(mut index: SearchIndex, data: [u8], fingerprint: u64) -
             if pos == end { return false }
             let degree = data[pos].to_u64()
             pos += 1
-            if degree > 8 || degree * 8 > end - pos { return false }
+            if degree > degree_limit(index.options.hnsw, layer) || degree * 8 > end - pos { return false }
             let links: Vec<u64> = []
             for _j in 0..degree {
                 let target = std.bytes.load_u64_be(data, pos)
@@ -52,6 +52,8 @@ priv fn restore_topology(mut index: SearchIndex, data: [u8], fingerprint: u64) -
                 }
                 links.push(target)
             }
+            if layer == 0 && ((i > 0 && !links.contains(i - 1)) ||
+                (i + 1 < levels.len() && !links.contains(i + 1))) { return false }
             index.graph.nodes[i].links.push(links)
         }
     }
@@ -75,11 +77,12 @@ priv fn save_topology(index: SearchIndex, path: str, fingerprint: u64, limit: u6
 priv fn cached_topology(db: Database, ix: Index, mut index: SearchIndex, policy: SearchCachePolicy,
     mut stats: SearchCacheStats) needs { std.sys.Fs } fails { Error, kv.Error } {
     let mode = index.options.storage
-    let path = std.path.join(policy.topology_dir, "vein-hnsw-v1.cache")
+    let path = std.path.join(policy.topology_dir, "vein-hnsw-v2.cache")
     // Construction needs normalized full precision vectors, even when
     // packing for queries. Keep them until we know if the snapshot matches.
     let fingerprint = load_search_fragments(db, ix, mut index, true)?
     index.options.storage = mode
+    index.graph.options = index.options.hnsw
     if load_topology(mut index, path, fingerprint, policy.max_topology_bytes) {
         stats.topology_hits += 1
         if mode == .HnswPacked {
@@ -90,7 +93,7 @@ priv fn cached_topology(db: Database, ix: Index, mut index: SearchIndex, policy:
         }
         return
     }
-    let old = std.mem.replace(mut index.graph, VectorGraph {})
+    let old = std.mem.replace(mut index.graph, VectorGraph { options: index.options.hnsw })
     for i in 0..old.nodes.len() {
         let slot = old.nodes[i].slot
         let unit = std.mem.replace(mut old.nodes[i].full, [])

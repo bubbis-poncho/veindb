@@ -61,7 +61,7 @@ priv fn spill_check(report: SpillReport, cancel: (QueryStats) -> bool) fails { Q
     if cancel(report.stats) { fail QueryCancelled { stats: report.stats } }
 }
 
-priv fn spill_store(mut raw: kv.KvDb, mut report: SpillReport, budget: SpillBudget,
+priv fn spill_store(mut raw: StorageEngine, mut report: SpillReport, budget: SpillBudget,
     key: std.bytes.Bytes, cells: Vec<SqlValue>, ordinal: u64)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let value = spill_encode(cells, ordinal)?
@@ -73,7 +73,7 @@ priv fn spill_store(mut raw: kv.KvDb, mut report: SpillReport, budget: SpillBudg
     report.written_rows += 1
 }
 
-priv fn spill_output(mut raw: kv.KvDb, mut report: SpillReport, spec: SpillPlan,
+priv fn spill_output(mut raw: StorageEngine, mut report: SpillReport, spec: SpillPlan,
     cells: Vec<SqlValue>, ordinal: u64) needs { std.sys.Fs } fails { Error, kv.Error } {
     let key = if spec.plan.order == NO_COLUMN { spill_key('O', .Null, false)? }
         else { spill_key('O', cells[spec.plan.order], spec.descending)? }
@@ -81,7 +81,7 @@ priv fn spill_output(mut raw: kv.KvDb, mut report: SpillReport, spec: SpillPlan,
     spill_store(mut raw, mut report, spec.budget, key, cells, ordinal)?
 }
 
-priv fn spill_group(mut raw: kv.KvDb, mut report: SpillReport, spec: SpillPlan,
+priv fn spill_group(mut raw: StorageEngine, mut report: SpillReport, spec: SpillPlan,
     row: Vec<SqlValue>, ordinal: u64) needs { std.sys.Fs } fails { Error, kv.Error } {
     let key = if spec.plan.group == NO_COLUMN { spill_key('G', .Null, false)? }
         else { spill_key('G', row[spec.plan.group], false)? }
@@ -102,7 +102,7 @@ priv fn spill_group(mut raw: kv.KvDb, mut report: SpillReport, spec: SpillPlan,
     spill_store(mut raw, mut report, spec.budget, key, cells, first)?
 }
 
-priv fn spill_match(mut raw: kv.KvDb, mut report: SpillReport, spec: SpillPlan, row: Vec<SqlValue>)
+priv fn spill_match(mut raw: StorageEngine, mut report: SpillReport, spec: SpillPlan, row: Vec<SqlValue>)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     if report.stats.matched == spec.budget.max_matches { fail Error.TooLarge }
     let ordinal = report.stats.matched
@@ -128,7 +128,7 @@ priv fn spill_match(mut raw: kv.KvDb, mut report: SpillReport, spec: SpillPlan, 
 
 // The right table lives under R + typed key + arrival ordinal. Each left row
 // probes only its matching prefix, in pages, preserving all duplicates.
-priv fn spill_probe(mut raw: kv.KvDb, mut report: SpillReport, spec: SpillPlan, left: Vec<SqlValue>,
+priv fn spill_probe(mut raw: StorageEngine, mut report: SpillReport, spec: SpillPlan, left: Vec<SqlValue>,
     cancel: (QueryStats) -> bool) needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     if left[spec.plan.left_key] is .Null { return }
     let cursor = spill_prefix(spill_key('R', left[spec.plan.left_key], false)?)?
@@ -144,7 +144,7 @@ priv fn spill_probe(mut raw: kv.KvDb, mut report: SpillReport, spec: SpillPlan, 
     }
 }
 
-priv fn spill_stage(mut db: Database, mut raw: kv.KvDb, mut report: SpillReport,
+priv fn spill_stage(mut db: Database, mut raw: StorageEngine, mut report: SpillReport,
     spec: SpillPlan, right: bool, cancel: (QueryStats) -> bool)
     needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     let q = if right { spec.plan.sources.right.clone() } else { spec.plan.sources.left.clone() }
@@ -176,7 +176,7 @@ priv fn spill_stage(mut db: Database, mut raw: kv.KvDb, mut report: SpillReport,
     raw.flush()?
 }
 
-priv fn spill_run(mut db: Database, mut raw: kv.KvDb, spec: SpillPlan, cancel: (QueryStats) -> bool,
+priv fn spill_run(mut db: Database, mut raw: StorageEngine, spec: SpillPlan, cancel: (QueryStats) -> bool,
     each: (Vec<SqlValue>) -> bool) -> SpillReport needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     let report = SpillReport {
         columns: spec.plan.columns.slice(0, spec.visible), stats: QueryStats { plan: .Scan },
@@ -233,7 +233,7 @@ pub fn Database.spill_each(mut db: Database, path: str, sql: str, args: [SqlValu
         let cfg = config()
         cfg.memtable_bytes = std.num.clamp<u64>(budget.max_page_bytes,65536,2097152)
         cfg.block_cache_slots = 2
-        let raw = kv.KvDb.open_with(path,cfg)?
+        let raw = open_engine(path, cfg, 32, false)?
         let result = {
             errdefer raw.close_quiet()
             spill_run(mut db, mut raw, spec, cancel, each)?

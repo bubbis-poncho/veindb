@@ -1,0 +1,189 @@
+namespace vein
+
+@derive(std.Eq, Copy, std.Json)
+pub enum SearchMode { Exact, Fast, Balanced, HighRecall, Auto }
+
+@derive(std.Eq, Copy, std.Json)
+pub enum SearchStrategy { Exhaustive, Graph, Reranked }
+
+@derive(std.Eq, Copy, std.Json)
+pub enum SearchFallback { None, Filter, Unlinked, Budget, Recall }
+
+/// max_ef bounds the live candidate beam. Retired routing nodes and the
+/// exact unlinked tail are separately bounded by refresh_search_bounded.
+@derive(std.Eq, Copy, std.Json)
+pub struct SearchPolicy {
+    pub mode: SearchMode = .Exact,
+    pub max_ef: u64 = 512,
+    pub min_recall: f64 = 0.99,
+    pub audit_every: u64 = 64,
+}
+
+@derive(Copy)
+priv struct Calibration {
+    policy: SearchPolicy = SearchPolicy {},
+    limit: u64 = 0,
+    min_cosine: f64 = -1.0,
+    strict: bool = false,
+    beam: u64 = 0,
+    calls: u64 = 0,
+    rejected: bool = false,
+    repair: bool = false,
+}
+
+// Packed projections discarded their full-precision values. Only use
+// records from the owner and revision validated by search_with_policy.
+priv fn authoritative_cosine(mut db: Database, index: SearchIndex, id: u64, unit: Vec<f64>)
+    -> f64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(bytes) = db.raw.get(vertex_key(id))? else { fail Error.Corrupt }
+    let .Some(vector) = adaptive_unit(index.options, id, bytes)? else { fail Error.Corrupt }
+    exact_cosine(vector, unit)
+}
+
+priv fn policy_exact(mut db: Database, index: SearchIndex, q: SearchQuery, unit: Vec<f64>,
+    mut work: SearchWork) -> Vec<SearchHit> needs { std.sys.Fs } fails { Error, kv.Error } {
+    if index.options.storage == .Flat || index.options.storage == .Hnsw {
+        return index.search_analyze(q, mut work)?
+    }
+    let hits: Vec<SearchHit> = []
+    if q.ids is .Some(ids) {
+        let seen: Set<u64> = Set.new()
+        for id in ids {
+            if !seen.insert(id) { continue }
+            work.id_probes += 1
+            let .Some(slot) = index.by_id.lookup(id) else { continue }
+            if index.docs[slot].vector.is_none() { continue }
+            work.cosines += 1
+            exact_result(mut hits, q, id, authoritative_cosine(mut db, index, id, unit)?)
+        }
+    } else {
+        for node in index.graph.nodes {
+            work.scanned_nodes += 1
+            if node.retired { continue }
+            let id = index.docs[node.slot].id
+            work.cosines += 1
+            exact_result(mut hits, q, id, authoritative_cosine(mut db, index, id, unit)?)
+        }
+    }
+    work.qualified = hits.len()
+    hits
+}
+
+priv fn policy_graph(mut db: Database, index: SearchIndex, q: SearchQuery, unit: Vec<f64>,
+    beam: u64, mut work: SearchWork) -> Vec<SearchHit> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let probe = q.clone()
+    probe.ef = beam
+    let packed = index.options.storage == .HnswPacked
+    if packed {
+        // Apply the threshold only after full-precision scoring.
+        probe.limit = beam
+        probe.min_cosine = -1.0
+        probe.strict_cosine = false
+    }
+    let pass = SearchWork {}
+    let shortlist = index.search_analyze(probe, mut pass)?
+    work.visited += pass.visited
+    work.cosines += pass.cosines
+    work.effective_ef = pass.effective_ef
+    work.candidates += pass.candidates
+    work.qualified = pass.qualified
+    work.strategy = .Graph
+    if !packed { return shortlist }
+    work.strategy = .Reranked
+    let hits: Vec<SearchHit> = []
+    for hit in shortlist {
+        work.reranked += 1
+        work.cosines += 1
+        exact_result(mut hits, q, hit.id, authoritative_cosine(mut db, index, hit.id, unit)?)
+    }
+    work.qualified = hits.len()
+    hits
+}
+
+priv fn policy_recall(exact: Vec<SearchHit>, actual: Vec<SearchHit>) -> f64 {
+    if exact.is_empty() { return 1.0 }
+    let found: Set<u64> = Set.new()
+    for hit in actual { let _ = found.insert(hit.id) }
+    let matches: u64 = 0
+    for hit in exact { if found.contains(hit.id) { matches += 1 } }
+    matches.to_f64() / exact.len().to_f64()
+}
+
+/// Vector-only policy search on the current database. Exact is the default.
+/// Fast explicitly opts out of audits. Other graph modes audit the first
+/// call and every audit_every calls, widen the beam on misses, then retain
+/// exact execution on rejection until a refresh or policy change.
+pub fn Database.search_with_policy(mut db: Database, mut index: SearchIndex, query: SearchQuery,
+    policy: SearchPolicy, mut work: SearchWork) -> Vec<SearchHit> needs { std.sys.Fs } fails { Error, kv.Error } {
+    work = SearchWork {}
+    if db.instance != index.instance || db.revision()? != index.generation { fail Error.Conflict }
+    check_search_limits(query)?
+    if query.vector.is_empty() || !query.text.is_empty() || query.vector.len() != index.options.dimensions {
+        fail Error.InvalidRecord
+    }
+    if query.ef != 0 || policy.max_ef == 0 || policy.max_ef > 65536 || policy.audit_every == 0 ||
+        !policy.min_recall.is_finite() || policy.min_recall < 0.0 || policy.min_recall > 1.0 {
+        fail Error.InvalidLimit
+    }
+    let unit = unit_vector(query.vector)?
+    let state = index.calibration
+    if state.policy != policy || state.limit != query.limit ||
+        state.min_cosine != query.min_cosine || state.strict != query.strict_cosine {
+        let initial: u64 = match policy.mode {
+            .Fast => 32
+            .HighRecall => 256
+            .Balanced => 128
+            _ => 64
+        }
+        state = Calibration {
+            policy, limit: query.limit, min_cosine: query.min_cosine, strict: query.strict_cosine,
+            beam: std.num.min(policy.max_ef, std.num.max(query.limit, initial)), repair: state.repair,
+        }
+    }
+    let fallback: SearchFallback = if query.ids.is_some() { .Filter }
+        else if !linked(index.options.storage) { .Unlinked }
+        else if query.limit > policy.max_ef { .Budget }
+        else if state.rejected { .Recall }
+        else { .None }
+    if policy.mode == .Exact || fallback != .None {
+        let hits = policy_exact(mut db, index, query, unit, mut work)?
+        if policy.mode != .Exact { work.fallback = fallback }
+        return hits
+    }
+    let audit = policy.mode != .Fast && state.calls % policy.audit_every == 0
+    let hits = policy_graph(mut db, index, query, unit, state.beam, mut work)?
+    if audit {
+        let reference = SearchWork {}
+        let exact = policy_exact(mut db, index, query, unit, mut reference)?
+        work.audited = true
+        work.cosines += reference.cosines
+        work.scanned_nodes += reference.scanned_nodes
+        work.recall = policy_recall(exact, hits)
+        while work.recall < policy.min_recall && state.beam < policy.max_ef {
+            state.beam = std.num.min(state.beam * 2, policy.max_ef)
+            work.expansions += 1
+            hits = policy_graph(mut db, index, query, unit, state.beam, mut work)?
+            work.recall = policy_recall(exact, hits)
+        }
+        if work.recall < policy.min_recall {
+            work.strategy = .Exhaustive
+            work.fallback = .Recall
+            work.qualified = reference.qualified
+            hits = move exact
+            state.rejected = true
+            state.repair = true
+        }
+    }
+    state.calls = if state.calls == std.u64.MAX { 0 } else { state.calls + 1 }
+    index.calibration = state
+    hits
+}
+
+pub fn Database.cached_search_with_policy(mut db: Database, mut cache: SearchCache,
+    query: SearchQuery, policy: SearchPolicy, mut work: SearchWork)
+    -> Vec<SearchHit> needs { std.sys.Fs } fails { Error, kv.Error } {
+    work = SearchWork {}
+    search_cache_ready(mut db, mut cache)?
+    defer finish_search(mut cache)
+    db.search_with_policy(mut cache.entries[0], query, policy, mut work)?
+}

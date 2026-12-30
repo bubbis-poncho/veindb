@@ -84,6 +84,14 @@ priv fn replay_prefix(mut db: Database, revision: u64, prune: bool, mut batch: k
             if prune {
                 if event.revision < revision { batch.delete(journal_key(event.revision)) }
                 for entry in revision_entries(event, true)? { batch.delete(entry.key) }
+                for v in event.batch.vertices {
+                    let key = revision_key(vertex_key(v.id), event.revision)
+                    if db.raw.contains(key)? { batch.delete(key) }
+                }
+                for e in event.batch.edges {
+                    let key = revision_key(edge_key(e, .Out)?, event.revision)
+                    if db.raw.contains(key)? { batch.delete(key) }
+                }
             }
         }
     }
@@ -304,6 +312,22 @@ pub fn Database.retain_from(mut db: Database, revision: u64) needs { std.sys.Fs 
     let _ = validate_references(mut db, revision, head)?
     let event = Change { revision, batch: state.snapshot_batch()?, schema: .Some(state.catalog.clone()) }
     stage_revision(mut batch, event)?
+    // Unchanged rows still witness this checkpoint under their primary
+    // key. Only rows displaced after the new floor need an R record.
+    for v in event.batch.vertices {
+        let key = vertex_key(v.id)
+        if db.raw.get(key)? is .Some(data) {
+            if vertex_origin(data)? <= revision { continue }
+        }
+        batch.put(revision_key(key, revision), encode_at(v, revision)?)
+    }
+    for e in event.batch.edges {
+        let key = edge_key(e, .Out)?
+        if db.raw.get(key)? is .Some(data) {
+            if edge_origin(data)? <= revision { continue }
+        }
+        batch.put(revision_key(key, revision), encode_edge_at(e, revision))
+    }
     let point = std.bytes.Bytes.new()
     point.push_u64_be(revision)
     batch.put(b"F", point)

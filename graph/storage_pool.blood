@@ -1,0 +1,196 @@
+namespace vein
+
+// A KV backing owns a logical descriptor. Only immutable reads can be evicted.
+// Nonnegative descriptors (including LOCK and WAL) stay with their caller.
+// Negative descriptors are private slot tokens, never passed to the host.
+// All transfers of raw host descriptors are serialized by the owner's mutex.
+priv struct BackingSlot {
+    path: str,
+    stamp: Option<std.sys.Stat> = .None,
+    raw: Option<i32> = .None,
+    used: u64 = 0,
+}
+
+@derive(Copy)
+priv enum WriteKind { Table, Blob, Wal, Metadata }
+
+priv struct HandlePool {
+    stats: StorageStats,
+    slots: Vec<BackingSlot> = [],
+    free: Vec<u64> = [],
+    resident: Vec<u64> = [],
+    clock: u64 = 0,
+    writers: Map<i32, WriteKind> = Map.new(),
+}
+
+priv fn file_class(path: str) -> WriteKind {
+    if path.ends_with(".sst") || path.ends_with(".sst.tmp") { return .Table }
+    if path.ends_with(".b2b") || path.ends_with(".b2b.tmp") { return .Blob }
+    if path.ends_with(".log") { return .Wal }
+    .Metadata
+}
+
+priv fn wrote(mut p: HandlePool, fd: std.os.Fd, n: u64) {
+    match p.writers.lookup(fd.borrow().raw_fd()) ?? WriteKind.Metadata {
+        .Table => p.stats.table_write_bytes += n
+        .Blob => p.stats.blob_write_bytes += n
+        .Wal => p.stats.wal_write_bytes += n
+        .Metadata => p.stats.metadata_write_bytes += n
+    }
+}
+
+priv fn forget_resident(mut p: HandlePool, i: u64) {
+    for k in 0..p.resident.len() {
+        if p.resident[k] == i {
+            let tail = p.resident.pop() ?? i
+            if k < p.resident.len() { p.resident[k] = tail }
+            break
+        }
+    }
+    p.slots[i].raw = .None
+    p.stats.open_descriptors -= 1
+}
+
+priv fn free_handle(mut p: HandlePool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Reserve room for temporary descriptors internal to write_durable
+    // and sync_dir. KV's active write handles have priority over reads.
+    if p.stats.open_descriptors + 2 < p.stats.descriptor_budget { return }
+    let victim: Option<u64> = .None
+    let oldest = std.u64.MAX
+    for i in p.resident {
+        if p.slots[i].used < oldest && p.slots[i].stamp.is_some() {
+            oldest = p.slots[i].used
+            victim = .Some(i)
+        }
+    }
+    let .Some(i) = victim else {
+        p.stats.budget_exhaustions += 1
+        fail std.sys.io_of(std.os.EMFILE, "")
+    }
+    let .Some(raw) = p.slots[i].raw else { fail std.sys.io_of(std.os.EIO, "") }
+    forget_resident(mut p, i)
+    p.stats.evictions += 1
+    std.sys.Fs.close(std.os.from_raw(raw))?
+}
+
+priv fn opened(mut p: HandlePool) {
+    p.stats.open_descriptors += 1
+    p.stats.peak_descriptors = std.num.max(p.stats.peak_descriptors, p.stats.open_descriptors)
+}
+
+priv fn pool_open(mut p: HandlePool, path: str, how: std.sys.OpenHow) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    free_handle(mut p)?
+    let fd = std.sys.Fs.open(path, how)?
+    let kind = file_class(path)
+    if how is .ReadNonBlockNoFollow && (kind is .Table || kind is .Blob) {
+        if p.slots.len() >= 2147483647 {
+            let _ = try std.sys.Fs.close(move fd)
+            fail std.sys.io_of(std.os.EMFILE, path)
+        }
+        let i = p.free.pop() ?? p.slots.len()
+        let slot = BackingSlot { path: path.clone(), raw: .Some(std.os.into_raw(move fd)) }
+        if i == p.slots.len() { p.slots.push(move slot) }
+        else { p.slots[i] = move slot }
+        p.resident.push(i)
+        opened(mut p)
+        return std.os.from_raw(-1 - i.to_i32())
+    }
+    opened(mut p)
+    p.writers.insert(fd.borrow().raw_fd(), kind)
+    move fd
+}
+
+priv fn real_fd(mut p: HandlePool, i: u64) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    if i >= p.slots.len() || p.slots[i].path.is_empty() { fail std.sys.io_of(std.os.EIO, "") }
+    p.clock += 1
+    p.slots[i].used = p.clock
+    if p.slots[i].raw is .Some(raw) {
+        p.slots[i].raw = .None
+        return std.os.from_raw(raw)
+    }
+    free_handle(mut p)?
+    let .Some(old) = p.slots[i].stamp else { fail std.sys.io_of(std.os.EIO, "") }
+    let fd = std.sys.Fs.open(p.slots[i].path, .ReadNonBlockNoFollow)?
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) || st.len != old.len || st.file_id().is_none() ||
+            st.file_id() != old.file_id() || st.modified != old.modified {
+            fail std.sys.io_of(std.os.EIO, p.slots[i].path)
+        }
+    }
+    opened(mut p)
+    p.stats.reopens += 1
+    p.resident.push(i)
+    move fd
+}
+
+priv fn pool_close(mut p: HandlePool, raw: i32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if raw >= 0 {
+        if p.writers.remove(raw).is_some() { p.stats.open_descriptors -= 1 }
+
+        std.sys.Fs.close(std.os.from_raw(raw))?
+        return
+    }
+    let i = (-1 - raw).to_u64()
+    let active = p.slots[i].raw
+    p.slots[i] = BackingSlot { path: "" }
+    p.free.push(i)
+    if active is .Some(id) {
+        forget_resident(mut p, i)
+        std.sys.Fs.close(std.os.from_raw(id))?
+    }
+}
+
+priv layer StorageFs(move pool: std.sync.Shared<std.sync.Mutex<HandlePool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<HandlePool, std.os.Fd>(pool) { mut p => pool_open(mut p, path, how)? }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = std.os.into_raw(move fd)
+        std.sync.Shared.with_mutex<HandlePool, ()>(pool) { mut p => pool_close(mut p, raw)? }
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        if raw >= 0 { return std.sys.Fs.stat_fd(fd)? }
+        let i = (-1 - raw).to_u64()
+        std.sync.Shared.with_mutex<HandlePool, std.sys.Stat>(pool) { mut p =>
+            let real = real_fd(mut p, i)?
+            defer { p.slots[i].raw = .Some(std.os.into_raw(move real)) }
+            let st = std.sys.Fs.stat_fd(real)?
+            p.slots[i].stamp = .Some(st)
+            st
+        }
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        if raw >= 0 { return std.sys.Fs.read_at(fd, at, len, mut into)? }
+        let i = (-1 - raw).to_u64()
+        std.sync.Shared.with_mutex<HandlePool, u64>(pool) { mut p =>
+            let real = real_fd(mut p, i)?
+            defer { p.slots[i].raw = .Some(std.os.into_raw(move real)) }
+            std.sys.Fs.read_at(real, at, len, mut into)?
+        }
+    }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        if raw >= 0 { return std.sys.Fs.mmap_ro_fd(fd)? }
+        let i = (-1 - raw).to_u64()
+        std.sync.Shared.with_mutex<HandlePool, std.ReadMap>(pool) { mut p =>
+            let real = real_fd(mut p, i)?
+            defer { p.slots[i].raw = .Some(std.os.into_raw(move real)) }
+            std.sys.Fs.mmap_ro_fd(real)?
+        }
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.write_at(fd, at, bytes)?
+        std.sync.Shared.with_mutex<HandlePool, ()>(pool) { mut p => wrote(mut p, fd, n) }
+        n
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sync.Shared.with_mutex<HandlePool, ()>(pool) { mut p => wrote(mut p, fd, bytes.len) }
+    }
+    ..
+}
