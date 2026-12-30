@@ -195,3 +195,22 @@ test "bounded HNSW refresh hides retired nodes, ranks fresh vectors and consolid
         }
     }
 }
+
+test "refresh enforces the journal budget before applying repeated keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-refresh-limits")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let index = db.search_index(SearchOptions {
+            kind: "Doc", text_field: "t", vector_field: "v", dimensions: 2,
+        })?
+        let before = index.revision()
+        db.commit(refresh_rows())?
+        db.commit(Batch { vertices: [Vertex { id: 1, kind: "Doc", props: r#"{"t":"tree","v":[1,1]}"# }] })?
+        let over: Option<SearchRefresh> = try db.refresh_search_bounded(mut index, 0, 6)
+        assert over.is_none() && index.revision() == before && index.len() == 0
+        assert db.refresh_search_bounded(mut index, 0, 7)?.touched == 6
+        check_refreshed(mut db, index)?
+    }
+}

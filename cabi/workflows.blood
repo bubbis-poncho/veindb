@@ -202,12 +202,13 @@ priv fn main_index(mut db: vein.Database, mut cache: SessionSearch, options: vei
         cache.options == .Some(options.clone()) {
         let old = cache.main[0].revision()
         if old < head && head - old <= 32 && old >= db.history_start()? {
-            let examined: u64 = 0
-            for event in db.changes(old, 32)? {
-                examined += event.batch.vertices.len() + event.deleted_ids().len()
+            // If more records changed than fit the request, a cold build
+            // can still fit after many removals. Never serve a partial result.
+            let updated = db.refresh_search_bounded(mut cache.main[0], 0, budget.max_examined) catch {
+                vein.Error.TooLarge => vein.SearchRefresh { from_revision: old, revision: old }
+                e => fail e
             }
-            if examined <= budget.max_examined {
-                let _ = db.refresh_search(mut cache.main[0])?
+            if updated.revision == head {
                 if cache.main[0].estimated_bytes() <= budget.max_bytes { return false }
                 cache.main.clear()
                 fail vein.Error.TooLarge

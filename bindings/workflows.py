@@ -211,5 +211,24 @@ if __name__ == "__main__":
                 db.vector_search(**args, max_examined=1)
             assert db.vector_search(**args, max_examined=2)["hits"][0]["id"] == 1
             assert db.vector_search(**args, max_examined=1)["cached"]
+            db.begin()
+            db.stage(vertices=[vertex(2, "", 3, [1, 1], 90)])
+            db.commit()
+            # A fresh scan needs two examinations. Only one record changed.
+            changed = db.vector_search(**args, max_examined=1)
+            assert not changed["cached"] and changed["hits"][0]["id"] == 1
+            db.begin()
+            db.stage(vertices=[vertex(1, "", 4, [0, 1], 90), vertex(2, "", 4, [1, 1], 90)])
+            db.commit()
+            with status(-12):
+                db.vector_search(**args, max_examined=1)
+            assert db.vector_search(**args, max_examined=2)["hits"][0]["id"] == 2
+            db.begin()
+            db.stage(vertices=[vertex(1, "", 5, [1, 1], 90)])
+            db.commit()
+            db.retain_from(db.head()["revision"])
+            with status(-12):
+                db.vector_search(**args, max_examined=1)
+            assert db.vector_search(**args, max_examined=2)["hits"][0]["id"] == 1
         exercise(Store(sys.argv[1], Path(work) / "notes"), Store(sys.argv[1], Path(work) / "other"))
     print("Branch search, conflict, retention, memory and five live modes passed")
