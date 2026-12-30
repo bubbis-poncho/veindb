@@ -174,5 +174,16 @@ def exercise(store, other):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
+        bulk = Store(sys.argv[1], Path(work) / "bulk")
+        bulk.create()
+        with bulk.connect(options={"descriptor_budget": 12}) as db:
+            rows = [vertex(i, "", i, [1, i], 90) for i in (1, 2)]
+            assert db.append_groups([[v] for v in rows]) == 3
+            assert db.maintain()["auto_compact_faults"] == 0
+            assert db.storage_stats()["descriptor_budget"] == 12
+            args = dict(options=dict(kind="Note", dimensions=2, vector_field="vec"),
+                        query=dict(vector=[1, 1], limit=1), policy={})
+            assert db.vector_search(**args)["hits"][0]["id"] == 1
+            assert db.vector_search(**args)["cached"]
         exercise(Store(sys.argv[1], Path(work) / "notes"), Store(sys.argv[1], Path(work) / "other"))
     print("Branch search, conflict, retention, memory and five live modes passed")

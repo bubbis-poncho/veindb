@@ -121,7 +121,7 @@ pub fn Database.project_disk(mut db: Database, path: str, label: str, dir: Direc
     } }
     let parent = std.path.parent(path) ?? "."
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
-    let raw = open_engine(path, config(), 32, false)?
+    let raw = open_engine(path, config(), 12, false)?
     errdefer raw.close_quiet()
     disk_build_vertices(db.raw, mut raw, mut header)?
     disk_build_edges(db.raw, mut raw, mut header, prefix)?

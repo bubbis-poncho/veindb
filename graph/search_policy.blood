@@ -19,7 +19,6 @@ pub struct SearchPolicy {
     pub audit_every: u64 = 64,
 }
 
-@derive(Copy)
 priv struct Calibration {
     policy: SearchPolicy = SearchPolicy {},
     limit: u64 = 0,
@@ -40,6 +39,14 @@ priv fn authoritative_cosine(mut db: Database, index: SearchIndex, id: u64, unit
     exact_cosine(vector, unit)
 }
 
+// Count all eligible scores before truncating to top-k, just like raw search.
+priv fn policy_hit(mut hits: Vec<SearchHit>, q: SearchQuery, id: u64, score: f64, mut work: SearchWork) {
+    work.cosines += 1
+    if score < q.min_cosine || (q.strict_cosine && score == q.min_cosine) { return }
+    work.qualified += 1
+    top_hit(mut hits, SearchHit { id, score, cosine: score, lexical: 0.0 }, q.limit)
+}
+
 priv fn policy_exact(mut db: Database, index: SearchIndex, q: SearchQuery, unit: Vec<f64>,
     mut work: SearchWork) -> Vec<SearchHit> needs { std.sys.Fs } fails { Error, kv.Error } {
     if index.options.storage == .Flat || index.options.storage == .Hnsw {
@@ -53,19 +60,16 @@ priv fn policy_exact(mut db: Database, index: SearchIndex, q: SearchQuery, unit:
             work.id_probes += 1
             let .Some(slot) = index.by_id.lookup(id) else { continue }
             if index.docs[slot].vector.is_none() { continue }
-            work.cosines += 1
-            exact_result(mut hits, q, id, authoritative_cosine(mut db, index, id, unit)?)
+            policy_hit(mut hits, q, id, authoritative_cosine(mut db, index, id, unit)?, mut work)
         }
     } else {
         for node in index.graph.nodes {
             work.scanned_nodes += 1
             if node.retired { continue }
             let id = index.docs[node.slot].id
-            work.cosines += 1
-            exact_result(mut hits, q, id, authoritative_cosine(mut db, index, id, unit)?)
+            policy_hit(mut hits, q, id, authoritative_cosine(mut db, index, id, unit)?, mut work)
         }
     }
-    work.qualified = hits.len()
     hits
 }
 
@@ -90,13 +94,12 @@ priv fn policy_graph(mut db: Database, index: SearchIndex, q: SearchQuery, unit:
     work.strategy = .Graph
     if !packed { return shortlist }
     work.strategy = .Reranked
+    work.qualified = 0
     let hits: Vec<SearchHit> = []
     for hit in shortlist {
         work.reranked += 1
-        work.cosines += 1
-        exact_result(mut hits, q, hit.id, authoritative_cosine(mut db, index, hit.id, unit)?)
+        policy_hit(mut hits, q, hit.id, authoritative_cosine(mut db, index, hit.id, unit)?, mut work)
     }
-    work.qualified = hits.len()
     hits
 }
 
@@ -126,7 +129,7 @@ pub fn Database.search_with_policy(mut db: Database, mut index: SearchIndex, que
         fail Error.InvalidLimit
     }
     let unit = unit_vector(query.vector)?
-    let state = index.calibration
+    let state = index.calibration.clone()
     if state.policy != policy || state.limit != query.limit ||
         state.min_cosine != query.min_cosine || state.strict != query.strict_cosine {
         let initial: u64 = match policy.mode {
@@ -175,7 +178,7 @@ pub fn Database.search_with_policy(mut db: Database, mut index: SearchIndex, que
         }
     }
     state.calls = if state.calls == std.u64.MAX { 0 } else { state.calls + 1 }
-    index.calibration = state
+    index.calibration = move state
     hits
 }
 

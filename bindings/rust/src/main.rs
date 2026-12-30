@@ -70,6 +70,7 @@ fn workflows(path: &str, root: &std::path::Path) -> Result<(), Error> {
     assert!(s.poll(token, 1)?.contains(r#""id":102,"#));
     s.unwatch(token)?;
     assert_eq!(s.poll(token, 1), Err(Error(-1)));
+    assert!(s.storage_stats()?.contains("descriptor_budget"));
     assert!(s.as_of(101, 2)?.contains("original"));
     assert_eq!(s.remember(&input("memory"))?, "4");
     assert!(s.recall(&input("recall"))?.contains("atlas"));

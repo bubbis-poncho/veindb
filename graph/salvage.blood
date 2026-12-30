@@ -153,7 +153,7 @@ pub fn Database.recover_prefix(source: str, target: str, receipt: WalReceipt, ma
     }
     // Never roll a healthy or ordinarily recoverable WAL back to a
     // stale receipt. Even this probe may write, so use a separate clone.
-    let candidate = try kv.KvDb.open(inspection)
+    let candidate = try open_engine(inspection, config(), 32, false)
     match move candidate {
         .Ok(opened) => {
             opened.close_quiet()

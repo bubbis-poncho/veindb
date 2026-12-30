@@ -62,6 +62,7 @@ int main(int argc, char **argv) {
     assert(!strcmp(request(h, VEIN_UNWATCH, token, "", ""), "true"));
     assert(vein_v2_call(h, VEIN_POLL, token, INPUT("1"), NULL, 0, NULL, 0) == VEIN_INVALID);
     assert(strstr(request(h, VEIN_CHANGES, 2, "1", ""), "corrected"));
+    assert(strstr(request(h, VEIN_STORAGE_STATS, 0, "", ""), "descriptor_budget"));
     assert(strstr(request(h, VEIN_AS_OF, 2, "101", ""), "original"));
     fixture("memory", a, sizeof a);
     assert(!strcmp(request(h, VEIN_REMEMBER, 0, a, ""), "4"));

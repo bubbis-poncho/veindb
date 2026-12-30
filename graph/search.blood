@@ -146,7 +146,7 @@ priv fn check_search_limits(query: SearchQuery) fails { Error } {
 
 /// Counts one search. ID probes and exhaustive node visits are separate
 /// from cosine evaluations, which also include approximate graph routing.
-@derive(Copy, std.Json)
+@derive(std.Json)
 pub struct SearchWork {
     pub id_probes: u64 = 0,
     pub scanned_nodes: u64 = 0,

@@ -258,7 +258,7 @@ blood --frozen run web_explorer.main -- --db "$(mktemp -d)/atlas" --port 8080
 
 | Topic | Guide |
 |---|---|
-| Binary codec (`EV03`), typed scalars & schemas | [docs/CODEC.md](docs/CODEC.md) · [docs/catalog.md](docs/catalog.md) |
+| Binary codec (`EV04`, `EV03`), typed scalars & schemas | [docs/CODEC.md](docs/CODEC.md) · [docs/catalog.md](docs/catalog.md) |
 | MVCC, savepoints & 64 optimistic concurrent txns | [docs/transaction.md](docs/transaction.md) · [docs/WRITE-V2.md](docs/WRITE-V2.md) |
 | SQL, historical SQL (`AS OF`), Cypher `MATCH` & spill | [docs/query.md](docs/query.md) · [docs/relational.md](docs/relational.md) · [docs/pattern.md](docs/pattern.md) · [docs/SPILL.md](docs/SPILL.md) |
 | Live adjacency pages, reusable walks & disk projections | [docs/WALK-V2.md](docs/WALK-V2.md) · [docs/dynamic.md](docs/dynamic.md) · [docs/DISK.md](docs/DISK.md) |
@@ -276,7 +276,7 @@ blood --frozen run web_explorer.main -- --db "$(mktemp -d)/atlas" --port 8080
 VeinDB is experimental and built on pre-alpha Blood `0.0.27`. Know the sharp edges before using it:
 
 - **Single-process store ownership:** One application owns each directory on a trusted local filesystem. No network server, replication, or clustering (by design).
-- **Pre-1.0 disk format** — New stores use `vein/3` for indexed history and branch overlays. Rebuild `vein/2` data in a fresh directory. Preserve the original store with its matching binary until you verify the new one. See [history](docs/history.md).
+- **Pre-1.0 disk format** — New stores use `vein/4` for revision-stamped primary records and indexed history. Rebuild `vein/2` and `vein/3` data in a fresh directory. Preserve the original store with its matching binary until you verify the new one. See [history](docs/history.md).
 - **No encryption at rest yet:** `xxh64` protects against accidental corruption, not adversarial tampering. See [SECURITY.md](SECURITY.md).
 - **Bounded SQL & C ABI surface:** SQL covers 1 inner equi-`JOIN`, 1 `GROUP BY` key, rank windows, and uncorrelated `IN` subqueries. `libvein.so` currently targets Linux (`pthreads` for ABI v2 sessions) and exposes CRUD, transactions, optimistic concurrency, cursors, snapshots, and [branch, hybrid, temporal, memory and subscription operations](bindings/WORKFLOWS.md).
 - **Hardware qualification:** [Fault tests](docs/FAULTS.md) cover simulated power cuts and process termination. Physical power-loss testing remains open.

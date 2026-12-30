@@ -159,6 +159,7 @@ func TestWorkflows(t *testing.T) {
 	if _, err := s.Poll(seed.Token, 1); err != Error(-1) {
 		t.Fatalf("stale watch: %v", err)
 	}
+	check(read(s.StorageStats()), "descriptor_budget")
 	check(read(s.AsOf(101, 2)), "original")
 	if string(read(s.Remember(input("memory")))) != "4" {
 		t.Fatal("wrong memory revision")

@@ -13,7 +13,7 @@ pub fn Database.copy_to(mut db: Database, path: str, budget: ScrubBudget) -> Cou
     } }
     let parent = std.path.parent(path) ?? "."
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
-    let destination = open_engine(path, config(), 32, false)?
+    let destination = open_engine(path, config(), 12, false)?
     {
         errdefer destination.close_quiet()
         let expected: u64 = 0

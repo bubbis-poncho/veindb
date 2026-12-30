@@ -17,6 +17,14 @@ type Session struct {
 	id C.uint64_t
 }
 
+func (s *Store) ConnectWith(options []byte) (*Session, error) {
+	id := C.vein_v2_open_with(ptr(s.path), size(s.path), ptr(options), size(options))
+	if err := status(id); err != nil {
+		return nil, err
+	}
+	return &Session{id: C.uint64_t(id)}, nil
+}
+
 func (s *Store) Connect() (*Session, error) {
 	id := C.vein_v2_open(ptr(s.path), size(s.path))
 	if err := status(id); err != nil {
@@ -174,6 +182,18 @@ func (s *Session) Recall(query []byte) ([]byte, error) {
 }
 func (s *Session) RetainFrom(revision uint64) ([]byte, error) {
 	return s.read(C.VEIN_RETAIN, revision, nil, nil)
+}
+func (s *Session) StorageStats() ([]byte, error) {
+	return s.read(C.VEIN_STORAGE_STATS, 0, nil, nil)
+}
+func (s *Session) Maintain() ([]byte, error) {
+	return s.read(C.VEIN_MAINTAIN, 0, nil, nil)
+}
+func (s *Session) AppendGroups(request []byte) ([]byte, error) {
+	return s.read(C.VEIN_APPEND_GROUPS, 0, request, nil)
+}
+func (s *Session) VectorSearch(request []byte) ([]byte, error) {
+	return s.read(C.VEIN_VECTOR_SEARCH, 0, request, nil)
 }
 func (s *Session) AsOf(id, revision uint64) ([]byte, error) {
 	return s.read(C.VEIN_AS_OF, revision, strconv.AppendUint(nil, id, 10), nil)

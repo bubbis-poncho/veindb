@@ -91,6 +91,7 @@ impl Store {
 }
 
 extern "C" {
+    fn vein_v2_open_with(path: *const u8, len: usize, options: *const u8, size: usize) -> i64;
     fn vein_v2_open(path: *const u8, len: usize) -> i64;
     fn vein_v2_call(
         handle: u64,
@@ -110,6 +111,15 @@ extern "C" {
 pub struct Session(u64);
 
 impl Store {
+    pub fn connect_with(&self, options: &str) -> Result<Session, Error> {
+        // SAFETY: both borrowed spans live through the synchronous open.
+        let id = unsafe {
+            vein_v2_open_with(self.0.as_ptr(), self.0.len(), options.as_ptr(), options.len())
+        };
+        checked(id)?;
+        Ok(Session(id as u64))
+    }
+
     pub fn connect(&self) -> Result<Session, Error> {
         // SAFETY: the owner copies the path before returning.
         let id = unsafe { vein_v2_open(self.0.as_ptr(), self.0.len()) };
@@ -248,6 +258,18 @@ impl Session {
     }
     pub fn retain_from(&mut self, revision: u64) -> Result<String, Error> {
         self.read(35, revision, "", "")
+    }
+    pub fn storage_stats(&mut self) -> Result<String, Error> {
+        self.read(37, 0, "", "")
+    }
+    pub fn maintain(&mut self) -> Result<String, Error> {
+        self.read(38, 0, "", "")
+    }
+    pub fn append_groups(&mut self, request: &str) -> Result<String, Error> {
+        self.read(39, 0, request, "")
+    }
+    pub fn vector_search(&mut self, request: &str) -> Result<String, Error> {
+        self.read(40, 0, request, "")
     }
     pub fn as_of(&mut self, id: u64, revision: u64) -> Result<String, Error> {
         self.read(36, revision, &id.to_string(), "")

@@ -10,6 +10,17 @@ pub extern service Bridge {
     fn reply(status: i64, data: [u8]) -> u64 = "vein_link_reply"
 }
 
+@export("vein_v2_open_with")
+pub fn session_open_with(path: [u8], options: [u8]) -> i64 needs { Bridge } {
+    if path.len() == 0 || path.len() > 4096 || options.len() == 0 || options.len() > 4096 { return -1 }
+    for byte in path { if byte == 0 { return -1 } }
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(path)
+    input.push_byte(0)
+    input.push_bytes(options)
+    Bridge.start(input, 41)
+}
+
 @export("vein_v2_open")
 pub fn session_open(path: [u8]) -> i64 needs { Bridge } {
     if path.len() > 4096 { return -1 }
@@ -168,10 +179,21 @@ priv fn dispatch(mut tx: vein.Transaction, mut state: WriterState, op: u64)
 priv fn serve() -> i64 needs { Bridge, std.sys.Fs } fails { vein.Error, kv.Error, std.sys.IoError } {
     let mode = Bridge.wait()
     if mode == 2 { return reader()? }
-    if mode != 1 { return -1 }
+    if mode != 1 && mode != 41 { return -1 }
     let path = incoming(0)
-    for byte in path { if byte == 0 { fail vein.Error.InvalidRecord } }
-    let db = vein.Database.open_mapped(text(path)?)?
+    let end = path.len()
+    let options = vein.DatabaseOptions { mapped: true }
+    for i in 0..path.len() {
+        if path[i] == 0 {
+            if mode != 41 || end != path.len() { fail vein.Error.InvalidRecord }
+            end = i
+        }
+    }
+    if mode == 41 {
+        if end == path.len() { fail vein.Error.InvalidRecord }
+        options = std.json.decode<vein.DatabaseOptions>(text(path[end + 1..])?) catch { _ => fail vein.Error.InvalidRecord }
+    }
+    let db = vein.Database.open_with(text(path[..end])?, options)?
     let tx = db.begin()
     let state = WriterState {}
     let _ = Bridge.reply(1, b"")

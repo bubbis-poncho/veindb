@@ -69,3 +69,69 @@ test "descriptor-budgeted owners evict read handles and preserve snapshots" {
         }
     }
 }
+
+test "evicted files cannot be replaced under a logical reader" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("immutable")?
+        defer tmp.close_quiet()
+        let first = tmp.join("a.sst")?
+        let second = tmp.join("b.b2b")?
+        std.sys.Fs.write(first, [1])?
+        std.sys.Fs.write(second, [2])?
+        // One usable slot, two reserved transient descriptors.
+        let pool = std.sync.Shared.new_mutex<HandlePool>(HandlePool { stats: StorageStats { descriptor_budget: 3 } })
+        defer pool.release_mutex()
+        provide { StorageFs(pool.share()) } {
+            let fd = std.sys.Fs.open(first, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.stat_fd(fd)?.len == 1
+            let other = std.sys.Fs.open(second, .ReadNonBlockNoFollow)?
+            std.sys.Fs.close(move other)?
+            std.sys.Fs.write(first, [3])?
+            let bytes = std.bytes.Bytes.new()
+            let bad: Option<u64> = try std.sys.Fs.read_at(fd, 0, 1, mut bytes)
+            assert bad.is_none() && bytes.len() == 0
+        }
+        let stats = std.sync.Shared.with_mutex<HandlePool, StorageStats>(pool) { mut p => p.stats.clone() }
+        assert stats.open_descriptors == 0 && stats.evictions == 1
+    }
+}
+
+test "descriptor exhaustion is controlled and release restores access" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("budget")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db")?
+        let refused = try {
+            let unexpected = Database.create_with(path, DatabaseOptions { descriptor_budget: 7 })?
+            unexpected.close_quiet()
+            false
+        } catch { Error.InvalidLimit => true, e => fail e }
+        assert refused
+        assert !std.sys.Fs.exists(path)?
+        let db = Database.create_with(path, DatabaseOptions { descriptor_budget: 8 })?
+        {
+            errdefer db.close_quiet()
+            let stats = db.storage_stats()
+            assert stats.open_descriptors == 2
+            let writer = tmp.join("writer")?
+            std.sys.Fs.write(writer, [0])?
+            provide { StorageFs(db.raw.pool.share()) } {
+                let fds = Vec.new_linear<std.os.Fd>()
+                defer { for fd in move fds { std.sys.Fs.close_quiet(move fd) } }
+                for _ in 0..4 { fds.push_linear(std.sys.Fs.open(writer, .ReadWriteNoFollow)?) }
+                match try std.sys.Fs.open(writer, .ReadWriteNoFollow) {
+                    .Ok(fd) => { std.sys.Fs.close_quiet(move fd); assert false }
+                    .Err(_) => ()
+                }
+            }
+            assert db.storage_stats().budget_exhaustions == 1
+            db.commit(Batch { vertices: [attachment_row(1, "saved")] })?
+            db.flush()?
+        }
+        db.close()?
+        let fresh = Database.open(path)?
+        defer fresh.close_quiet()
+        assert fresh.vertex(1)? == .Some(attachment_row(1, "saved"))
+    }
+}

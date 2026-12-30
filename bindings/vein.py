@@ -73,13 +73,19 @@ class Store:
         return self._read(self.lib.vein_v1_query_many, stmt, len(stmt), bindings, len(bindings),
                           capacity=max(512, 64 * min(4096, len(arg_sets))))
 
-    def connect(self):
+    def connect(self, *, options=None):
         """Open a persistent writer. Use as a context manager."""
         span = [c.c_char_p, c.c_size_t]
         self.lib.vein_v2_open.argtypes = span
         self.lib.vein_v2_open.restype = c.c_int64
         self.lib.vein_v2_call.argtypes = [c.c_uint64] * 3 + span * 2 + [c.c_void_p, c.c_size_t]
         self.lib.vein_v2_call.restype = c.c_int64
+        if options is not None:
+            data = _json(options)
+            self.lib.vein_v2_open_with.argtypes = span * 2
+            self.lib.vein_v2_open_with.restype = c.c_int64
+            return Session(self.lib, _check(self.lib.vein_v2_open_with(
+                self.path, len(self.path), data, len(data))))
         return Session(self.lib, _check(self.lib.vein_v2_open(self.path, len(self.path))))
 
 
@@ -172,6 +178,19 @@ class Session:
             if len(rows) < page_size:
                 break
 
+
+    def storage_stats(self):
+        return self._call(37)
+
+    def maintain(self):
+        return self._call(38)
+
+    def append_groups(self, groups):
+        return self._call(39, data=_json(groups))
+
+    def vector_search(self, *, options, query, policy, max_bytes=67108864):
+        return self._call(40, data=_json(dict(options=options, query=query,
+                                              policy=policy, max_bytes=max_bytes)))
 
     def head(self):
         return self._call(20)

@@ -4,7 +4,7 @@ All notable changes to **VeinDB** are documented here.
 
 ## Unreleased
 
-- **New store format `vein/3`** adds [indexed historical point reads](docs/history.md) and [keyed branch overlays](docs/BRANCHES.md). Rebuild `vein/2` stores in fresh directories. The extra version records increase write and storage costs.
+- **New store format `vein/4`** uses revision-stamped primary records for [indexed historical point reads](docs/history.md) and preserves [keyed branch overlays](docs/BRANCHES.md). A historical copy is written when a row is displaced. Rebuild `vein/2` and `vein/3` stores in fresh directories.
 - Added [descending scalar index fields](docs/query.md) for early termination of ordered queries, with ascending ID ties.
 - Added [reusable search caches](docs/SEARCH.md), optional persisted HNSW links, incremental posting updates, direct filtered search and [hybrid ID planning](docs/HYBRID.md).
 - Added [incremental watches](docs/WATCH.md) for ordered windows, graph neighbors and exact cosine results.

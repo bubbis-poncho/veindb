@@ -1,20 +1,29 @@
 # Native vertex records and selective reads
 
-New writes use `EV03`. Primary records and covered projection fragments
-can coexist with earlier `EV02` bytes. A record changes format when that
-record is rewritten. Read-only access never migrates a store. JSON
-envelopes remain readable for legacy primary records. Logical archives
-keep the same JSON representation and restore to the current encoding.
-An older engine that only recognizes EV02 cannot read new records.
+New primary vertices use `EV04`. Covering fragments and branch overlays
+use `EV03`. Both use the same sorted field directory. The primary
+key supplies the vertex ID for EV04, freeing eight bytes for the originating
+revision. The checksum uses that ID as the seed to detect a misplaced row.
+EV03 stores the ID directly and uses a zero seed. Earlier EV02 bytes and
+legacy primary JSON remain readable where supported by the [store
+format](history.md). Logical archives retain their JSON representation.
 
-## EV03 layout
+## EV04 and EV03 layout
 
 Lengths and offsets count bytes. Multi-byte integers use big-endian order.
 
+EV04 saves nine header bytes when the kind fits in 127 bytes, JSON
+punctuation is canonical and the compact record fits in 255 bytes before
+its checksum. Byte 12 has its high bit set and the other seven bits give
+the nonzero kind length. Bytes 13 and 14 give the name length and field
+count. The kind begins at byte 15, offsets have width one and there is no
+formatting area. The revision and key-bound checksum retain their full
+width. Larger EV04 records and all EV03 records use this layout.
+
 | Offset | Width | Meaning |
 |---|---|---|
-| 0 | 4 | ASCII `EV03` |
-| 4 | 8 | Vertex ID, checked against the lookup key |
+| 0 | 4 | ASCII `EV04` or `EV03` |
+| 4 | 8 | EV04 nonzero revision or EV03 vertex ID |
 | 12 | 2 | Kind length K |
 | 14 | 2 | Name length N |
 | 16 | 4 | Optional formatting area length G |
@@ -23,7 +32,7 @@ Lengths and offsets count bytes. Multi-byte integers use big-endian order.
 | 24 + K + N | W × F | Absolute segment offsets sorted by decoded UTF-8 key |
 | Following directory | variable | Field segments in original object order |
 | Before checksum | G | Optional formatting area |
-| Last 8 | 8 | XXH64 with seed zero over all preceding bytes |
+| Last 8 | 8 | XXH64 over all preceding bytes with the seed above |
 
 Width codes 0, 1 and 2 select 1, 2 and 4 bytes respectively. The encoder
 chooses the smallest width covering the end of the field segments. Each

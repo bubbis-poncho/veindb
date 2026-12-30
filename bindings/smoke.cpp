@@ -52,6 +52,7 @@ static void workflows(const std::string& path, const std::string& root) {
         s.poll(token, 1);
         assert(false);
     } catch (const vein::error& e) { assert(e.status == VEIN_INVALID); }
+    assert(s.storage_stats().find("descriptor_budget") != std::string::npos);
     assert(s.as_of(101, 2).find("original") != std::string::npos);
     assert(s.remember(input("memory")) == "4");
     assert(s.recall(input("recall")).find("atlas") != std::string::npos);

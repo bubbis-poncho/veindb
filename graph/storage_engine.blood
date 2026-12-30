@@ -24,7 +24,9 @@ pub fn StorageEngine.close(move engine: StorageEngine) needs { std.sys.Fs } fail
 }
 
 pub fn StorageEngine.close_quiet(move engine: StorageEngine) needs { std.sys.Fs } {
-    let _ = try engine.close()
+    let StorageEngine { db, pool } = move engine
+    defer pool.release_mutex()
+    provide { StorageFs(pool.share()) } { db.close_quiet() }
 }
 
 pub fn StorageEngine.stats(e: StorageEngine) -> kv.Stats { e.db.stats() }
@@ -139,4 +141,3 @@ pub fn StorageEngine.blob_gc(mut e: StorageEngine, min_dead_pct: u64) -> u64
     needs { std.sys.Fs } fails { kv.Error } {
     provide { StorageFs(e.pool.share()) } { e.db.blob_gc(min_dead_pct)? }
 }
-

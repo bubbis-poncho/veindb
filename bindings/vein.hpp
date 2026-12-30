@@ -87,6 +87,8 @@ class session {
         return result;
     }
 public:
+    session(std::string_view path, std::string_view options)
+        : id_(checked(vein_v2_open_with(bytes(path),path.size(),bytes(options),options.size()))) {}
     explicit session(std::string_view path) : id_(checked(vein_v2_open(bytes(path),path.size()))) {}
     session(const session&) = delete;
     session& operator=(const session&) = delete;
@@ -117,6 +119,10 @@ public:
     void cursor(std::string_view sql, std::string_view args="[]") { call(VEIN_CURSOR,0,sql,args); }
     std::string next(uint64_t count) { return read(VEIN_NEXT,count); }
     // Workflow replies are JSON. A watch token belongs to this writer.
+    std::string storage_stats() { return read(VEIN_STORAGE_STATS,0); }
+    std::string maintain() { return read(VEIN_MAINTAIN,0); }
+    std::string append_groups(std::string_view request) { return read(VEIN_APPEND_GROUPS,0,request); }
+    std::string vector_search(std::string_view request) { return read(VEIN_VECTOR_SEARCH,0,request); }
     std::string head() { return read(VEIN_HEAD,0); }
     std::string name_snapshot(std::string_view name) { return read(VEIN_NAME_SNAPSHOT,0,name); }
     std::string branch(std::string_view name, std::string_view from) {

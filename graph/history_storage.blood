@@ -15,7 +15,7 @@ priv fn append_range(db: Database, minimum_id: u64) -> bool needs { std.sys.Fs }
 // Unstamped records originate from a legacy store's first checkpoint.
 priv fn vertex_origin(data: [u8]) -> u64 fails { Error } {
     if !stamped_vertex(data) { return 1 }
-    if data.len() < 32 { fail .Corrupt }
+    if data.len() < 24 { fail .Corrupt }
     let stamp = std.bytes.load_u64_be(data, 4)
     if stamp == 0 { fail .Corrupt }
     stamp

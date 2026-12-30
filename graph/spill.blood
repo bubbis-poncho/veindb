@@ -233,7 +233,7 @@ pub fn Database.spill_each(mut db: Database, path: str, sql: str, args: [SqlValu
         let cfg = config()
         cfg.memtable_bytes = std.num.clamp<u64>(budget.max_page_bytes,65536,2097152)
         cfg.block_cache_slots = 2
-        let raw = open_engine(path, cfg, 32, false)?
+        let raw = open_engine(path, cfg, 12, false)?
         let result = {
             errdefer raw.close_quiet()
             spill_run(mut db, mut raw, spec, cancel, each)?

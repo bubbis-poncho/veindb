@@ -85,7 +85,7 @@ priv fn pool_open(mut p: HandlePool, path: str, how: std.sys.OpenHow) -> std.os.
     let kind = file_class(path)
     if how is .ReadNonBlockNoFollow && (kind is .Table || kind is .Blob) {
         if p.slots.len() >= 2147483647 {
-            let _ = try std.sys.Fs.close(move fd)
+            std.sys.Fs.close_quiet(move fd)
             fail std.sys.io_of(std.os.EMFILE, path)
         }
         let i = p.free.pop() ?? p.slots.len()
@@ -129,7 +129,6 @@ priv fn real_fd(mut p: HandlePool, i: u64) -> std.os.Fd needs { std.sys.Fs } fai
 priv fn pool_close(mut p: HandlePool, raw: i32) needs { std.sys.Fs } fails { std.sys.IoError } {
     if raw >= 0 {
         if p.writers.remove(raw).is_some() { p.stats.open_descriptors -= 1 }
-
         std.sys.Fs.close(std.os.from_raw(raw))?
         return
     }
@@ -146,6 +145,22 @@ priv fn pool_close(mut p: HandlePool, raw: i32) needs { std.sys.Fs } fails { std
 priv layer StorageFs(move pool: std.sync.Shared<std.sync.Mutex<HandlePool>>): std.sys.Fs needs { std.sys.Fs } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         std.sync.Shared.with_mutex<HandlePool, std.os.Fd>(pool) { mut p => pool_open(mut p, path, how)? }
+    }
+    // Blood's durable replacement writes via an exclusive OsPath sibling.
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<HandlePool, std.os.Fd>(pool) { mut p =>
+            free_handle(mut p)?
+            let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+            let leaf = path.file_name() ?? path.view_of()
+            let name = std.text.from_utf8_slice(leaf) ?? ""
+            let kind = if name.contains(".sst.blood-tmp-") { WriteKind.Table }
+                else if name.contains(".b2b.blood-tmp-") { WriteKind.Blob }
+                else if name.contains(".log.blood-tmp-") { WriteKind.Wal }
+                else { WriteKind.Metadata }
+            p.writers.insert(fd.borrow().raw_fd(), kind)
+            opened(mut p)
+            move fd
+        }
     }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
         let raw = std.os.into_raw(move fd)

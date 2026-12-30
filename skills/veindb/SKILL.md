@@ -42,7 +42,7 @@ blood --frozen build vein_abi --release --emit cdylib -o ./libvein.so
 4. **Choose the open mode.** Use `Database.open(path)` under tight virtual address-space limits. [Blood 0.0.27 kv](https://github.com/anomalyco/blood/blob/v0.0.27/pkg/kv/README.md) can retain up to 4 MiB of metadata per eligible table plus an index. Compare `Database.open_mapped(path)` when the process has room for file mappings.
 5. **Durable writes.** Call `db.reserve_writes(2097152)?` once before write bursts to switch Linux WAL commits to `fdatasync` on the reserved segment. Always finish with checked `db.close()?` so unused padding rotates cleanly.
 
-New stores use `vein/3`. Rebuild `vein/2` stores in fresh directories with the original data. Preserve older directories and their matching binaries until verification.
+New stores use `vein/4`. Rebuild `vein/2` and `vein/3` stores in fresh directories with the original data. Preserve older directories and their matching binaries until verification.
 
 ## Essential Blood Idioms
 

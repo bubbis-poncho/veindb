@@ -194,7 +194,7 @@ test "EV04 binds the lookup key and journal to the recorded revision" {
         let key = vertex_key(v.id)
         let .Some(data) = db.raw.get(key)? else { fail Error.Corrupt }
         assert stamped_vertex(data) && vertex_origin(data)? == 2
-        assert data.len() == encode_vertex(v)?.len()
+        assert data.len() + 9 == encode_vertex(v)?.len()
         assert (try decode_vertex(data, 2)).is_err()
         let bad = data.clone()
         bad.put_u64_be(4, 3)

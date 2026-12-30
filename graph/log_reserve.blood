@@ -10,11 +10,16 @@ pub fn Database.reserve_writes(mut db: Database, bytes: u64)
     let id = db.raw.stats().wal_id
     if db.reserved_log == id { fail Error.AlreadyExists }
     let path = db.raw.active_wal_path()
+    provide { StorageFs(db.raw.pool.share()) } { reserve_extent(path, bytes)? }
+    db.reserved_log = id
+}
+
+priv fn reserve_extent(path: str, bytes: u64) needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
     let before = std.sys.Fs.stat(path)?
     if !(before.kind is .File) || before.nlink != 1 { fail Error.Corrupt }
     let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
     {
-        errdefer { let _ = try std.sys.Fs.close(move fd) }
+        errdefer std.sys.Fs.close_quiet(move fd)
         let st = std.sys.Fs.stat_fd(fd)?
         if !(st.kind is .File) || st.nlink != 1 || st.len != before.len ||
             st.file_id() != before.file_id() || st.len < kv.internal.WAL_SEG_HEADER_LEN { fail Error.Corrupt }
@@ -32,7 +37,6 @@ pub fn Database.reserve_writes(mut db: Database, bytes: u64)
         std.sys.Fs.sync(fd, .Stable)?
     }
     std.sys.Fs.close(move fd)?
-    db.reserved_log = id
 }
 
 // On Linux Ordered maps to fdatasync, which includes any metadata needed

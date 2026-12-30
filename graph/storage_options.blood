@@ -4,11 +4,11 @@ namespace vein
 pub struct DatabaseOptions {
     pub descriptor_budget: u64 = 32,
     pub mapped: bool = false,
-    pub memtable_bytes: u64 = 2097152,
-    pub l0_trigger: u32 = kv.DEFAULT_L0_TRIGGER,
-    pub l1_max_bytes: u64 = kv.DEFAULT_L1_MAX_BYTES,
-    pub level_ratio: u64 = kv.DEFAULT_LEVEL_RATIO,
-    pub target_file_bytes: u64 = kv.DEFAULT_TARGET_FILE_BYTES,
+    pub memtable_bytes: u64 = 8388608,
+    pub l0_trigger: u32 = 32,
+    pub l1_max_bytes: u64 = 8388608,
+    pub level_ratio: u64 = 256,
+    pub target_file_bytes: u64 = 4194304,
     pub blob_threshold: u64 = kv.DEFAULT_BLOB_THRESHOLD,
     pub blob_file_max_bytes: u64 = kv.DEFAULT_BLOB_FILE_MAX,
 }
@@ -59,8 +59,6 @@ pub fn Database.storage_stats(db: Database) -> StorageStats {
     s.auto_compact_faults = raw.auto_compact_faults
     s.mem_bytes = raw.mem_bytes
     s.active_snapshots = raw.active_snapshots
-
-
     for i in 0..5 {
         s.level_counts.push(raw.level_counts[i])
         s.level_bytes.push(raw.level_bytes[i])

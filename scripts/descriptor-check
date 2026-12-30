@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Exercise the release pilot at fixed process limits, post scripts/check."""
+import os
+import resource
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def run(limit):
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < limit:
+        raise SystemExit(f"descriptor-check requires an inherited limit of {limit}, got {soft}")
+
+    def constrain():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
+
+    with tempfile.TemporaryDirectory(prefix="vein-descriptors-") as directory:
+        reserved = []
+        try:
+            for _ in range(16):
+                reserved.append(os.open(os.devnull, os.O_RDONLY))
+            print(f"limit={limit} inherited_soft={soft} inherited_hard={hard} reserved={len(reserved)}", flush=True)
+            subprocess.run(
+                [str(Path(__file__).resolve().parents[1] / "vein-pilot"), "descriptors", directory + "/store"],
+                pass_fds=reserved, preexec_fn=constrain, check=True,
+            )
+        finally:
+            for fd in reserved:
+                os.close(fd)
+
+
+if __name__ == "__main__":
+    for ceiling in (64, 128, 256, 1024):
+        run(ceiling)

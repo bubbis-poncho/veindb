@@ -55,6 +55,22 @@ priv fn workflow_json(mut db: vein.Database, mut cache: SessionSearch, op: u64, 
         let .Some(v) = db.vertex_as_of(decimal_id(name)?, arg)? else { fail kv.Error.NotFound }
         return std.json.encode(v)
     }
+    else if op == 37 { return std.json.encode(db.storage_stats()) }
+    else if op == 38 {
+        db.maintain()?
+        return std.json.encode(db.storage_stats())
+    }
+    else if op == 39 {
+        let groups = std.json.decode<Vec<Vec<vein.Vertex>>>(name) catch { _ => fail vein.Error.InvalidRecord }
+        return std.json.encode(db.append_groups(groups)?)
+    }
+    else if op == 40 {
+        let request = std.json.decode<VectorRequest>(name) catch { _ => fail vein.Error.InvalidRecord }
+        let cached = main_index(mut db, mut cache, request.options, vein.QueryBudget { max_bytes: request.max_bytes })?
+        let work = vein.SearchWork {}
+        let hits = db.search_with_policy(mut cache.main[0], request.query, request.policy, mut work)?
+        return "{\"cached\":${std.json.encode(cached)},\"hits\":${std.json.encode(hits)},\"work\":${std.json.encode(work)}}"
+    }
     else { fail vein.Error.InvalidRecord }
     std.json.encode(db.revision()?)
 }
@@ -133,15 +149,7 @@ priv fn hybrid_call(mut db: vein.Database, mut cache: SessionSearch, input: str,
         max_bytes: r.max_bytes }
     let cached = false
     let result = if r.branch.is_empty() {
-        let head = db.revision()?
-        if cache.main.is_empty() || cache.main[0].revision() != head ||
-            cache.options != .Some(r.options.clone()) || cache.budget != budget.max_bytes {
-            cache.main.clear()
-            let index = db.search_index_bounded(r.options, budget)?
-            cache.main.push(move index)
-            cache.options = .Some(r.options.clone())
-            cache.budget = budget.max_bytes
-        } else { cached = true }
+        cached = main_index(mut db, mut cache, r.options, budget)?
         db.hybrid_sql(cache.main[0], stmt, a, budget)?
     } else {
         let hits = cache.branch.stats().hits
@@ -168,4 +176,25 @@ priv fn hybrid_call(mut db: vein.Database, mut cache: SessionSearch, input: str,
     }
     out.push("]}")
     out
+}
+
+@derive(std.Json)
+priv struct VectorRequest {
+    options: vein.SearchOptions,
+    query: vein.SearchQuery,
+    policy: vein.SearchPolicy,
+    max_bytes: u64 = 67108864,
+}
+
+priv fn main_index(mut db: vein.Database, mut cache: SessionSearch, options: vein.SearchOptions, budget: vein.QueryBudget)
+    -> bool needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let head = db.revision()?
+    if !cache.main.is_empty() && cache.main[0].revision() == head &&
+        cache.options == .Some(options.clone()) && cache.budget == budget.max_bytes { return true }
+    cache.main.clear()
+    let index = db.search_index_bounded(options, budget)?
+    cache.main.push(move index)
+    cache.options = .Some(options.clone())
+    cache.budget = budget.max_bytes
+    false
 }

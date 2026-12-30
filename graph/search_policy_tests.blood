@@ -16,7 +16,7 @@ test "packed quality audit widens its beam and rejects an insufficient cap" {
         let work = SearchWork {}
         let policy = SearchPolicy { mode: .Auto, max_ef: 1 }
         assert db.search_with_policy(mut index, q, SearchPolicy {}, mut work)?[0].id == 2
-        assert work.strategy == .Exhaustive && work.cosines == 2
+        assert work.strategy == .Exhaustive && work.cosines == 2 && work.qualified == 2
         assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 2
         assert work.audited && work.recall == 0.0 && work.fallback == .Recall
         assert work.reranked == 1 && work.visited > 0
@@ -28,11 +28,11 @@ test "packed quality audit widens its beam and rejects an insufficient cap" {
         policy.mode = .HighRecall
         policy.max_ef = 2
         assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 2
-        assert work.audited && work.recall == 1.0 && work.reranked == 2
+        assert work.audited && work.recall == 1.0 && work.reranked == 2 && work.qualified == 2
         q.ids = .Some([1,1,2])
         q.min_cosine = 1.0
         assert db.search_with_policy(mut index, q, policy, mut work)?[0].id == 2
-        assert work.id_probes == 2 && work.fallback == .Filter
+        assert work.id_probes == 2 && work.fallback == .Filter && work.qualified == 1
         q.ids = .Some([])
         assert db.search_with_policy(mut index, q, policy, mut work)?.is_empty()
         q.ids = .None

@@ -41,22 +41,33 @@ lookup for plain `AS OF`, including named snapshots and branches. The query
 still evaluates the remaining predicates and charges the normal row budget.
 [Valid-time queries](BITEMPORAL.md) check every interval of the selected kind.
 
-Stores created with this layout carry the `vein/3` marker. Rebuild an older
-`vein/2` store into a new directory. Its disk layout lacks the version index.
-Within the stable journal write, each changed vertex, edge and catalog gains
-a separate version under `R`, keyed by its physical identity and the
-big-endian complement of its revision. A bounded forward seek finds the
-latest version at or before the requested revision. Empty values mark
-deletions. Edge lookups also check deletion boundaries for both endpoints,
-so recreating an ID cannot resurrect a cascaded edge.
+## Storage and upgrade
 
-This trades additional write traffic and retained data for independent
-record reads, even within a large checkpoint. Retention replaces the old
-index prefix with versions of the checkpoint's live records and preserves
-later versions. Retention derives obsolete keys during replay of the folded prefix.
-The deletes and checkpoint must fit in one write batch. Full and differential restores
-derive the index from journal entries. Both `verify()` and [scrub](SCRUB.md)
-check these entries against the journal and reject orphaned versions.
+New stores carry the `vein/4` marker. Rebuild `vein/2` and `vein/3` stores in
+a fresh directory. Keep the original data and its matching binary until
+verification and application checks succeed.
+
+The journal remains an ordered record of committed changes. Within the
+same atomic publication, a vertex stores its originating revision in an
+[EV04 header](CODEC.md). A forward edge stores a zero byte, an eight-byte
+big-endian revision and its JSON properties. Current records serve as
+their own historical witnesses. Only displacement by an edit, unlink or
+deletion moves the prior value into the `R` index. Catalog versions,
+tombstones and endpoint deletion boundaries always use `R`.
+
+A point read checks the current record first. For an older or missing row,
+one bounded forward seek under its identity finds the latest retained
+value at or before the requested revision. Keys sort by the big-endian
+complement of their revision. A historical edge additionally checks both
+endpoint deletion boundaries so reusing an ID cannot resurrect a link.
+
+Retention folds the prefix into a checkpoint. Surviving primary records
+keep their original bytes. Their effective start is the later of their
+stored revision and the history floor. Values displaced after that floor
+get a checkpoint entry in the history index. The checkpoint and deletes
+must fit in one write batch. Full and differential restores rebuild primary
+and displaced versions from the journal. Both `verify()` and [scrub](SCRUB.md)
+check the witnesses and reject missing, substituted or redundant versions.
 
 ## Incremental groups
 

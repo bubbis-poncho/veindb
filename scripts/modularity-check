@@ -30,7 +30,7 @@ MODULES = {
     "graph": ["dynamic", "dynamic_disk", "walk", "projection", "disk_projection",
               "disk_projection_build", "pattern"],
     "full_text": [],
-    "vector": ["search_refresh", "search_cache", "search_topology", "adaptive_vectors", "adaptive_vector_search"],
+    "vector": ["search_policy", "search_vectors", "search_refresh", "search_cache", "search_topology", "adaptive_vectors", "adaptive_vector_search"],
     "geospatial": ["spatial", "filter_time", "tree_refresh"],
     "history": ["history", "history_index", "branch_overlay", "branch_hybrid", "bitemporal", "branch", "history_spill", "relational_history"],
     "columnar": ["columnar", "column_numeric", "column_numeric_exec"],

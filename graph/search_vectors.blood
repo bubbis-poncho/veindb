@@ -181,13 +181,9 @@ priv fn diverse_links(g: VectorGraph, candidates: Vec<Neighbor>, limit: u64) -> 
     let links: Vec<u64> = []
     let skipped: Vec<u64> = []
     for n in candidates {
-        let distinct = true
-        for dst in links {
-            if node_similarity(g.nodes[dst], g.nodes[n.idx]) > n.score {
-                distinct = false
-                break
-            }
-        }
+        let distinct = for dst in links {
+            if node_similarity(g.nodes[dst], g.nodes[n.idx]) > n.score { break false }
+        } else { true }
         if distinct { links.push(n.idx) }
         else if skipped.len() < limit { skipped.push(n.idx) }
         if links.len() == limit { return links }
@@ -214,13 +210,9 @@ priv fn prune_links(mut g: VectorGraph, from: u64, layer: u64) {
     let discard = order[0].idx
     for i in 0..std.num.min(order.len(), 3) {
         let n = order[i]
-        let covered = false
-        for dst in g.nodes[from].links[layer] {
-            if dst != n.idx && node_similarity(g.nodes[dst], g.nodes[n.idx]) > n.score {
-                covered = true
-                break
-            }
-        }
+        let covered = for dst in g.nodes[from].links[layer] {
+            if dst != n.idx && node_similarity(g.nodes[dst], g.nodes[n.idx]) > n.score { break true }
+        } else { false }
         if covered {
             discard = n.idx
             break
@@ -263,8 +255,9 @@ priv fn append_unit(mut g: VectorGraph, mode: VectorStorage, slot: u64,
             let limit = g.options.neighbors
             node.links[layer] = diverse_links(g, candidates, limit)
             if layer == 0 && !node.links[layer].contains(index - 1) {
-                if node.links[layer].len() == g.options.base_neighbors { let _ = try node.links[layer].pop() }
-                node.links[layer].push(index - 1)
+                if node.links[layer].len() == g.options.base_neighbors {
+                    node.links[layer][g.options.base_neighbors - 1] = index - 1
+                } else { node.links[layer].push(index - 1) }
             }
         }
     }
