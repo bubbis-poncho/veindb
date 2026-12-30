@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Compare worker peaks through a successful head retention on two indexed preflights."""
+import argparse
+import json
+from pathlib import Path
+import re
+import runpy
+import sys
+
+sys.dont_write_bytecode = True
+client = runpy.run_path(str(Path(__file__).with_name('qualify')))
+
+
+def read(path):
+    client['replay'](path, quiet=True)
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    header = records[0]
+    if (header['rows'], header['seconds'], records[-1]['rounds']) != (10_000_000, 0, 1):
+        raise ValueError('expected one complete 10M preflight')
+    if not re.fullmatch('[a-f0-9]{40}', header['revision']):
+        raise ValueError('invalid revision')
+    for item in ('libvein.so', 'vein-pilot', 'package.lock'):
+        if not re.fullmatch('[a-f0-9]{64}', header['hashes'][item]):
+            raise ValueError(f'invalid {item} digest')
+    # The same worker survives handle closes and reopens during setup.
+    peak = 0
+    for i, (name, _, reply) in enumerate(client['opening'](header['rows'])):
+        data = records[3+2*i]
+        current = data['resources']
+        if not (0 < current['rss_kib'] <= current['peak_kib'] and current['peak_kib'] >= peak):
+            raise ValueError('invalid worker high water')
+        peak = current['peak_kib']
+        if name == 'retain_from' and reply > 0:
+            return header, peak, data['ns']
+    raise ValueError('missing successful retention')
+
+
+def environment(meta):
+    cpu = [line for line in meta['cpu'].splitlines() if not line.startswith('CPU(s) scaling MHz:')]
+    return (cpu, meta['fs'], meta['cgroup'], meta['kernel'], meta['nofile'],
+            meta['blood'], meta['hashes']['package.lock'])
+
+
+def compare(before, after):
+    base, old, duration = read(before)
+    candidate, new, elapsed = read(after)
+    if environment(base) != environment(candidate):
+        raise ValueError('different compiler, dependency lock, host or limits')
+    if base['revision'] == candidate['revision'] or base['hashes']['libvein.so'] == candidate['hashes']['libvein.so']:
+        raise ValueError('expected distinct revisions and libraries')
+    print(f"Baseline  {base['revision']}  {old:,} KiB  {duration / 1e9:.3f} s")
+    print(f"Candidate {candidate['revision']}  {new:,} KiB  {elapsed / 1e9:.3f} s")
+    print(f"Worker peak through checkpoint {new/old - 1:+.2%}, checkpoint duration {elapsed/duration - 1:+.2%}")
+    return new / old
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('baseline', type=Path)
+    parser.add_argument('candidate', type=Path)
+    parser.add_argument('--gate', action='store_true', help='require at least a 25%% peak reduction')
+    args = parser.parse_args()
+    if compare(args.baseline, args.candidate) > .75 and args.gate:
+        sys.exit('Checkpoint peak reduction below 25%')

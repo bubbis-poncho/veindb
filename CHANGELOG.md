@@ -4,6 +4,8 @@ All notable changes to **VeinDB** are documented here.
 
 ## Unreleased
 
+- [Head checkpoints](docs/history.md#memory-during-retention) verify and stream live vertices in order, preserving the existing journal format and atomic publication.
+- Paired benchmarks record the compiler and locked KV separately for each side. Frozen baselines keep their original compiler.
 - **Deletes in a commit.** [`db.commit_with(changes, deletes, mode)`](docs/WRITE-V2.md#deletes-in-a-commit) publishes writes and vertex deletions as one revision. Deleted rows release their names and unique keys to the rest of the batch.
 - **The key behind a duplicate.** After a commit, merge or migration fails with `Error.Duplicate`, [`db.last_clash()`](docs/catalog.md#which-key-was-taken) gives the index or name, the rejected row and the stored owner. `Error` itself is unchanged.
 - Upgraded the workspace, CI and locked `kv` to [Blood 0.0.28](docs/BLOOD-0.0.28.md). `kv` has the same content as in 0.0.27, so the compiler upgrade alone needs no store rebuild.

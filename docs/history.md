@@ -69,6 +69,29 @@ must fit in one write batch. Full and differential restores rebuild primary
 and displaced versions from the journal. Both `verify()` and [scrub](SCRUB.md)
 check the witnesses and reject missing, substituted or redundant versions.
 
+### Memory during retention
+
+At the current head, retention reads one journal event at a time. It checks
+each vertex against its stored version and stamp. Only displaced vertices
+remain in the replay map until an edit or deletion resolves them. Edges
+remain available to replay cascades. Ordered primary scans emit the final
+rows directly into the canonical checkpoint and check the counts. A
+missing or conflicting witness aborts before publication. A request for an
+older revision still requires reconstruction of that historical image.
+
+This reduces transient vertex copies. Memory still depends on the largest
+input event (which can itself be a checkpoint), displaced rows, edges,
+deletions, the encoded checkpoint and KV write buffers. The floor, version
+pruning and replacement journal event share one atomic write. The
+`vein/4` layout and archive formats are unchanged.
+
+To compare two 10M indexed preflights from the same compiler, KV lock and
+host configuration, run `scripts/checkpoint-report BASE.jsonl NEW.jsonl --gate`.
+It replays the workload and scrubbed copy, then requires at least a 25%
+reduction in worker high water through the successful checkpoint. The
+separate seed and copy processes are excluded. Compare checkpoint time
+separately. Use the runner checksums to authenticate the input files.
+
 ## Incremental groups
 
 ```blood
