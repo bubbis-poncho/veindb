@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Measure per-thread heap counter deltas on the common scale consumer."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -18,13 +17,11 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--rows', type=int, default=100000, choices=[100000, 1000000])
     args = parser.parse_args()
-    version = scale['capture']('blood', '--version')
     head = scale['capture']('git', 'rev-parse', 'HEAD')
     with args.output.open('x') as out, tempfile.TemporaryDirectory() as work:
         for rev in (base, head):
             path = Path(work) / rev
-            pilot = scale['build'](path, rev, count_allocations=True)
-            binary = hashlib.sha256(pilot.read_bytes()).hexdigest()
+            pilot, info = scale['build'](path, rev, historical=rev==base, count_allocations=True)
             for phase in ('ingest', 'reads', 'updates', 'vectors'):
                 n = 4096 if phase == 'vectors' else args.rows
                 store = path / ('vectors' if phase == 'vectors' else 'store')
@@ -34,7 +31,7 @@ def main():
                 count, size, copies = map(int, lines[-1].split()[1:])
                 if min(count, size) <= 0 or copies < 0:
                     raise RuntimeError(f'unavailable counters for {rev} {phase}')
-                row = dict(rev=rev, blood=version, binary=binary, phase=phase, n=n,
+                row = dict(**info, phase=phase, n=n,
                            heap_allocs=count, heap_bytes=size, buffer_copies=copies)
                 print(json.dumps(row), file=out, flush=True)
                 print(rev[:7], phase, count, size, copies)

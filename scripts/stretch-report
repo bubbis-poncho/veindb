@@ -19,7 +19,7 @@ def check(rows, baseline, reference):
     meta, ingest, churn, raw, *scores = rows
     rev, limit = meta['rev'], meta['limit']
     require(re.fullmatch('[a-f0-9]{40}', rev) and (rev == paired['BASE']) == baseline, 'wrong revision')
-    require(limit == (8192 if baseline else 64) and meta['blood'].startswith('blood 0.0.27 ')
+    require(limit == (8192 if baseline else 64)
             and meta['cpu'] and re.fullmatch('[a-f0-9]{64}', meta['binary']), 'wrong environment')
     paired['check_phase'](dict(ingest, rev=rev, n=1000000, limit=limit), 1000000, 'ingest', limit)
     require(ingest['logical_props_bytes'] == 27888890, 'wrong ingest fixture')
@@ -46,7 +46,13 @@ def main():
     path = parser.parse_args().receipt
     rows = [json.loads(line, object_pairs_hook=quality['unique']) for line in path.read_text().splitlines()]
     require(len(rows) == 15 and rows[-1] == dict(complete=True), 'incomplete or extra records')
-    require(rows[0]['blood'] == rows[7]['blood'], 'mixed compiler versions')
+    old, new = rows[0], rows[7]
+    if 'build_schema' in old or 'build_schema' in new or 'kv' in old or 'kv' in new:
+        require(old['build_schema'] == new['build_schema'] == 2, 'missing build')
+        paired['scale']['check_builds'](dict(new,candidate=new['rev']), (old,new), {paired['BASE']},
+                                         new['consumer_sha256'])
+    else:
+        require(old['blood'] == new['blood'] and old['blood'].startswith('blood 0.0.27 '), 'mixed compiler versions')
     with tempfile.TemporaryDirectory() as work:
         oracle = Path(work) / 'reference'
         sp.run(['c++', '-O3', '-march=native', '-std=c++17', scripts / 'cosine-reference.cpp',

@@ -10,13 +10,13 @@ Git trees into separate temporary directories, overlays the same
 The original layout only supports ascending indexes, so its catalog omits
 the descending direction on `stamp`. Queries and input data are identical.
 
-Use a full checkout containing both commits. Fetch the locked package once
-and choose a fresh output filename. The default is 100,000 rows. The
+Use a full checkout containing both commits. Prepare the [0.0.27 compiler
+and lock](#compiler-setup) and choose a fresh output filename. The default
+is 100,000 rows. The
 [scale workflow](../.forgejo/workflows/scale.yml) runs the full matrix on
 one runner, in sequence, with one disposable store at a time.
 
 ```sh
-blood pkg fetch
 scripts/scale --rows 100000 1000000 10000000 --output scale.jsonl
 scripts/scale-report scale.jsonl
 ```
@@ -97,22 +97,49 @@ binary hashes together. Use [the selective check](../scripts/selective)
 for deterministic per-change regressions. Run this longer experiment
 separately before making latency or capacity claims.
 
+## Compiler setup
+
+Use Linux with a full Git checkout, Python 3, a C++17 compiler and both
+pinned Blood releases. A workspace-aware `blood` launcher selects the
+compiler in each temporary checkout. On CI with separate verified
+archives, keep 0.0.28 on PATH and set `VEIN_BLOOD_027_DIR` to the absolute
+directory containing the verified 0.0.27 executable. Only the historical
+builds use that directory.
+
+Populate the cache once for each lock. The 0.0.27 baselines below all
+share the same lock. The two official locks reference different commits
+of KV with identical package content hashes. For the historical layout
+comparison alone, only the 0.0.27 setup in the subshell is needed.
+
+```bash
+set -euo pipefail
+blood pkg fetch
+(
+    old=$(mktemp -d)
+    trap 'rm -rf "$old"' EXIT
+    git archive b265f6bf1df0625a38c64314d28eb4ce96ea13cb | tar -xf - -C "$old"
+    cd "$old"
+    if [[ -n ${VEIN_BLOOD_027_DIR:-} ]]; then export PATH="$VEIN_BLOOD_027_DIR:$PATH"; fi
+    blood --version | grep -F 'blood 0.0.27 '
+    blood pkg fetch
+)
+scripts/benchmark-test
+```
+
+The test replays the original layout receipt and exercises the 17 gates
+on synthetic inputs, including expected failures. It does not measure
+performance or require a compiler. The measured builds use
+`blood --frozen build` in the archived workspaces. Keep their original
+`workspace.blood` and `package.lock` files intact.
+
 ## Testing the current engine
 
-> These tools require Blood 0.0.27 and build the checked-out commit with it.
-> Use a commit up to `befe7c5`. Later ones select 0.0.28, and the baseline
-> still selects 0.0.27, so a new comparison must first settle which compiler
-> each side uses.
-
-The original experiment above remains pinned to its original revisions.
-The following commands compare a committed candidate with the last
-`vein/3` workflow revision, `b265f6b`. Use a full checkout, Blood 0.0.27,
-the frozen KV package, Linux process accounting, Python 3 and a C++17
-compiler. Run each large experiment on the same runner class with an
-isolated working directory and a fresh output filename.
+The following commands compare a committed 0.0.28 candidate with the last
+`vein/3` workflow revision, `b265f6b`, built with 0.0.27. Complete
+[compiler setup](#compiler-setup) first. Run sequentially on one runner
+with fresh output filenames and Linux process accounting.
 
 ```sh
-blood pkg fetch
 blood --frozen build pilot.main --release -o ./vein-pilot
 scripts/descriptor-check
 scripts/storage-lab qualify storage.jsonl
@@ -121,6 +148,14 @@ scripts/paired pair2.jsonl --pair 2
 scripts/paired pair3.jsonl --pair 3
 scripts/paired-report storage.jsonl pair1.jsonl pair2.jsonl pair3.jsonl
 ```
+
+Treat the results as a comparison of the two complete builds. The compiler
+and engine revision both change, so the ratios cannot isolate either effect.
+The new build records identify each revision, actual compiler, KV commit and
+content hash, lock digest, consumer and entry point digests and binary digest.
+The report requires these records to match across all three runs for each
+side. The separate storage pilot must match the candidate revision, compiler
+and lock. Older receipts with a single 0.0.27 header remain replayable.
 
 The paired driver builds both revisions from Git, including a common
 consumer. Save the exact commit ID of the working checkout before

@@ -2,7 +2,6 @@
 """Pair the indexed branch setup with v0.2.0 and independently replay all six full receipts."""
 import argparse
 import json
-import os
 from pathlib import Path
 import runpy
 import statistics
@@ -13,6 +12,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 QUALIFY = runpy.run_path(str(ROOT/'scripts/qualify'))
+SCALE = runpy.run_path(str(ROOT/'scripts/scale'))
 BASE = 'befe7c5cee95396b5c4ed76f407fc323d10a6722'
 ORDER = ('release','candidate','candidate','release','release','candidate')
 
@@ -33,6 +33,7 @@ def measure(args):
                                          'package.lock','workspace.blood'],cwd=source),'dirty engine source')
             rev = sp.check_output(['git','rev-parse','HEAD'],cwd=source,text=True).strip()
             require((rev==BASE)==(role=='release'),'wrong checkout')
+            env, stack = SCALE['compiler'](source, role=='release')
             path = Path(work)/f'{i}.jsonl'
             # The common pilot only seeds the store and checks the final copy.
             # All measured branch operations run through each checkout's library.
@@ -40,10 +41,10 @@ def measure(args):
                    '--pilot',args.pilot.resolve()]
             print(i+1,role,rev,flush=True)
             try:
-                sp.run(cmd,cwd=source,check=True,env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1'))
+                sp.run(cmd,cwd=source,check=True,env=dict(env,PYTHONDONTWRITEBYTECODE='1'))
             finally:
                 if path.exists():
-                    print(json.dumps(dict(role=role,records=[json.loads(s) for s in path.read_text().splitlines()])),
+                    print(json.dumps(dict(role=role,stack=stack,records=[json.loads(s) for s in path.read_text().splitlines()])),
                           file=out,flush=True)
             path.unlink()  # The complete transcript is now in the combined receipt.
         work.rmdir()
@@ -61,6 +62,7 @@ def replay(path):
     require(len(trials)==7 and trials[-1]==dict(complete=True), 'missing trial')
     meta = environment(trials[0]['records'][0])
     n = meta['rows']
+    has_stack = 'stack' in trials[0]
     require(n in (100000,1000000) and meta['seconds']==0,'wrong fixture')
     builds = {}
     observations = []
@@ -70,7 +72,17 @@ def replay(path):
             rows = trial['records']
             h = environment(rows[0])
             require(trial['role']==role and (h['revision']==BASE)==(role=='release'), 'order mismatch')
-            require(builds.setdefault(role,h)==h and dict(h,revision=meta['revision'],hashes=meta['hashes'])==meta
+            require(('stack' in trial)==has_stack, 'inconsistent compiler records')
+            if has_stack:
+                stack = trial['stack']
+                SCALE['check_stack'](stack, role=='release')
+                require(h['blood']==stack['blood'] and h['hashes']['package.lock']==stack['lock'],
+                        'library toolchain or lock mismatch')
+            else:
+                require(h['blood']==meta['blood'] and h['blood'].startswith('blood 0.0.27 '),
+                        'missing compiler records')
+            require(builds.setdefault(role,h)==h
+                    and dict(h,blood=meta['blood'],revision=meta['revision'],hashes=meta['hashes'])==meta
                     and h['hashes']['vein-pilot']==meta['hashes']['vein-pilot']
                     and all(len(h['hashes'][k])==64 for k in ('vein-pilot','libvein.so','package.lock')),
                     'environment or binary mismatch')

@@ -9,6 +9,7 @@ import os
 import operator
 from pathlib import Path
 import platform
+import re
 import resource
 import shutil
 import subprocess as sp
@@ -24,13 +25,89 @@ def capture(*args, cwd=ROOT):
     return sp.check_output(args, cwd=cwd, text=True).strip()
 
 
-def build(path, rev, stretch=False, *, count_allocations=False, overlays=(), storage=False):
+# Pin both complete stacks. Never backport a compiler or lock into a baseline.
+BLOOD27 = "blood 0.0.27 (#b574eb11, store vintage #b6a0044a)"
+BLOOD28 = "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)"
+LOCK27 = "0d150bcc457426fa16b26878efe48260ed6f44892b47de7176e187e37db7562e"
+LOCK28 = "d88b66e0a3d8c5b753be21192e97ecc930679bfd867c5ef15dfaf3976fcd34af"
+KV27 = "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+KV28 = "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+KV_HASH = "blake3:19af690928c9f5fd1a99d405fa19a6f25bc931e00aed4f2f020a79ee0b4f1de6"
+# The optional experiments/kv-boundary workspace embeds a local URL in its lock.
+KV_EXPERIMENT = "a539ed0dfb2e30ec5adf5e2bb60e0ddfbf48f85f"
+EXPERIMENT_HASH = "blake3:2c1ebc678192aaa222ef7aaf494aebfefecb643bdde8a7c70ecbddf3a65c4af7"
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_stack(info, historical):
+    expected = (BLOOD27, LOCK27, KV27, KV_HASH) if historical else (BLOOD28, LOCK28, KV28, KV_HASH)
+    if not historical and info["kv"] == KV_EXPERIMENT:
+        if not re.fullmatch("[a-f0-9]{64}", info["lock"]) or info["lock"] in (LOCK27, LOCK28):
+            raise ValueError("invalid experimental lock")
+        expected = (BLOOD28, info["lock"], KV_EXPERIMENT, EXPERIMENT_HASH)
+    if (info["blood"], info["lock"], info["kv"], info["kv_hash"]) != expected:
+        raise ValueError(f"unexpected compiler or KV for {expected[0]}")
+
+
+def compiler(path, historical):
+    # The local launcher selects by workspace. CI has two separate verified
+    # archives and prepends the older one only to historical child processes.
+    env = os.environ.copy()
+    if historical and env.get("VEIN_BLOOD_027_DIR"):
+        env["PATH"] = str(Path(env["VEIN_BLOOD_027_DIR"]).resolve()) + os.pathsep + env["PATH"]
+    version = sp.check_output(["blood", "--version"], cwd=path, text=True, env=env).strip()
+    if re.findall(r'toolchain:\s*"([^"]+)"', (path/"workspace.blood").read_text()) != [version.split()[1]]:
+        raise ValueError(f"compiler does not match {path}/workspace.blood")
+    lock = path / "package.lock"
+    raw = lock.read_text()
+    commit, = re.findall(r'commit:\s*"([^"]+)"', raw)
+    content, = re.findall(r'hash:\s*"([^"]+)"', raw)
+    info = dict(blood=version, lock=digest(lock), kv=commit, kv_hash=content)
+    check_stack(info, historical)
+    return env, info
+
+
+def check_builds(meta, builds, historical, source):
+    """Validate both sides before replay. Old receipts had a single 0.0.27 header."""
+    if "build_schema" not in meta:
+        if not meta["blood"].startswith("blood 0.0.27 ") or any(
+                set(b) & {"blood", "kv", "kv_hash", "consumer_sha256", "entry_sha256"} for b in builds):
+            raise ValueError("missing per-build provenance")
+        return {}
+    if meta["build_schema"] != 2:
+        raise ValueError("unknown build schema")
+    if not re.fullmatch("[a-f0-9]{64}", source):
+        raise ValueError("missing scale consumer digest")
+    checked = {}
+    for build in builds:
+        rev = build["rev"]
+        if not re.fullmatch("[a-f0-9]{40}", rev) or rev in checked:
+            raise ValueError("invalid build revision")
+        check_stack(build, rev in historical)
+        if rev == meta.get("candidate") and build["blood"] != meta["blood"]:
+            raise ValueError("candidate compiler mismatch")
+        if not all(re.fullmatch("[a-f0-9]{64}", value) for value in
+                   (build["binary"], build["entry_sha256"], build["consumer_sha256"])):
+            raise ValueError("invalid build hashes")
+        if (rev != BASE or rev not in historical) and build["consumer_sha256"] != source:
+            raise ValueError("scale consumer mismatch")
+        checked[rev] = build
+    if len({b["entry_sha256"] for b in builds}) != 1:
+        raise ValueError("different benchmark entry points")
+    return checked
+
+
+def build(path, rev, stretch=False, *, historical=False, count_allocations=False, overlays=(), storage=False):
     path.mkdir()
     with tempfile.TemporaryFile() as archive:
         sp.run(["git", "archive", rev, "workspace.blood", "package.lock", "graph", "pilot",
                 "profiles", "examples", "cabi"], cwd=ROOT, stdout=archive, check=True)
         archive.seek(0)
         sp.run(["tar", "-xf", "-"], stdin=archive, cwd=path, check=True)
+    env, info = compiler(path, historical)
     for source_file in overlays:
         shutil.copyfile(ROOT / source_file, path / source_file)
     source = (ROOT / "pilot/scale.blood").read_text()
@@ -81,8 +158,11 @@ pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     """))
     binary = path / "scale"
     sp.run(["blood", "--frozen", "build", "pilot.main", "--release", "-o", str(binary)],
-           cwd=path, check=True)
-    return binary
+           cwd=path, env=env, check=True)
+    if digest(path / "package.lock") != info["lock"]:
+        raise RuntimeError("lock changed during frozen build")
+    return binary, dict(info, rev=rev, binary=digest(binary), consumer_sha256=digest(path/"pilot/scale.blood"),
+                        entry_sha256=digest(path/"pilot/main.blood"))
 
 
 def metrics(pid):
@@ -187,9 +267,6 @@ def main():
     args = parser.parse_args()
     if any(n < 100 or n > 10000000 for n in args.rows):
         parser.error("row counts must be between 100 and 10000000")
-    version = capture("blood", "--version")
-    if not version.startswith("blood 0.0.27 "):
-        parser.error("requires Blood 0.0.27")
     with args.output.open("x") as output, tempfile.TemporaryDirectory(prefix="vein-scale-") as tmp:
         def save(**fields):
             print(json.dumps(fields, sort_keys=True), file=output, flush=True)
@@ -210,14 +287,14 @@ def main():
         if soft != resource.RLIM_INFINITY and soft < target:
             resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
         save(nofile_initial=[soft, hard], nofile_effective=resource.getrlimit(resource.RLIMIT_NOFILE),
-             free_bytes=shutil.disk_usage(root).free, blood=version, platform=platform.platform(), cpu=cpu, cpus=len(os.sched_getaffinity(0)),
+             free_bytes=shutil.disk_usage(root).free, build_schema=2, blood=BLOOD27, platform=platform.platform(), cpu=cpu, cpus=len(os.sched_getaffinity(0)),
              cgroup=limits, filesystem=capture("stat", "-f", "-c", "%T", root),
              rows=args.rows, seed=7919, source_sha256=hashlib.sha256((ROOT / "pilot/scale.blood").read_bytes()).hexdigest())
         builds = {}
         revisions = ["b265f6bf1df0625a38c64314d28eb4ce96ea13cb"] if args.baseline_only else [BASE, HEAD]
         for rev in revisions:
-            binary = build(root / rev, rev)
-            save(rev=rev, binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
+            binary, info = build(root / rev, rev, historical=True)
+            save(**info, binary_sha256=info["binary"])
             builds[rev] = binary
         expected = list(top_five())
         for rev, binary in builds.items():
