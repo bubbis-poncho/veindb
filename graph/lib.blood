@@ -75,9 +75,16 @@ priv fn edge_key(edge: Edge, dir: Direction) -> std.bytes.Bytes fails { Error } 
 
 pub fn Database.vertex(mut db: Database, id: u64) -> Option<Vertex>
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    // Keep at most one small decoded record. Every publication path
+    // invalidates it before touching the WAL, including failed attempts.
+    if db.raw.recent_vertex is .Some(row) && row.id == id { return .Some(row.clone()) }
     let bytes = std.bytes.Bytes.new()
     if !db.raw.get_into(vertex_key(id), mut bytes)? { return .None }
-    .Some(decode_vertex(bytes, id)?)
+    let row = decode_vertex(bytes, id)?
+    if row.kind.len() + row.name.len() + row.props.len() <= 4096 {
+        db.raw.recent_vertex = .Some(row.clone())
+    }
+    .Some(move row)
 }
 
 priv fn decode_vertex(bytes: [u8], id: u64) -> Vertex fails { Error } {
@@ -149,4 +156,5 @@ pub fn Database.open_with(path: str, options: DatabaseOptions) -> Database
 
 pub fn Database.flush(mut db: Database) needs { std.sys.Fs } fails { kv.Error } {
     db.raw.flush()?
+    seal_initial_run(mut db.raw)?
 }

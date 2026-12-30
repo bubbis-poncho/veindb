@@ -4,6 +4,7 @@ namespace vein
 // and recovery) resolves its immutable handles through the same pool.
 pub linear struct StorageEngine {
     priv db: kv.KvDb,
+    priv recent_vertex: Option<Vertex> = .None,
     priv pool: std.sync.Shared<std.sync.Mutex<HandlePool>>,
 }
 
@@ -18,13 +19,13 @@ priv fn open_engine(path: str, cfg: kv.Config, budget: u64, mapped: bool) -> Sto
 }
 
 pub fn StorageEngine.close(move engine: StorageEngine) needs { std.sys.Fs } fails { kv.Error } {
-    let StorageEngine { db, pool } = move engine
+    let StorageEngine { db, pool, .. } = move engine
     defer pool.release_mutex()
     provide { StorageFs(pool.share()) } { db.close()? }
 }
 
 pub fn StorageEngine.close_quiet(move engine: StorageEngine) needs { std.sys.Fs } {
-    let StorageEngine { db, pool } = move engine
+    let StorageEngine { db, pool, .. } = move engine
     defer pool.release_mutex()
     provide { StorageFs(pool.share()) } { db.close_quiet() }
 }
@@ -79,11 +80,13 @@ pub fn StorageEngine.fsck(e: StorageEngine)
 
 pub fn StorageEngine.put(mut e: StorageEngine, key: [u8], val: [u8])
     needs { std.sys.Fs } fails { kv.Error } {
+    e.recent_vertex = .None
     provide { StorageFs(e.pool.share()) } { e.db.put(key, val)? }
 }
 
 pub fn StorageEngine.delete(mut e: StorageEngine, key: [u8])
     needs { std.sys.Fs } fails { kv.Error } {
+    e.recent_vertex = .None
     provide { StorageFs(e.pool.share()) } { e.db.delete(key)? }
 }
 
@@ -119,16 +122,19 @@ pub fn StorageEngine.compact(mut e: StorageEngine)
 
 pub fn StorageEngine.write_batch(mut e: StorageEngine, batch: kv.WriteBatch)
     needs { std.sys.Fs } fails { kv.Error } {
+    e.recent_vertex = .None
     provide { StorageFs(e.pool.share()) } { e.db.write_batch(batch)? }
 }
 
 pub fn StorageEngine.write_batch_with(mut e: StorageEngine, batch: kv.WriteBatch, dur: kv.Durability)
     needs { std.sys.Fs } fails { kv.Error } {
+    e.recent_vertex = .None
     provide { StorageFs(e.pool.share()) } { e.db.write_batch_with(batch, dur)? }
 }
 
 pub fn StorageEngine.write_group(mut e: StorageEngine, batches: [kv.WriteBatch], dur: kv.Durability)
     needs { std.sys.Fs } fails { kv.Error } {
+    e.recent_vertex = .None
     provide { StorageFs(e.pool.share()) } { e.db.write_group(batches, dur)? }
 }
 
@@ -140,4 +146,13 @@ pub fn StorageEngine.compact_step(mut e: StorageEngine) -> bool
 pub fn StorageEngine.blob_gc(mut e: StorageEngine, min_dead_pct: u64) -> u64
     needs { std.sys.Fs } fails { kv.Error } {
     provide { StorageFs(e.pool.share()) } { e.db.blob_gc(min_dead_pct)? }
+}
+
+// Seal a completed initial run below the levels used by hot updates.
+// KV rewrites all tables here. Never call this on an established store.
+priv fn seal_initial_run(mut e: StorageEngine) needs { std.sys.Fs } fails { kv.Error } {
+    let stats = e.db.stats()
+    if stats.level_counts[0] < 8 || stats.level_bytes[0] > 268435456 || stats.active_snapshots != 0 { return }
+    for i in 1..5 { if stats.level_counts[i] != 0 { return } }
+    provide { StorageFs(e.pool.share()) } { e.db.compact_to_level(2)? }
 }
