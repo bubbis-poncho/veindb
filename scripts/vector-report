@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Replay both decision gates before publishing a paired vector summary."""
+import json
+from pathlib import Path
+import subprocess as sp
+from statistics import median
+import sys
+
+root=Path(sys.argv[1]) if len(sys.argv)==2 else Path('evidence/wave-21-23')
+if len(sys.argv)>2:
+    raise SystemExit('usage: scripts/vector-report [directory]')
+
+
+def read(name,command):
+    file=root/name
+    sp.run([command,'--replay',file],stdout=sys.stderr,check=True)
+    return [json.loads(line) for line in file.read_text().splitlines()]
+
+
+h,*rows=read('vectors.jsonl','scripts/vector-bench')
+c,*exact=read('certified.jsonl','scripts/certified-check')
+if (h['revision'],h['cpu'],h['compiler'],h['lock'])!=(c['rev'],c['cpu'],c['compiler'],c['lock']):
+    raise SystemExit('mixed revisions or machines')
+print('# Production vector qualification')
+print(f"""
+Measured [{h['revision'][:7]}](https://github.com/bubbis-poncho/veindb/commit/{h['revision']}) on {h['cpu']}, {h['visible']} logical CPUs visible, {h['host']}. Reported CPU 0 level-three cache size was {h['llc']}. Both binaries used {h['compiler']}. See [the protocol](../../docs/WAVES-21-23.md) for case selection, fixture sources, test conditions and limitations.
+
+## Warm retrieval
+
+Times are pooled medians in milliseconds per group. Each speedup is the median of 24 same-round time ratios. FP compares the current flat policy with a flat batch. FS compares one-query flat groups with the same batch. PB compares bounded packed with a packed batch. PS compares one-query packed groups with the same batch. Values above one favor batching. The scalar controls have their inputs prepared before the timer. Read counts are original database gets for current bounded, one-query packed and grouped packed respectively.
+
+| Case | n × d | Queries | k | Flat | Flat batch | Bounded | Single packed | Packed batch | FP | FS | PB | PS | Gets |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|""")
+groups={}
+for r in rows:
+    groups.setdefault(r['name'],[]).append(r)
+for name,runs in groups.items():
+    shape,n,d,b,k=h['work'][name]
+    def series(i):
+        return [v for r in runs for v in r['trial']['rows'][i]['ns']]
+    times=[f'{median(series(i))/1e6:.3f}' for i in (3,4,0,1,2)]
+    ratios=[f'{median(a/b for a,b in zip(series(i),series(j),strict=True)):.2f}×'
+            for i,j in [(3,4),(5,4),(0,2),(1,2)]]
+    reads=' / '.join(str(r['reads']) for r in runs[0]['trial']['rows'][:3])
+    print('|',name,'|',n,'×',d,'|',b,'|',k,'|',' | '.join(times+ratios+[reads]),'|')
+print("""
+## First use and refresh
+
+Times are medians in milliseconds across the three processes. First delivery estimates add ingestion, reopen, build of the selected projection, first group on that projection and reference answer encoding within each process, then take the median. Flat is built and searched first in a shared process, with OS caches intact. Refresh includes the query group after a committed replacement. Rebuild uses a new flat projection with repeated flat policy calls. Whole trial measures elapsed wall time across launch, both indexes, every query and control, replacement commit, comparisons, rebuild, close and JSON output. It excludes generating fixture files and deleting temporary stores.
+
+| Case | Ingest | Open | Flat build | Packed build | Flat delivery | Packed delivery | Flat refresh | Packed refresh | Rebuild | Whole trial |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|""")
+for name,runs in groups.items():
+    def ms(*fields):
+        return median(sum(r['trial'][k] for k in fields) for r in runs)/1e6
+    vals=[ms('ingest_ns'),ms('open_ns'),ms('flat_build'),ms('packed_build')]
+    vals.extend(ms('ingest_ns','open_ns',kind+'_build','first_'+kind,'output_ns') for kind in ('flat','packed'))
+    vals.extend(ms(k) for k in ('flat_refresh','packed_refresh','rebuild_ns'))
+    vals.append(median(r['wall_ns'] for r in runs)/1e6)
+    print('|',name,'|',' | '.join(f'{v:.3f}' for v in vals),'|')
+print("""
+## Capacity
+
+The first two columns are estimated retained bytes. Scratch is the packed batch's peak logical byte reservation. Pending is the maximum observed unresolved pair count. Ambiguous counts intervals requiring threshold verification. The two fixed capacities use the same total byte budget. Times are median group milliseconds. RSS is the largest process high-water mark including trial data, both projections and the later fresh rebuild.
+
+| Case | Flat bytes | Packed bytes | Scratch | Pending | Target | Ambiguous | 512 ms | 2,048 ms | RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|""")
+for name,runs in groups.items():
+    t=runs[0]['trial']
+    a=t['rows'][2]
+    caps=[median(v for r in runs for v in r['trial']['rows'][i]['ns'])/1e6 for i in (6,7)]
+    vals=[t['flat_bytes'],t['packed_bytes'],a['peak'],a['pending'],a['target'],a['ambiguous'],
+          *[f'{v:.3f}' for v in caps],max(r['rss_kib'] for r in runs)]
+    print('|',name,'|',' | '.join(map(str,vals)),'|')
+print("""
+## Mathematical cosine
+
+Each eligible candidate is evaluated exactly. Times are per query, pooled across three processes including all threshold and filter variations within each case. Each answer was independently checked for ordered IDs and pre-limit membership. Peak is the largest logical reservation.
+
+| Fixture | Storage | Answers | Candidates | Median µs | Peak bytes |
+|---|---|---:|---:|---:|---:|""")
+categories={}
+for r in exact:
+    categories.setdefault((r['name'],r['mode']),[]).extend(r['trials'])
+for (name,mode),trials in categories.items():
+    peak=max(v['result']['peak_bytes'] for v in trials)
+    count=sum(v['result']['refined'] for v in trials)
+    ns=median(v['ns'] for v in trials)
+    print('|',name,'|',mode,'|',len(trials),'|',count,'|',f'{ns/1000:.2f}','|',peak,'|')

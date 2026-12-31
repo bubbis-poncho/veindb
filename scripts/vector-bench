@@ -16,6 +16,7 @@ import struct
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path("experiments/batched-vectors").resolve()))
@@ -144,11 +145,13 @@ def run(stream, archive):
                     cfg=dict(shape=shape,n=n,dims=d,width=b,k=k,seed=SEED,rotation=rep*3,
                              path=str(Path(temp)/'db'),file=source)
                     print('trial',rep,name,flush=True)
+                    start=time.perf_counter_ns()
                     lines=sp.check_output([root/'rss',exe,'vector-batch',json.dumps(cfg)],text=True).splitlines()
+                    wall_ns=time.perf_counter_ns()-start
                     require(len(lines)==2,'pilot output')
                     trial=json.loads(lines[0])
                     validate(name,trial)
-                    save(dict(name=name,rep=rep,rss_kib=int(lines[1]),trial=trial))
+                    save(dict(name=name,rep=rep,rss_kib=int(lines[1]),wall_ns=wall_ns,trial=trial))
 
 
 FIXTURES = {'code':'47b495a214130124fd93b088df16f2f67724e52ec1469493a7a911cbb6cb2ec4',
@@ -187,12 +190,18 @@ def validate(name,t):
         require(order==sorted(order),'tie order')
         if shape=='identical':
             require(ids==set(range(1,k+1)), 'duplicate-vector tie')
+    winners=sum(map(len,t['truth']))
+    distinct=len({hit['id'] for hits in t['truth'] for hit in hits})
     for i,r in enumerate(rows):
         require(len(r['ns'])==8 and all(number(ns) and ns>0 for ns in r['ns']),'timing series')
         require(r['qualified']==counts,'mode counts')
         require(all(number(r[f]) for f in ('reads','logical','ambiguous','pending','peak','target')),'work')
         require(r['reads']<=r['logical']<=eligible*b and r['ambiguous']<=r['logical'],'reads')
-        if i in (0,1):
+        if i in (0,1,2,6,7):
+            require(r['reads']>=distinct and r['logical']>=winners,'missing winning reads')
+            if i!=0 and r['logical']:
+                require(r['pending']>0,'missing verification')
+        if i in (0,1) or b==1 or shape=='disjoint':
             require(r['logical']==r['reads'],'scalar reads')
         if i in (3,4,5):
             require(r['logical']==r['target']==r['pending']==0,'flat work')
@@ -224,6 +233,8 @@ def summarize(file):
         require((obs['rep'],obs['name'])==(rep,name) and number(obs['rss_kib']) and obs['rss_kib']>0,'schedule or RSS')
         t=obs['trial']
         validate(name,t)
+        timed=sum(t[v] for v in TIMES)+sum(sum(r['ns']) for r in t['rows'])
+        require(number(obs['wall_ns']) and obs['wall_ns']>=timed,'pilot wall time')
         if cases[name]:
             prev=cases[name][0]['trial']
             require(all(t[f]==prev[f] for f in ('truth','flat_bytes','packed_bytes')),'unstable result')
@@ -243,6 +254,8 @@ def summarize(file):
         print(name,'|',*(f'{median(series(i))/1e6:.3f}' for i in range(len(MODES))),
               '|',*(r['reads'] for r in rows[:3]),'|',*(f'{v:.2f}' for v in speed),
               '|',max(run['rss_kib'] for run in runs))
+        print('  flat single groups / flat batch',round(ratio(5,4),2),
+              'whole trial wall ms',round(median(r['wall_ns'] for r in runs)/1e6,2))
         if name in TARGETS:
             for v,limit,mode in zip(speed,(1.5,2.,1.25),('flat','vs-bounded','vs-strong-scalar')):
                 if v<limit:
@@ -259,7 +272,7 @@ def self_test():
         cap=2048 if i==7 else 512 if i in (1,2,6) else 0
         reads=0 if i in (3,4,5) else 4096 if i in (0,1) else 256
         rows.append(dict(mode=i,reads=reads,logical=4096 if reads else 0,ns=[1]*8,ambiguous=0,
-                         peak=128,pending=0,target=cap,qualified=[256]*16))
+                         peak=128,pending=1 if cap else 0,target=cap,qualified=[256]*16))
     good=dict(rows=rows,packed_bytes=182528,flat_bytes=868608,
               truth=[[dict(id=j+1,score=1.,cosine=1.,lexical=0.) for j in range(5)] for _ in range(16)],
               **dict.fromkeys(TIMES,1))
@@ -281,7 +294,25 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError(field)
-    print('vector-bench controls and 13 adverse receipts passed')
+    # A non-tied group still has to read every winning ID and to compute
+    # every winning score. Exercise independent cap and grouped invariants.
+    varied=copy.deepcopy(good)
+    varied.update(packed_bytes=728632,flat_bytes=3470272)
+    for i,r in enumerate(varied['rows']):
+        r.update(qualified=[1023]*16)
+        if i in (0,1,2,6,7):
+            r.update(reads=80 if i in (0,1) else 5,logical=80)
+    validate('code16',varied)
+    for reads,logical,pending in [(0,0,0),(5,79,1),(4,80,1),(5,80,0)]:
+        bad=copy.deepcopy(varied)
+        for i in (2,6):
+            bad['rows'][i].update(reads=reads,logical=logical,pending=pending)
+        try:
+            validate('code16',bad)
+        except ValueError:
+            continue
+        raise AssertionError('missing winning reads')
+    print('vector-bench controls and 17 adverse receipts passed')
 
 
 if __name__=='__main__':
