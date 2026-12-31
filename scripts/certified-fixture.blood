@@ -41,7 +41,7 @@ priv struct CosineRun {
 }
 
 priv fn check_sources(mut db: vein.Database, group: CosineGroup)
-    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error } {
     let start: u64 = 0
     while start < group.rows.len() {
         let batch = vein.Batch {}
@@ -64,7 +64,10 @@ priv fn check_sources(mut db: vein.Database, group: CosineGroup)
         let .Vector(x) = vein.typed_value(raw,.Vector)? else { fail Failure.WrongResult }
         if x.len() != group.rows[i].coords.len() { fail Failure.WrongResult }
         for j in 0..x.len() {
-            if x[j].to_bits() != group.rows[i].coords[j] { fail Failure.WrongResult }
+            if x[j].to_bits() != group.rows[i].coords[j] {
+                std.sys.Stdio.eprintln("wrong decoded bits in ${group.name} row $i component $j")
+                fail Failure.WrongResult
+            }
         }
     }
 }
@@ -118,10 +121,12 @@ pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         if !args.is_empty() && args[0] == "storage-trace" { storage_trace(args)?; return }
+        if args.len() == 2 && args[0] == "vector-batch" { vector_batch(args[1])?; return }
         if args.len() != 2 { fail Failure.Usage }
-        let bytes = std.sys.Fs.read(args[0])?
-        let groups = std.json.decode<Vec<CosineGroup>>(bytes) catch { _ => fail Failure.Usage }
+        let text = std.sys.Fs.read_text(args[0]) catch { _ => fail Failure.Usage }
+        let groups = std.json.decode<Vec<CosineGroup>>(text) catch { _ => fail Failure.Usage }
         for group in groups {
+            std.sys.Stdio.eprintln("certified ${group.name} ${group.queries.len()} queries")
             let db = vein.Database.create("${args[1]}/${group.name}")?
             {
                 errdefer db.close_quiet()
