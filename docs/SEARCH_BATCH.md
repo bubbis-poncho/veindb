@@ -109,7 +109,9 @@ reaches 256 and the larger pending reservation fits. Otherwise it selects
 512. A lower target can cause earlier verification and more gets. A
 larger target can consume space without improving pruning. Selection
 takes place before encountering any source record. A required record
-can still exceed the remaining bytes and fail the whole call.
+can still exceed the remaining bytes and fail the whole call. If the
+automatic choice was 2,048 and the byte limit is tight, an explicit 512
+target can leave more space for the source. It may also cause more reads.
 
 The [reservation code](../graph/search_batch.blood) checks products and
 sums before allocating query state. Let d be the configured dimension,

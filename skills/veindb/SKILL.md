@@ -164,6 +164,13 @@ advances aligned Blood group subscriptions atomically. For packed vector
 search, [.BoundedExact](../../docs/PACKED_BOUNDS.md) can avoid fetching
 originals for proven losers. The default stays exhaustive.
 
+On main, [search_batch](../../docs/SEARCH_BATCH.md) accepts 1–32 vector-only
+queries on one current projection with a shared work budget. Use
+`cached_search_batch` for a declared projection. Both preserve the existing
+binary64 ordering and counts. Use [certified_cosine](../../docs/CERTIFIED_COSINE.md)
+for mathematical ordering and threshold decisions over the original
+decoded coordinates. That separate Blood call returns IDs and counts.
+
 On main, bind both endpoint IDs in a [two-hop count](../../docs/PAIR.md)
 to limit work to those neighborhoods. Use `db.pattern_projected` with a
 current projection on the same handle. Use `watch_trails` for a count that

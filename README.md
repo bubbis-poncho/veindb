@@ -28,6 +28,13 @@ against the same snapshot. You can also branch the store, try an edit, and inspe
 
 ## The Receipts
 
+**Exact vector retrieval on main.** Submit up to 32 vector queries in
+one [native batch](docs/SEARCH_BATCH.md) and get an ordered answer and
+pre-limit match count for each. For applications where rounding can
+change a hard cutoff, [certified cosine](docs/CERTIFIED_COSINE.md)
+compares the original decoded coordinates and returns ordered IDs.
+See the [qualification plan and results](docs/WAVES-21-23.md).
+
 **On main, after 0.5.0.** Ask for [join counts](docs/COUNT_JOIN.md)
 or [two-hop trail counts](docs/TRAIL_COUNTS.md) without building the
 matching pairs. Follow either count through changes, [poll grouped readers
@@ -304,6 +311,7 @@ blood --frozen run web_explorer.main -- --db "$(mktemp -d)/atlas" --port 8080
 | MVCC, savepoints & 64 optimistic concurrent txns | [docs/transaction.md](docs/transaction.md) · [docs/WRITE-V2.md](docs/WRITE-V2.md) |
 | SQL, historical SQL (`AS OF`), Cypher `MATCH` & spill | [docs/query.md](docs/query.md) · [docs/relational.md](docs/relational.md) · [docs/pattern.md](docs/pattern.md) · [docs/SPILL.md](docs/SPILL.md) |
 | Shared neighbors, incremental counts and sparse projection builds on main | [Two-endpoint queries](docs/PAIR.md) · [Waves 15–17 evaluation](docs/WAVES-15-17.md) |
+| Exact vector retrieval on main | [Batch requests](docs/SEARCH_BATCH.md) · [Certified cosine](docs/CERTIFIED_COSINE.md) · [Waves 21–23](docs/WAVES-21-23.md) |
 | Join and graph execution on main | [Grouped counts](docs/GROUP_COUNTS.md) · [Four-hop rows](docs/BRIDGE.md) · [Distinct cycles](docs/CYCLE.md) · [Plan observations](docs/QUERY_OBSERVATIONS.md) · [Waves 18–20](docs/WAVES-18-20.md) |
 | Live adjacency pages, reusable walks & disk projections | [docs/WALK-V2.md](docs/WALK-V2.md) · [docs/dynamic.md](docs/dynamic.md) · [docs/DISK.md](docs/DISK.md) |
 | Optional Blood lexical search, phrases, filters and excerpts | [docs/LEXICAL.md](docs/LEXICAL.md) · [Standalone examples](lexical/DEMO.md) · [Assessment](docs/WAVE-10.md) |

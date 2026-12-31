@@ -56,6 +56,16 @@ The initial beam is at least the requested limit and at most `max_ef` (1–65,53
 
 `SearchWork` exposes the delivered `strategy`, `fallback` reason, final `effective_ef` including retired slots, expanded nodes (`visited`), `candidates`, `reranked`, `expansions` and `cosines`. Work includes retries and audits. Check `source_reads` for the number of original vectors fetched. In bounded exact scoring, `bounded` counts packed intervals evaluated and `pruned` counts lookups avoided. Read `recall` only when `audited` is true. It measures the final approximate shortlist before any exact fallback.
 
+## Choosing an exact vector operation
+
+| Need | Blood operation | Guarantee |
+|---|---|---|
+| One conventional search | `db.search_with_policy` with `.Exact` | Exhaustive binary64 scores |
+| Up to 32 requests on one current projection | [`db.search_batch`](SEARCH_BATCH.md) or `db.cached_search_batch` | Same ordered scores and threshold counts as the exhaustive policy for each input |
+| A decision at a sensitive threshold or a mathematical tie | [`db.certified_cosine`](CERTIFIED_COSINE.md) | Exact order and count on decoded binary64 coordinates, returning IDs without rounded scores |
+
+The last two are explicit native operations on main. They work with all four vector storage modes. Supply vector-only queries with `ef = 0`. The two guarantees can produce different IDs near a rounding boundary. Existing SQL, client bindings and approximate search retain their behavior. The [retrieval pilot](WAVES-21-23.md) compares alternatives on disposable stores.
+
 ## Reusing a declared search index
 
 Create a cache once per named [search projection](INDEX_STORAGE.md) and storage mode. Pass it by mutable reference across requests. The [Web Explorer](../examples/web-explorer/main.blood) keeps its cache for the lifetime of the server.
