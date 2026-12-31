@@ -313,6 +313,7 @@ blood --frozen run web_explorer.main -- --db "$(mktemp -d)/atlas" --port 8080
 | Shared neighbors, incremental counts and sparse projection builds on main | [Two-endpoint queries](docs/PAIR.md) · [Waves 15–17 evaluation](docs/WAVES-15-17.md) |
 | Exact vector retrieval on main | [Batch requests](docs/SEARCH_BATCH.md) · [Certified cosine](docs/CERTIFIED_COSINE.md) · [Waves 21–23](docs/WAVES-21-23.md) |
 | Join and graph execution on main | [Grouped counts](docs/GROUP_COUNTS.md) · [Four-hop rows](docs/BRIDGE.md) · [Distinct cycles](docs/CYCLE.md) · [Plan observations](docs/QUERY_OBSERVATIONS.md) · [Waves 18–20](docs/WAVES-18-20.md) |
+| Packed distinct pairs and source/test discovery on main | [Opt-in plan](docs/CYCLE.md#packed-execution) · [Three conditions](docs/JOIN-SIX.md) · [Waves 24–26](docs/WAVES-24-26.md) |
 | Live adjacency pages, reusable walks & disk projections | [docs/WALK-V2.md](docs/WALK-V2.md) · [docs/dynamic.md](docs/dynamic.md) · [docs/DISK.md](docs/DISK.md) |
 | Optional Blood lexical search, phrases, filters and excerpts | [docs/LEXICAL.md](docs/LEXICAL.md) · [Standalone examples](lexical/DEMO.md) · [Assessment](docs/WAVE-10.md) |
 | BM25 postings, HNSW/adaptive vectors, R-tree & Hybrid SQL | [docs/POSTINGS.md](docs/POSTINGS.md) · [docs/SEARCH.md](docs/SEARCH.md) · [docs/FILTERS.md](docs/FILTERS.md) · [docs/HYBRID.md](docs/HYBRID.md) |

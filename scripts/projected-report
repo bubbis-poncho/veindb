@@ -111,9 +111,10 @@ regression above 5% corresponds to a final column greater than 1.05. That
 column divides the two pooled medians. Fixed words uses the fastest static
 packed variant across all repeats of the case.
 """)
-    table(["Case","Auto / Packed","Fixed words / Binary","Binary time / Packed time"])
+    table(["Case","Auto / Packed","Fixed words / Binary","Fixed words p95","Binary p95","Binary time / Packed time"])
     for name,s in data.items():
-        line(name,paired_three(s,0,6),paired_three(s,winner(s,range(7,11)),12),
+        fixed=winner(s,range(7,11))
+        line(name,paired_three(s,0,6),paired_three(s,fixed,12),latency(s,fixed),latency(s,12),
              f"{median(t[12] for t in s)/median(t[6] for t in s):.3f}")
     print("""
 ## Four-edge resources
@@ -140,14 +141,25 @@ separately. The ratio compares the best packed composition to the best fixed
 fused order. The [consumer guide](../../docs/JOIN-SIX.md) explains the modes.
 """)
     plans=other["plans"]
-    table(["Case","First two","All three","Fixed","Auto","Packed","Fused","Short","Packed / fused","Packed p95","Fused p95","Packed peak B","Fused peak B"])
-    for name,s in series(six,True).items():
+    table(["Case","First two (01)","All three","Fixed","Auto","Packed","Fused","Short","Packed / fused","Packed p95","Fused p95","Packed peak B","Fused peak B"])
+    six_data=series(six,True)
+    for name,s in six_data.items():
         rec=next(r for r in six if r["name"]==name)
         ids=[winner(s,range(i,j)) for i,j in [(0,6),(6,9),(9,12),(12,15)]]
         a,b=ids[2:]
         peaks={r['slot']:r['peak'] for r in rec['rows']}
         line(name,rec['first_two'],rec['answers'],*(plans[i]+" "+absolute(s,i) for i in ids),
              absolute(s,15),f"{paired(s,a,b):.3f}",latency(s,a),latency(s,b),peaks[a],peaks[b])
+    print("""
+## Six-edge repeats
+
+The same two plans selected by pooled median above compete in each store.
+Wins count rounds where the fused plan finished sooner than composition.
+""")
+    table(["Case","Packed / fused by store","Fused wins of 48"])
+    for name,s in six_data.items():
+        a,b=winner(s,range(9,12)),winner(s,range(12,15))
+        line(name,paired_three(s,a,b),sum(t[b]<t[a] for t in s))
 
 
 if __name__=="__main__":
