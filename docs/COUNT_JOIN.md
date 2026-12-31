@@ -25,6 +25,13 @@ and a single frequency entry. The count is checked against the unsigned
 `stats.returned` is one. The examined counter and left plan still describe
 the source access paths. Historical queries read both sides from one view.
 
+A source record that passes its filters must have a scalar, NULL or missing
+join key. Validation happens during projection, even if a key has no partner.
+For example, scanning an array-valued key on the right fails with
+`InvalidRecord`. Live indexed probes only validate the selected records and
+can skip the right side entirely when the left input has no non-NULL keys.
+The watch seed examines both kinds, including unmatched records.
+
 The shortcut accepts one equality join over distinct kinds and a single
 `COUNT(*)` term with an optional alias and bound source filters. Membership,
 GROUP BY, ORDER BY, finite LIMIT and additional terms use the general

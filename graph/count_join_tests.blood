@@ -151,11 +151,11 @@ test "count watch fails atomically on work, bytes, rows, malformed inputs and st
 
 test "watch rejects unsupported statements and checked products reject overflow" {
     let wide = CountJoinBucket { left: std.u64.MAX, right: 2 }
-    assert (try wide.product()).is_err()
+    assert (try count_join_product(wide)).is_err()
     let pending = CountJoinState {}
     pending.buckets.insert("large", CountJoinBucket { left: std.u64.MAX, right: 1 })
     pending.buckets.insert("small", CountJoinBucket { left: 1, right: 1 })
-    assert (try pending.repair(CountJoinState {}, Set.new(), QueryBudget {})).is_err()
+    assert (try count_join_repair(mut pending, CountJoinState {}, Set.new(), QueryBudget {})).is_err()
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("count-watch")?
         defer tmp.close_quiet()
@@ -172,5 +172,40 @@ test "watch rejects unsupported statements and checked products reject overflow"
             let refused: Option<CountJoinWatch> = try db.watch_count_join(stmt, QueryBudget {})
             assert refused.is_none()
         }
+    }
+}
+
+test "scalar counts validate a nonscalar unmatched right key on source projection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("count-invalid")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            count_join_vertex(0, "A", "1"), count_join_vertex(1, "B", "1"),
+            count_join_vertex(2, "B", "[]", false),
+        ] })?
+        let stmt = count_join_stmt()?
+        let invalid = false
+        let _ = db.select(stmt, QueryBudget {}) catch {
+            Error.InvalidRecord => {
+                invalid = true
+                QueryResult { columns: [], rows: [], stats: QueryStats { plan: .Scan } }
+            }
+            _ => ?
+        }
+        assert invalid
+        let rev = db.revision()?
+        let history = db.as_of(rev)?
+        assert (try history.select(stmt, QueryBudget {})).is_err()
+        let refused: Option<CountJoinWatch> = try db.watch_count_join(stmt, QueryBudget {})
+        assert refused.is_none()
+        let filtered = Select.prepare("SELECT COUNT(*) FROM A JOIN B ON A.k=B.k WHERE B.active=true")?
+        assert db.select(filtered, QueryBudget {})?.rows == [[.UInt(1)]]
+        assert db.watch_count_join(filtered, QueryBudget {})?.count() == 1
+        db.remove(0, .Restrict)?
+        assert db.select(stmt, QueryBudget {})?.rows == [[.UInt(0)]]
+        let empty_refused: Option<CountJoinWatch> = try db.watch_count_join(stmt, QueryBudget {})
+        assert empty_refused.is_none()
     }
 }
