@@ -34,7 +34,7 @@ priv fn packed_change_mask(mut edit: Batch, label: str, prior: u64, now: u64) {
             let old = packed_label_edge(prior,src,dst)
             let new = packed_label_edge(now,src,dst)
             if old && !new { edit.unlinks.push(e) }
-            if !old && new { edit.edges.push(e) }
+            else if !old && new { edit.edges.push(e) }
         }
     }
 }

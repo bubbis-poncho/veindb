@@ -10,5 +10,7 @@ scripts/graph-bench-test
 scripts/instance-bench-test
 scripts/certified-check --self-test
 scripts/vector-bench --self-test
+scripts/join-bench --self-test
+scripts/join-six --self-test
 blood --frozen build pilot.main --release -o ./vein-pilot
 scripts/smoke ./vein-pilot
