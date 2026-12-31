@@ -108,27 +108,42 @@ priv fn first_difference(p: DynamicProjection, src: u64, row: Adjacent) -> Optio
     next_packed(mut c, p, row)
 }
 
-priv fn read_adjacency(db: Database, p: DynamicProjection, id: u64, version: u64, cap: u64) -> Adjacent
-    needs { std.sys.Fs } fails { Error, kv.Error } {
+priv fn read_adjacency(db: Database, p: DynamicProjection, id: u64, version: u64, cap: u64,
+    poll: bool, mut progress: QueryStats, cancel: (QueryStats) -> bool) -> Adjacent
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     let key = relation(p.label, p.dir)?
     key.push_u64_be(id)
     let size = key.len()
     let row = Adjacent { version }
     let last: u64 = 0
     let bad = false
+    let stopped = false
+    let exceeded = false
     let _ = db.raw.scan_prefix_each_while(key, { k, _ =>
-        if k.len() != size + 8 { bad = true }
-        else {
-            let target = std.bytes.load_u64_be(k, size)
-            if !row.bytes.is_empty() && target <= last { bad = true }
+        if poll {
+            if progress.examined == std.u64.MAX { exceeded = true }
             else {
-                append_gap(mut row.bytes, target - last)
-                row.degree += 1
-                last = target
+                progress.examined += 1
+                stopped = cancel(progress)
             }
         }
-        !bad && row.bytes.len() <= cap
+        if exceeded || stopped { false }
+        else {
+            if k.len() != size + 8 { bad = true }
+            else {
+                let target = std.bytes.load_u64_be(k, size)
+                if !row.bytes.is_empty() && target <= last { bad = true }
+                else {
+                    append_gap(mut row.bytes, target - last)
+                    row.degree += 1
+                    last = target
+                }
+            }
+            !bad && row.bytes.len() <= cap
+        }
     })?
+    if exceeded { fail Error.TooLarge }
+    if stopped { fail QueryCancelled { stats: progress } }
     if bad { fail Error.Corrupt }
     if row.bytes.len() > cap { fail Error.TooLarge }
     row
@@ -167,6 +182,22 @@ pub fn DynamicProjection.overlay_cost(p: DynamicProjection) -> u64 {
 
 pub fn Database.refresh_bounded(mut db: Database, mut p: DynamicProjection, budget: ProjectionBudget)
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    run_projection_refresh(mut db, mut p, budget, false, { _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+}
+
+/// Poll before staging, on journal events and records, on each index entry
+/// reread and after each prepared source. Cancellation preserves the old
+/// generation, including its cursor and its last successful work report.
+pub fn Database.refresh_until(mut db: Database, mut p: DynamicProjection, budget: ProjectionBudget,
+    cancel: (QueryStats) -> bool) needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    run_projection_refresh(mut db, mut p, budget, true, cancel)?
+}
+
+priv fn run_projection_refresh(mut db: Database, mut p: DynamicProjection, budget: ProjectionBudget,
+    poll: bool, cancel: (QueryStats) -> bool) needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     let head = projection_head(mut db, p)?
     let used = p.overlay_cost()
     if used > budget.max_overlay_bytes || head - p.version > budget.max_replay {
@@ -174,11 +205,14 @@ pub fn Database.refresh_bounded(mut db: Database, mut p: DynamicProjection, budg
     }
     let edits = budget.max_edits
     let work = ProjectionRefresh { peak_overlay_bytes: used }
+    let progress = QueryStats { plan: .Scan }
+    if poll { relation_poll(progress, cancel)? }
     if head == p.version {
         p.refresh = work
         return
     }
-    let delta = ProjectionDelta { used, work, cap: budget.max_overlay_bytes, reads: budget.expected_walks }
+    let delta = ProjectionDelta { used, work, cap: budget.max_overlay_bytes, reads: budget.expected_walks,
+        poll, progress }
     let after = p.version
     while after < head {
         let events = db.changes(after, 1)?
@@ -189,11 +223,11 @@ pub fn Database.refresh_bounded(mut db: Database, mut p: DynamicProjection, budg
                 event.deleted_ids().len()
             if count > edits { fail Error.TooLarge }
             edits -= count
-            stage_projection_event(mut delta, p, event)?
+            stage_projection_event(mut delta, p, event, cancel)?
             after = event.revision
         }
     }
-    finish_projection_rows(mut delta, db, p, head)?
+    finish_projection_rows(mut delta, db, p, head, cancel)?
     publish_projection_rows(mut p, move delta)
     p.version = head
 }

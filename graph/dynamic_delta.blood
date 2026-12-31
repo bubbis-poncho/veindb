@@ -11,6 +11,8 @@ priv struct ProjectionDelta {
     priv cap: u64,
     priv reads: u64,
     priv work: ProjectionRefresh,
+    priv poll: bool,
+    priv progress: QueryStats,
 }
 
 priv struct PendingAdjacency {
@@ -137,9 +139,18 @@ priv fn ProjectionDelta.track(mut delta: ProjectionDelta, p: DynamicProjection, 
     delta.rows[i].row.edits[pos] = edit
 }
 
-priv fn stage_projection_event(mut delta: ProjectionDelta, p: DynamicProjection, event: Change)
-    fails { Error } {
+priv fn examine_projection_input(mut progress: QueryStats, cancel: (QueryStats) -> bool)
+    fails { Error, QueryCancelled } {
+    if progress.examined == std.u64.MAX { fail Error.TooLarge }
+    progress.examined += 1
+    relation_poll(progress, cancel)?
+}
+
+priv fn stage_projection_event(mut delta: ProjectionDelta, p: DynamicProjection, event: Change,
+    cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    if delta.poll { examine_projection_input(mut delta.progress, cancel)? }
     for id in event.deleted_ids() {
+        if delta.poll { examine_projection_input(mut delta.progress, cancel)? }
         if !delta.membership.contains(id) { delta.charge(32)? }
         if !delta.tombstones.contains(id) { delta.charge(32)? }
         delta.membership.insert(id, false)
@@ -147,29 +158,42 @@ priv fn stage_projection_event(mut delta: ProjectionDelta, p: DynamicProjection,
         if delta.dirty.lookup(id) is .Some(i) { delta.compact(i) }
     }
     for v in event.batch.vertices {
+        if delta.poll { examine_projection_input(mut delta.progress, cancel)? }
         if delta.tombstones.contains(v.id) || !projection_has_vertex(p, v.id) {
             if !delta.membership.contains(v.id) { delta.charge(32)? }
             delta.membership.insert(v.id, true)
         }
     }
-    for link in event.batch.edges { delta.track(p, link, event.revision, true)? }
-    for link in event.batch.unlinks { delta.track(p, link, event.revision, false)? }
+    for link in event.batch.edges {
+        if delta.poll { examine_projection_input(mut delta.progress, cancel)? }
+        delta.track(p, link, event.revision, true)?
+    }
+    for link in event.batch.unlinks {
+        if delta.poll { examine_projection_input(mut delta.progress, cancel)? }
+        delta.track(p, link, event.revision, false)?
+    }
 }
 
 // Do all fallible work while the previous projection is still intact.
 priv fn finish_projection_rows(mut delta: ProjectionDelta, db: Database,
-    p: DynamicProjection, head: u64) needs { std.sys.Fs } fails { Error, kv.Error } {
+    p: DynamicProjection, head: u64, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     delta.work.dirty_rows = delta.rows.len()
     for i in 0..delta.rows.len() {
         if delta.rows[i].threshold > 0 {
             delta.work.delta_rows += 1
-            continue
+        } else {
+            let row = read_adjacency(db, p, delta.rows[i].src, head, delta.cap - delta.used,
+                delta.poll, mut delta.progress, cancel)?
+            delta.charge(row.bytes.len())?
+            delta.work.reread_rows += 1
+            delta.work.reread_edges += row.degree
+            delta.rows[i].row = move row
         }
-        let row = read_adjacency(db, p, delta.rows[i].src, head, delta.cap - delta.used)?
-        delta.charge(row.bytes.len())?
-        delta.work.reread_rows += 1
-        delta.work.reread_edges += row.degree
-        delta.rows[i].row = move row
+        if delta.poll {
+            delta.progress.matched += 1
+            relation_poll(delta.progress, cancel)?
+        }
     }
 }
 

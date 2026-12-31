@@ -230,3 +230,40 @@ test "a merged incident deletion suppresses all earlier hub edits and keeps subs
         assert p.walk(mut s, [1], 1, 2)?.rows[1].id == 2
     }
 }
+
+test "projection cancellation is atomic across journal, ordered reread and row completion" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("delta-stop")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(adjacency_hub(128))?
+        let p = db.dynamic_project("Imports", .Out)?
+        let s = Scratch.new()
+        db.commit(Batch { unlinks: [imports(1,2)] })?
+        db.refresh_projection(mut p)?
+        let prior = p.walk(mut s, [1], 1, 200)?
+        let cursor = p.revision()
+        let before = p.last_refresh()
+        db.commit(Batch { vertices: [named(7,"seven")],
+            edges: [imports(1,7), imports(7,1)], unlinks: [imports(1,4)] })?
+        let b = ProjectionBudget { expected_walks: 128 }
+        let stops: Vec<u64> = [0,1,3,6,64,100]
+        for stop in stops {
+            let cancelled = false
+            db.refresh_until(mut p, b, { stats => stats.examined == stop }) catch {
+                QueryCancelled { stats } => {
+                    assert stats.examined == stop && stats.returned == 0 && stats.plan == .Scan
+                    cancelled = true
+                }
+                _ => fail Error.Conflict
+            }
+            assert cancelled && p.revision() == cursor && p.last_refresh() == before
+            assert p.walk(mut s, [1], 1, 200)? == prior && (try p.walk(mut s, [7], 0, 1)).is_err()
+        }
+        let stopped: Option<()> = try db.refresh_until(mut p, b, { stats => stats.matched == 2 })
+        assert stopped.is_none() && p.revision() == cursor && p.last_refresh() == before
+        db.refresh_until(mut p, b, { _ => false })?
+        check_adjacency(mut db, p, mut s, [1,7])?
+    }
+}
