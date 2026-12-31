@@ -1,0 +1,160 @@
+namespace vein
+
+// A bound endpoint contributes at most one edge on its arm per hub. Keep
+// only the intersection in state.roles, including currently mistyped hubs.
+// Endpoint eligibility gates the whole subtotal, so it can change in O(1).
+@derive(Copy)
+priv struct TrailPairSummary {
+    shape: PairShape,
+    left: bool = false,
+    right: bool = false,
+    eligible: u64 = 0,
+}
+
+priv fn pair_total(summary: TrailPairSummary) -> u64 {
+    if summary.left && summary.right { summary.eligible } else { 0 }
+}
+
+priv fn include_pair_hub(mut state: TrailState, mut summary: TrailPairSummary,
+    id: u64, eligible: bool) fails { Error } {
+    if eligible {
+        summary.eligible = summary.eligible.checked_add(1) catch { _ => fail Error.TooLarge }
+    }
+    state.roles.insert(id, TrailRoles { hub: eligible })
+}
+
+priv fn seed_trail_pair(mut db: Database, move plan: MatchPlan, pair: PairShape, budget: QueryBudget)
+    -> TrailWatch needs { std.sys.Fs } fails { Error, kv.Error } {
+    let state = TrailState {}
+    charge_trail_usage(mut state.usage, 32, budget)?
+    let stats = QueryStats { plan: .Primary }
+    let summary = TrailPairSummary { shape: pair }
+    summary.left = pair_kind(mut db, pair.a, plan.root.kind, budget, mut stats)?
+    summary.right = pair_kind(mut db, pair.b, plan.segments[1].end_kind, budget, mut stats)?
+    pair_common(mut db, plan, pair, budget, mut stats, { id, eligible =>
+        let admitted = try { charge_trail_usage(mut state.usage, 16, budget)? }
+        if admitted is .Ok(_) {
+            state.roles.insert(id, TrailRoles { hub: eligible })
+            true
+        } else { false }
+    })?
+    summary.eligible = stats.matched
+    state.total = pair_total(summary)
+    TrailWatch { owner: db.instance, revision: db.revision()?, budget, plan, state,
+        index: TrailIndex {}, pair: .Some(summary), work: stats.examined }
+}
+
+priv struct TrailPairPage {
+    summary: TrailPairSummary,
+    left: u64,
+    reset: bool = false,
+    changed: Set<u64> = Set.new(),
+}
+
+priv fn charge_pair_page(mut page: TrailPairPage, n: u64) fails { Error } {
+    if n > page.left { fail Error.TooLarge }
+    page.left -= n
+}
+
+priv fn mark_pair_arm(mut page: TrailPairPage, e: Edge, anchor: u64, dir: Direction) {
+    if dir == .Out && e.src == anchor { let _ = page.changed.insert(e.dst) }
+    if dir == .In && e.dst == anchor { let _ = page.changed.insert(e.src) }
+}
+
+priv fn stage_pair_edges(mut page: TrailPairPage, plan: MatchPlan, edges: Vec<Edge>) fails { Error } {
+    charge_pair_page(mut page, edges.len())?
+    let pair = page.summary.shape
+    for e in edges {
+        // A single edit can affect two different hubs.
+        if e.label == plan.segments[0].label { mark_pair_arm(mut page, e, pair.a, pair.left) }
+        if e.label == plan.segments[1].label { mark_pair_arm(mut page, e, pair.b, pair.right) }
+    }
+}
+
+priv fn stage_pair_change(mut page: TrailPairPage, w: TrailWatch, event: Change) fails { Error } {
+    let pair = page.summary.shape
+    for id in event.deleted_ids() {
+        charge_pair_page(mut page, 1)?
+        if id == pair.a || id == pair.b {
+            if id == pair.a { page.summary.left = false }
+            if id == pair.b { page.summary.right = false }
+            // An endpoint cascade breaks every prior pair. ID reuse can
+            // restore a trail only via an explicit new link in this page.
+            page.reset = true
+            page.changed = Set.new()
+            page.summary.eligible = 0
+        } else if !page.reset && w.state.roles.contains(id) {
+            let _ = page.changed.insert(id)
+        }
+    }
+    charge_pair_page(mut page, event.batch.vertices.len())?
+    for v in event.batch.vertices {
+        if v.id == pair.a { page.summary.left = v.kind == w.plan.root.kind }
+        if v.id == pair.b { page.summary.right = v.kind == w.plan.segments[1].end_kind }
+        if !page.reset && w.state.roles.contains(v.id) { let _ = page.changed.insert(v.id) }
+    }
+    stage_pair_edges(mut page, w.plan, event.batch.edges)?
+    stage_pair_edges(mut page, w.plan, event.batch.unlinks)?
+}
+
+priv fn pair_arm_at(mut db: Database, anchor: u64, dir: Direction, label: str, hub: u64, end: u64, live: bool)
+    -> bool needs { std.sys.Fs } fails { Error, kv.Error } {
+    let src = if dir == .Out { anchor } else { hub }
+    let dst = if dir == .Out { hub } else { anchor }
+    if live { return db.edge(src, label, dst)?.is_some() }
+    db.edge_as_of(src, label, dst, end)?.is_some()
+}
+
+// The page can lag behind main. Point reads at its boundary resolve
+// implicit unlinks, ID reuse and later type changes without replaying head.
+priv fn poll_trail_pair(mut db: Database, mut w: TrailWatch, summary: TrailPairSummary, end: u64)
+    -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    let page = TrailPairPage { summary, left: w.budget.max_examined }
+    let pos = w.revision
+    while pos < end {
+        pos += 1
+        let cached = watch_change(mut db, pos)?
+        stage_pair_change(mut page, w, cached.event)?
+        keep_change(mut db.watch_log, move cached)
+    }
+    let next = TrailState {}
+    if page.reset {
+        charge_trail_usage(mut next.usage, 32, w.budget)?
+    } else {
+        next.usage = w.state.usage
+        for id in page.changed.items_view() {
+            if w.state.roles.lookup(id) is .Some(old) {
+                release_trail_usage(mut next.usage, 16)
+                if old.hub { page.summary.eligible -= 1 }
+            }
+        }
+    }
+    let pair = summary.shape
+    let live = !page.changed.is_empty() && end == db.revision()?
+    for id in page.changed.items_view() {
+        if pair_reuses(w.plan, pair, id) { continue }
+        charge_pair_page(mut page, 1)?
+        if !pair_arm_at(mut db, pair.a, pair.left, w.plan.segments[0].label, id, end, live)? { continue }
+        charge_pair_page(mut page, 1)?
+        if !pair_arm_at(mut db, pair.b, pair.right, w.plan.segments[1].label, id, end, live)? { continue }
+        charge_trail_usage(mut next.usage, 16, w.budget)?
+        charge_pair_page(mut page, 1)?
+        let vertex = if live { db.vertex(id)? } else { db.vertex_as_of(id, end)? }
+        let .Some(v) = vertex else { fail Error.Corrupt }
+        include_pair_hub(mut next, mut page.summary, id, v.kind == w.plan.segments[0].end_kind)?
+    }
+
+    // No fallible operation may follow the first mutation of w.
+    if page.reset {
+        w.state.roles = move next.roles
+    } else {
+        for id in page.changed.items_view() { let _ = w.state.roles.remove(id) }
+        next.roles.for_each { id, role => w.state.roles.insert(id, role) }
+    }
+    w.state.usage = next.usage
+    w.state.total = pair_total(page.summary)
+    w.work = w.budget.max_examined - page.left
+    w.pair = .Some(page.summary)
+    w.revision = end
+    w.state.total
+}
