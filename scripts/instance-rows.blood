@@ -1,0 +1,141 @@
+namespace pilot
+
+priv fn uses_fixture(mut db: vein.Database, n: u64, fan: bool, wide: bool, both: bool)
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let b = vein.Batch { vertices: [vein.Vertex { id: 0, kind: "Project" },vein.Vertex { id: 1, kind: "Project" }] }
+    for i in 0..96 {
+        b.vertices.push(vein.Vertex { id: 2+i, kind: if i == 31 { "Other" } else { "Tech" } })
+        if i < 32 { b.edges.push(vein.Edge { src: 0, label: "Uses", dst: 2+i }) }
+        if i >= 16 && i < 80 { b.edges.push(vein.Edge { src: 1, label: "Uses", dst: 2+i }) }
+    }
+    db.commit(b)?
+    for k in 0..n/256 {
+        let batch = vein.Batch {}
+        for j in 0..256 {
+            let id = k*256+j+98
+            batch.vertices.push(vein.Vertex { id, kind: if wide || both { "Tech" } else { "Project" } })
+            let src: u64 = if both { j%2 } else if wide { 1 } else { id }
+            let dst = if wide || both { id } else if fan { 18+j%8 } else { 82+j%16 }
+            batch.edges.push(vein.Edge { src, label: "Uses", dst })
+        }
+        db.commit(batch)?
+    }
+    db.flush()?
+}
+
+@derive(std.Json)
+priv struct RowTimes {
+    a: u64,
+    b: u64,
+    rows: u64,
+    hops: u64,
+    dfs: Vec<u64> = [],
+    joint: Vec<u64> = [],
+    adaptive: Vec<u64> = [],
+    semi: Vec<u64> = [],
+    semi_work: u64 = 0,
+    dfs_work: u64,
+    joint_work: u64 = 0,
+    adaptive_work: u64 = 0,
+    dfs_default: bool,
+    operator: str = "",
+    keys: u64 = 0,
+    witnesses: u64 = 0,
+    peak: u64 = 0,
+}
+
+priv fn traversal(mut db: vein.Database, stmt: vein.Pattern, budget: vein.QueryBudget)
+    -> vein.QueryResult needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    db.pattern_until(stmt,budget,{ _ => false }) catch {
+        vein.QueryCancelled { .. } => fail vein.Error.Corrupt
+        _ => ?
+    }
+}
+
+priv fn row_trial(mut db: vein.Database, a: u64, b: u64, expected: u64, four: bool, imports: bool) -> RowTimes
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let path = if four {
+        "MATCH (a:Project)-[:Uses]->(l:Tech)<-[:Uses]-(x:Project)-[:Uses]->(r:Tech)<-[:Uses]-(b:Project)"
+    } else if imports { "MATCH (a:RepoFile)<-[:Imports]-(h:RepoFile)-[:Imports]->(b:RepoFile)" }
+      else { "MATCH (a:Project)-[:Uses]->(h:Tech)<-[:Uses]-(b:Project)" }
+    let field = if four { "x.id" } else { "h.id" }
+    let stmt = vein.Pattern.prepare("$path WHERE a.id=$a AND b.id=$b RETURN $field")?
+    let wide = vein.QueryBudget { max_buffered_rows: 1000000, max_examined: 5000000 }
+    let normal = vein.QueryBudget {}
+    let fits = try { let _ = traversal(mut db,stmt,normal)?; true }
+        catch { vein.Error.TooLarge => false, other => fail other }
+    let reference = traversal(mut db,stmt,wide)?
+    if reference.rows.len() != expected { fail Failure.WrongResult }
+    let t = RowTimes { a, b, rows: reference.rows.len(), hops: if four { 4 } else { 2 },
+        dfs_work: reference.stats.examined, dfs_default: fits }
+    let width: u64 = if four { 4 } else { 2 }
+    let rounds: u64 = if four { 4 } else { 12 }
+    for trial in 0..rounds+1 {
+        for step in 0..width {
+            let strategy = (trial+step)%width
+            let start = std.perf.now_ns()
+            let answer = if strategy == 0 { traversal(mut db,stmt,wide)? }
+                else if four && strategy == 2 { db.pattern_adaptive(stmt,wide)? }
+                else if four { db.lab_bridge(stmt,a,b,strategy,wide)? }
+                else { db.pattern(stmt,wide)? }
+            let elapsed = std.perf.now_ns()-start
+            if answer.rows != reference.rows || answer.columns != reference.columns ||
+                answer.stats.matched != reference.stats.matched ||
+                answer.stats.returned != reference.stats.returned { fail Failure.WrongResult }
+            if trial == 0 { continue }
+            if strategy == 0 { t.dfs.push(elapsed) }
+            else if strategy == 1 { t.joint.push(elapsed); t.joint_work = answer.stats.examined }
+            else if strategy == 2 { t.adaptive.push(elapsed); t.adaptive_work = answer.stats.examined }
+            else { t.semi.push(elapsed); t.semi_work = answer.stats.examined }
+        }
+    }
+    let small = if four { db.pattern_adaptive(stmt,normal)? } else { db.pattern(stmt,normal)? }
+    let obs = small.observation
+    if small.rows != reference.rows || obs.fallback != .None ||
+        obs.examined != small.stats.examined || obs.peak_bytes > normal.max_bytes { fail Failure.WrongResult }
+    t.keys = obs.distinct_keys
+    t.witnesses = obs.witnesses
+    t.peak = obs.peak_bytes
+    if !four && obs.operator == .PairRows { t.operator = "rows" }
+    else if four && obs.operator == .BridgeEmpty { t.operator = "empty" }
+    else if four && obs.operator == .BridgeProbe { t.operator = "probe" }
+    else if four && obs.operator == .BridgeIndex { t.operator = "index" }
+    else { fail Failure.WrongResult }
+    t
+}
+
+priv fn once(mut db: vein.Database, mode: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    if mode == "history" || mode == "holdout" || mode == "kv" { changes(mut db,mode)? }
+    else if mode == "g_real" { real_trial(mut db)? }
+    else if mode.starts_with("g_") { group_trial(mut db,mode)? }
+    else {
+        let imports = mode == "imports"
+        if imports { build_fixture(mut db)? }
+        else {
+            let n: u64 = if mode == "small" || mode == "same" { 0 }
+                else if mode == "both" { 256 } else if mode == "reverse" { 2048 } else { 16384 }
+            uses_fixture(mut db,n,mode=="fan",mode=="wide" || mode=="reverse",mode=="both")?
+        }
+        let a: u64 = if imports || mode=="reverse" { 1 } else { 0 }
+        let b: u64 = if imports { 3 } else if mode=="same" || mode=="reverse" { 0 } else { 1 }
+        let n: u64 = if imports { 1 } else if mode=="same" { 0 } else { 15 }
+        let t = row_trial(mut db,a,b,n,false,imports)?
+        std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+    }
+}
+
+pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError, vein.QueryCancelled } {
+    provide { std.sys.Host } {
+    let args = std.os.args()
+    let mode = args[0]
+    let folder = args[1]
+    let db = vein.Database.create(folder)?
+    {
+        errdefer db.close_quiet()
+        if mode.starts_with("cycle") { cycle_trial(mut db,mode,folder)? }
+        else { once(mut db,mode)? }
+    }
+    db.close()?
+}
+}
