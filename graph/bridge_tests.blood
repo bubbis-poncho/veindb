@@ -177,6 +177,13 @@ test "adaptive pattern rejects unsupported bridge shortcuts before touching data
             assert result.observation.operator == .General && result.observation.fallback == .Shape
             assert result.rows == db.pattern(p,budget)?.rows
         }
+        // The typed API also permits an empty result name. It equals
+        // the default order_by and resolves to an ascending sort column.
+        let typed = Pattern.prepare(query)?
+        typed.columns = [""]
+        let sorted = db.pattern_adaptive(typed,budget)?
+        assert sorted.observation.fallback == .Ordering && sorted.rows == db.pattern(typed,budget)?.rows
+        assert sorted.rows == [[.UInt(3)],[.UInt(3)],[.UInt(3)],[.UInt(4)],[.UInt(4)],[.UInt(4)]]
         for text in ["$query ORDER BY shared DESC","$query LIMIT 1"] {
             let p = Pattern.prepare(text)?
             let res = db.pattern_adaptive(p,budget)?

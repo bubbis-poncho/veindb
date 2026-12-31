@@ -75,6 +75,14 @@ test "middle ID rows preserve narrow successful budgets and report general plans
         assert limited.observation.fallback == .Ordering && limited.rows == [[.UInt(840)]]
         let ordered = db.read("$base RETURN x.id AS shared ORDER BY shared DESC", [], budget)?
         assert ordered.observation.fallback == .Ordering && ordered.rows[0][0] == .UInt(909)
+        p.columns = [""]
+        let implicit = db.pattern(p,budget)?
+        assert implicit.observation.fallback == .Ordering && implicit.rows == scan.rows
+        for route in [base.replace("[:L]->","[edge:L]->"), base.replace("[:L]->","[:L*0..1]->")] {
+            let general = db.read("$route RETURN x.id",[],QueryBudget {})?
+            assert general.observation.operator == .General && general.observation.fallback == .Shape
+            assert general.rows == scan.rows
+        }
         let extra = db.read("$base AND x.id = 840 RETURN x.id", [], budget)?
         assert extra.observation.fallback == .Shape && extra.rows == [[.UInt(840)]]
         let other = db.read("$base RETURN b.id", [], budget)?
