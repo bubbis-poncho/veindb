@@ -1,0 +1,42 @@
+// Run these examples directly with blood --frozen test lexical/demo_tests.blood.
+// Both use only the public API of the standalone lexical package.
+namespace lexical
+
+test "rank only eligible notes containing every requested word" {
+    let notes = Index.new(Options { fields: [Field { name: "body" }] })?
+    notes.apply([
+        Document { id: 1, values: [Value { name: "body", text: "harbor light" }] }
+        Document { id: 2, values: [Value { name: "body", text: "harbor harbor harbor" }] }
+        Document { id: 3, values: [Value { name: "body", text: "The harbor has a new signal light." }] }
+    ], [])?
+
+    // Compute eligibility in the application and pass it before top-k selection.
+    let eligible: Vec<u64> = [2, 3]
+    let hits = notes.search(Query {
+        text: "harbor light", mode: .All, ids: .Some(eligible), limit: 1,
+    })?
+    assert hits.len() == 1 && hits[0].id == 3
+    assert notes.search(Query { text: "harbor", ids: .Some([]) })?.is_empty()
+}
+
+test "rank titles and bodies together and show the matched text" {
+    let guides = Index.new(Options {
+        fields: [Field { name: "title", weight: 2.0 }, Field { name: "body" }],
+        analyzer: .Unicode,
+    })?
+    guides.put(Document { id: 1, values: [
+        Value { name: "title", text: "City walks" }
+        Value { name: "body", text: "Start at the café." }
+    ] })?
+    guides.put(Document { id: 2, values: [
+        Value { name: "title", text: "Café guide" }
+        Value { name: "body", text: "Open all weekend." }
+    ] })?
+
+    let hits = guides.search(Query { text: "CAFÉ", snippet_bytes: 12, limit: 2 })?
+    assert hits.len() == 2 && hits[0].id == 2 && hits[1].id == 1
+    let preview = hits[0].snippets[0]
+    let span = preview.matches[0]
+    assert preview.field == "title" && preview.text[span.start..span.end] == "Café"
+    assert hits[1].snippets[0].field == "body" && hits[1].snippets[0].text.len() <= 12
+}

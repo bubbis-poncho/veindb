@@ -1,0 +1,83 @@
+namespace lexical
+
+@derive(std.Json)
+priv struct Metrics {
+    ndcg: f64 = 0.0,
+    recall: f64 = 0.0,
+    mrr: f64 = 0.0,
+    irrelevant: u64 = 0,
+    top: Vec<Vec<u64>> = [],
+}
+
+// Binary gain and zero-based rank. No credit for a missing result.
+priv fn discount(rank: u64) -> f64 { 1.0 / std.f64.log2(rank.to_f64() + 2.0) }
+
+priv fn record_task(mut out: Metrics, task: Judgment, hits: Vec<Hit>) needs { std.test.Asserts } {
+    let returned: Vec<u64> = []
+    let gain: f64 = 0.0
+    let ideal: f64 = 0.0
+    let found: u64 = 0
+    assert hits.len() <= 3 && !task.relevant.is_empty()
+    for rank in 0..std.num.min(task.relevant.len(), 3) { ideal += discount(rank) }
+    for rank in 0..hits.len() {
+        let id = hits[rank].id
+        if task.eligible is .Some(allowed) { assert allowed.contains(id) }
+        assert !returned.contains(id)
+        returned.push(id)
+        if task.relevant.contains(id) {
+            if found == 0 { out.mrr += 1.0 / (rank + 1).to_f64() }
+            gain += discount(rank)
+            found += 1
+        } else { out.irrelevant += 1 }
+    }
+    out.ndcg += gain / ideal
+    out.recall += found.to_f64() / task.relevant.len().to_f64()
+    out.top.push(move returned)
+}
+
+priv fn evaluate_notices(title_weight: f64, use_intent: bool) -> Metrics needs { std.test.Asserts } fails { Error } {
+    let index = Index.new(Options {
+        fields: [Field { name: "title", weight: title_weight }, Field { name: "body" }],
+        analyzer: .Legacy, positions: true,
+    })?
+    for row in held_out_notices() {
+        index.put(Document { id: row.id, values: [
+            Value { name: "title", text: row.title.clone() }
+            Value { name: "body", text: row.body.clone() }
+        ] })?
+    }
+    let tasks = held_out_tasks()
+    assert index.len() == 22 && tasks.len() == 12
+    let out = Metrics {}
+    for task in tasks {
+        let q = if use_intent { parse(task.explicit)? } else { Query { text: task.plain.clone() } }
+        q.ids = task.eligible.clone()
+        q.limit = 3
+        record_task(mut out, task, index.search(q)?)
+    }
+    let n = tasks.len().to_f64()
+    out.ndcg = out.ndcg / n
+    out.recall = out.recall / n
+    out.mrr = out.mrr / n
+    out
+}
+
+// These metrics record the first run on the frozen fixture. Changes warrant
+// inspecting the returned IDs before accepting a new ranking baseline.
+priv fn compare_notices(weight: f64, intent: bool, ndcg: f64, recall: f64, mrr: f64, irrelevant: u64)
+    needs { std.test.Asserts } fails { Error } {
+    let got = evaluate_notices(weight, intent)?
+    // Dev-mode --show-output prints all per-task IDs without a host dependency.
+    let _ = dbg(std.json.encode(got))
+    assert (got.ndcg - ndcg).abs() < 0.000000001
+    assert (got.recall - recall).abs() < 0.000000001
+    assert (got.mrr - mrr).abs() < 0.000000001
+    assert got.irrelevant == irrelevant
+}
+
+test "rank the frozen notice tasks under the four predeclared policies" {
+    compare_notices(1.0, false, 0.859755440150, 0.847222222222, 0.916666666667, 14)?
+    compare_notices(1.0, true, 0.852191198794, 0.833333333333, 0.916666666667, 2)?
+    compare_notices(2.0, false, 0.840897574689, 0.847222222222, 0.875, 14)?
+    compare_notices(2.0, true, 0.852191198794, 0.833333333333, 0.916666666667, 2)?
+}
