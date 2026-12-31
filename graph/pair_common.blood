@@ -105,10 +105,20 @@ priv fn pair_common(mut db: Database, plan: MatchPlan, pair: PairShape, budget: 
     // Merge the already-paid prefixes. If only one arm fits the sample,
     // probe the long tail by ID. Otherwise continue the same merge in pages.
     let probe_tail = a.done != b.done
+    // Once both samples fill, amortize range seeks across longer runs.
+    // The limit on the combined live IDs also applies during a refill.
+    let refill = std.num.min(256, slots / 2)
     loop {
+        while a.at < a.ids.len() && b.at < b.ids.len() {
+            let x = a.ids[a.at]
+            let y = b.ids[b.at]
+            if x == y { pair_hit(mut db, plan, pair, x, budget, mut stats, onmatch)? }
+            if x <= y { a.at += 1 }
+            if y <= x { b.at += 1 }
+        }
         if a.at == a.ids.len() && a.done { return }
         if b.at == b.ids.len() && b.done { return }
-        if probe_tail && (a.at == a.ids.len() || b.at == b.ids.len()) {
+        if probe_tail {
             while a.at < a.ids.len() {
                 pair_probe(mut db, plan, pair, a.ids[a.at], true, budget, mut stats, onmatch)?
                 a.at += 1
@@ -120,17 +130,12 @@ priv fn pair_common(mut db: Database, plan: MatchPlan, pair: PairShape, budget: 
             return
         }
         if a.at == a.ids.len() {
-            pair_page(db.raw, mut a, cap, budget, mut stats)?
+            pair_page(db.raw, mut a, refill, budget, mut stats)?
             if a.ids.is_empty() { return }
         }
         if b.at == b.ids.len() {
-            pair_page(db.raw, mut b, cap, budget, mut stats)?
+            pair_page(db.raw, mut b, refill, budget, mut stats)?
             if b.ids.is_empty() { return }
         }
-        let x = a.ids[a.at]
-        let y = b.ids[b.at]
-        if x == y { pair_hit(mut db, plan, pair, x, budget, mut stats, onmatch)? }
-        if x <= y { a.at += 1 }
-        if y <= x { b.at += 1 }
     }
 }
