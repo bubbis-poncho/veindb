@@ -1,0 +1,353 @@
+{
+  "engine_model": "c7d6010073e4307986e300bbff0bd5964b039714",
+  "examples": {
+    "false_tie": {
+      "query": [
+        1,
+        0
+      ],
+      "id_1_then_2": [
+        [
+          134217728,
+          1
+        ],
+        [
+          134217728,
+          0
+        ]
+      ],
+      "min_cosine": -1.0,
+      "strict": false,
+      "limit": 1,
+      "binary64_scores": [
+        1.0,
+        1.0
+      ],
+      "binary64": {
+        "qualified": 2,
+        "top": [
+          1
+        ]
+      },
+      "exact": {
+        "qualified": 2,
+        "top": [
+          2
+        ]
+      },
+      "all_coordinates_fit_f32": true
+    },
+    "false_threshold": {
+      "query": [
+        1,
+        0
+      ],
+      "id_1_then_2": [
+        [
+          134217728,
+          1
+        ],
+        [
+          134217728,
+          0
+        ]
+      ],
+      "min_cosine": 1.0,
+      "strict": false,
+      "limit": 1,
+      "binary64_scores": [
+        1.0,
+        1.0
+      ],
+      "binary64": {
+        "qualified": 2,
+        "top": [
+          1
+        ]
+      },
+      "exact": {
+        "qualified": 1,
+        "top": [
+          2
+        ]
+      },
+      "all_coordinates_fit_f32": true
+    },
+    "self_under_one": {
+      "query": [
+        1,
+        1
+      ],
+      "id_1_then_2": [
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          -1
+        ]
+      ],
+      "min_cosine": 1.0,
+      "strict": false,
+      "limit": 1,
+      "binary64_scores": [
+        0.9999999999999998,
+        0.0
+      ],
+      "binary64": {
+        "qualified": 0,
+        "top": []
+      },
+      "exact": {
+        "qualified": 1,
+        "top": [
+          1
+        ]
+      },
+      "all_coordinates_fit_f32": true
+    },
+    "true_tie_split": {
+      "query": [
+        1,
+        1,
+        1
+      ],
+      "id_1_then_2": [
+        [
+          3,
+          1,
+          1
+        ],
+        [
+          1,
+          1,
+          3
+        ]
+      ],
+      "min_cosine": -1.0,
+      "strict": false,
+      "limit": 1,
+      "binary64_scores": [
+        0.8703882797784891,
+        0.8703882797784892
+      ],
+      "binary64": {
+        "qualified": 2,
+        "top": [
+          2
+        ]
+      },
+      "exact": {
+        "qualified": 2,
+        "top": [
+          1
+        ]
+      },
+      "all_coordinates_fit_f32": true
+    },
+    "strict_reversal": {
+      "query": [
+        1,
+        1,
+        1,
+        0
+      ],
+      "id_1_then_2": [
+        [
+          134217728,
+          134217728,
+          402653184,
+          1
+        ],
+        [
+          402653184,
+          134217728,
+          134217728,
+          0
+        ]
+      ],
+      "min_cosine": -1.0,
+      "strict": false,
+      "limit": 1,
+      "binary64_scores": [
+        0.8703882797784892,
+        0.8703882797784891
+      ],
+      "binary64": {
+        "qualified": 2,
+        "top": [
+          1
+        ]
+      },
+      "exact": {
+        "qualified": 2,
+        "top": [
+          2
+        ]
+      },
+      "all_coordinates_fit_f32": true
+    },
+    "negative": {
+      "query": [
+        1,
+        0
+      ],
+      "id_1_then_2": [
+        [
+          -134217728,
+          0
+        ],
+        [
+          -134217728,
+          1
+        ]
+      ],
+      "min_cosine": -1.0,
+      "strict": true,
+      "limit": 1,
+      "binary64_scores": [
+        -1.0,
+        -1.0
+      ],
+      "binary64": {
+        "qualified": 0,
+        "top": []
+      },
+      "exact": {
+        "qualified": 1,
+        "top": [
+          2
+        ]
+      },
+      "all_coordinates_fit_f32": true
+    },
+    "cancellation": {
+      "query": [
+        1,
+        1,
+        1
+      ],
+      "id_1_then_2": [
+        [
+          72057594037927936,
+          1,
+          -72057594037927936
+        ],
+        [
+          1,
+          0,
+          -1
+        ]
+      ],
+      "min_cosine": 0.0,
+      "strict": true,
+      "limit": 1,
+      "binary64_scores": [
+        0.0,
+        0.0
+      ],
+      "binary64": {
+        "qualified": 0,
+        "top": []
+      },
+      "exact": {
+        "qualified": 1,
+        "top": [
+          1
+        ]
+      },
+      "all_coordinates_fit_f32": true
+    },
+    "large_finite": {
+      "query": [
+        1e+300,
+        1e+300
+      ],
+      "id_1_then_2": [
+        [
+          1e+300,
+          1e+300
+        ],
+        [
+          -1e+300,
+          -1e+300
+        ]
+      ],
+      "min_cosine": -1.0,
+      "strict": false,
+      "limit": 1,
+      "binary64_scores": [
+        0.9999999999999998,
+        -0.9999999999999998
+      ],
+      "binary64": {
+        "qualified": 2,
+        "top": [
+          1
+        ]
+      },
+      "exact": {
+        "qualified": 2,
+        "top": [
+          1
+        ]
+      },
+      "all_coordinates_fit_f32": false
+    },
+    "underflow": {
+      "query": [
+        0,
+        1
+      ],
+      "id_1_then_2": [
+        [
+          1e+300,
+          1e-300
+        ],
+        [
+          1e+300,
+          -1e-300
+        ]
+      ],
+      "min_cosine": 0.0,
+      "strict": true,
+      "limit": 1,
+      "binary64_scores": [
+        0.0,
+        0.0
+      ],
+      "binary64": {
+        "qualified": 0,
+        "top": []
+      },
+      "exact": {
+        "qualified": 1,
+        "top": [
+          1
+        ]
+      },
+      "all_coordinates_fit_f32": false
+    }
+  },
+  "diagnostic_counts": {
+    "permutation_pairs": 648,
+    "separated_mathematical_ties": 262,
+    "changed_top_1": 131,
+    "ordinary_random_queries": 64,
+    "ordinary_random_rows_each": 48,
+    "ordinary_random_dimensions": 32,
+    "ordinary_random_top_8_or_qualification_disagreements": 0
+  },
+  "limits": {
+    "dimensions": 65536,
+    "signed_127_dot": 1057030144,
+    "unsigned_query_by_signed_candidate_127": 2122383360,
+    "unsigned_query_by_signed_candidate_128": 2139095040,
+    "both_codes_offset": 4261478400,
+    "i32_max": 2147483647,
+    "largest_safe_dimension_for_both_offset_i32": 33025,
+    "naive_squares_overflow": true,
+    "scaled_finite": true
+  }
+}

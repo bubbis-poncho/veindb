@@ -1,0 +1,192 @@
+namespace pilot
+
+@derive(std.Json)
+priv struct Sample {
+    shape: str, width: u64, n: u64, dims: u64, mode: u64,
+    ns: Vec<u64> = [], reads: u64 = 0, scored: u64 = 0, pending: u64 = 0,
+    peak: u64 = 0, qualified: Vec<u64> = [], first_ids: Vec<u64> = [],
+    first_scores: Vec<f64> = [], packed_bytes: u64 = 0, flat_bytes: u64 = 0,
+    packed_ns: u64 = 0, flat_ns: u64 = 0,
+}
+
+priv fn repeat_search(mut db: vein.Database, mut index: vein.SearchIndex, qs: Vec<vein.SearchQuery>,
+    mode: vein.SearchMode) -> vein.LabAnswer needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let a = vein.LabAnswer {}
+    for q in qs {
+        let w = vein.SearchWork {}
+        a.hits.push(db.search_with_policy(mut index,q,vein.SearchPolicy { mode },mut w)?)
+        a.qualified.push(w.qualified)
+        a.reads += w.source_reads
+        a.scored += if mode == .BoundedExact { w.source_reads } else { w.cosines }
+    }
+    a
+}
+
+priv fn single_pending(mut db: vein.Database, index: vein.SearchIndex, qs: Vec<vein.SearchQuery>, mode: u64)
+    -> vein.LabAnswer needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let a = vein.LabAnswer {}
+    for q in qs {
+        let w = db.lab_batch(index,[q.clone()],if mode == 7 { 6 } else { 3 })?
+        a.hits.push(std.mem.replace(mut w.hits[0],[]))
+        a.qualified.push(w.qualified[0])
+        a.reads += w.reads
+        a.scored += w.scored
+        a.pending += w.pending
+        a.peak = std.num.max(a.peak,w.peak)
+    }
+    a
+}
+
+priv fn split_groups(mut db: vein.Database, index: vein.SearchIndex, qs: Vec<vein.SearchQuery>)
+    -> vein.LabAnswer needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let a = vein.LabAnswer {}
+    let j: u64 = 0
+    while j < qs.len() {
+        let group: Vec<vein.SearchQuery> = []
+        let end = std.num.min(j+4,qs.len())
+        while j < end {
+            group.push(qs[j].clone())
+            j += 1
+        }
+        let w = db.lab_batch(index,group,8)?
+        for i in 0..group.len() {
+            a.hits.push(std.mem.replace(mut w.hits[i],[]))
+            a.qualified.push(w.qualified[i])
+        }
+        a.reads += w.reads
+        a.scored += w.scored
+        a.pending += w.pending
+        a.peak = std.num.max(a.peak,w.peak)
+    }
+    a
+}
+
+priv fn compare_answer(a: vein.LabAnswer, b: vein.LabAnswer) fails { Failure } {
+    if a.qualified != b.qualified || a.hits.len() != b.hits.len() { fail Failure.WrongResult }
+    for j in 0..a.hits.len() {
+        if a.hits[j].len() != b.hits[j].len() { fail Failure.WrongResult }
+        for i in 0..a.hits[j].len() {
+            let x = a.hits[j][i]
+            let y = b.hits[j][i]
+            if x.id != y.id || x.score != y.score || x.cosine != y.cosine || x.lexical != y.lexical {
+                fail Failure.WrongResult
+            }
+        }
+    }
+}
+
+priv fn code_vector(buf: [u8], i: u64) -> Vec<f64> {
+    let vec: Vec<f64> = []
+    for j in 0..384 { vec.push(std.f64.from_bits(std.bytes.load_u64_be(buf,(i*384+j)*8))) }
+    vec
+}
+
+priv fn lab_fixture(mut db: vein.Database, shape: str, width: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let code = shape == "code"
+    let tie = shape == "identical"
+    let numerical = shape == "false_tie" || shape == "true_tie" || shape == "reversal"
+    let dims: u64 = if shape == "reversal" { 4 } else if shape == "true_tie" { 3 }
+        else if numerical { 2 } else { 384 }
+    let n: u64 = if numerical { 2 } else if code { 1023 } else if tie { 256 } else { 4096 }
+    let buf: Vec<u8> = if code { std.sys.Fs.read("code.bin")? } else { [] }
+    let start: u64 = 0
+    while start < n {
+        let input = vein.Batch {}
+        for id in start..std.num.min(n,start+256) {
+            let v: Vec<f64> = []
+            if code { v = code_vector(buf,id) }
+            else if shape == "false_tie" { v = [134217728.0,if id == 0 { 1.0 } else { 0.0 }] }
+            else if shape == "true_tie" {
+                v = if id == 0 { [3.0,1.0,1.0] } else { [1.0,1.0,3.0] }
+            } else if shape == "reversal" {
+                v = if id == 0 { [134217728.0,134217728.0,402653184.0,1.0] }
+                    else { [402653184.0,134217728.0,134217728.0,0.0] }
+            } else { v = synthetic(if tie { 0 } else { id },dims,shape,400009) }
+            input.vertices.push(vein.Vertex { id: id+1, kind: "Doc", props: "{\"vec\":${std.json.encode(v)}}" })
+        }
+        db.commit(input)?
+        start += 256
+    }
+    db.flush()?
+    let opts = vein.SearchOptions { kind: "Doc", vector_field: "vec", dimensions: dims, storage: .Packed }
+    let begin = std.perf.now_ns()
+    let packed = db.search_index(opts)?
+    let packed_ns = std.perf.now_ns()-begin
+    opts.storage = .Flat
+    let at = std.perf.now_ns()
+    let flat = db.search_index(opts)?
+    let flat_ns = std.perf.now_ns()-at
+    let qs: Vec<vein.SearchQuery> = []
+    for j in 0..width {
+        let v: Vec<f64> = []
+        if code { v = code_vector(buf,n+j) }
+        else if shape == "true_tie" { v = [1.0,1.0,1.0] }
+        else if shape == "false_tie" { v = [1.0,0.0] }
+        else if shape == "reversal" { v = [1.0,1.0,1.0,0.0] }
+        else { v = synthetic(if tie { 0 } else { n+2*j },dims,shape,400009) }
+        let q = vein.SearchQuery { vector: move v, limit: if numerical { 2 } else if shape == "wide_k" { 64 } else { 5 } }
+        if shape == "filtered" {
+            let ids: Vec<u64> = [1,1,1,999999]
+            for i in 0..512 { ids.push(8*i+1) }
+            q.ids = .Some(move ids)
+        }
+        if shape == "threshold" { q.min_cosine = 0.0; q.strict_cosine = j%2 == 0 }
+        if numerical && j == 1 { q.limit = 1 }
+        if numerical && j >= 2 { q.min_cosine = if shape == "false_tie" { 1.0 } else { 0.8703882797784891 }; q.strict_cosine = j == 3 }
+        qs.push(move q)
+    }
+    // Flat and exhaustive packed reads are independent of the lab paths.
+    let oracle = repeat_search(mut db,mut flat,qs,.Exact)?
+    if numerical || tie || code || width <= 8 {
+        compare_answer(oracle,repeat_search(mut db,mut packed,qs,.Exact)?)?
+    }
+    let samples: Vec<Sample> = []
+    for mode in 0..12 {
+        samples.push(Sample { shape: shape.clone(), width, n, dims, mode, packed_ns, flat_ns,
+            packed_bytes: packed.estimated_bytes(), flat_bytes: flat.estimated_bytes() })
+    }
+    for round in 0..13 {
+        for step in 0..12 {
+            let mode = (round+step)%12
+            let tick = std.perf.now_ns()
+            let a = if mode == 0 { repeat_search(mut db,mut packed,qs,.BoundedExact)? }
+                else if mode == 4 { repeat_search(mut db,mut flat,qs,.Exact)? }
+                else if mode == 5 || mode == 7 { single_pending(mut db,packed,qs,mode)? }
+                else if mode == 9 { db.lab_batch(flat,qs,mode)? }
+                else if mode == 10 { split_groups(mut db,packed,qs)? }
+                else { db.lab_batch(packed,qs,mode)? }
+            let ns = std.perf.now_ns()-tick
+            compare_answer(oracle,a)?
+            if round == 0 {
+                samples[mode].reads = a.reads
+                samples[mode].scored = a.scored
+                samples[mode].pending = a.pending
+                samples[mode].peak = a.peak
+                samples[mode].qualified = a.qualified.clone()
+                for hit in a.hits[0] {
+                    samples[mode].first_ids.push(hit.id)
+                    samples[mode].first_scores.push(hit.score)
+                }
+            } else {
+                if samples[mode].reads != a.reads || samples[mode].scored != a.scored { fail Failure.WrongResult }
+                samples[mode].ns.push(ns)
+            }
+        }
+    }
+    for row in samples { std.sys.Stdio.write_out("${std.json.encode(row)}\n")? }
+}
+
+pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() == 3 && a[0] == "storage-trace" { storage_trace(a)?; return }
+        let width = std.num.parse_u64(a[1]) catch { _ => fail Failure.Usage }
+        let db = vein.Database.create(a[2])?
+        {
+            errdefer db.close_quiet()
+            lab_fixture(mut db,a[0],width)?
+        }
+        db.close()?
+    }
+}

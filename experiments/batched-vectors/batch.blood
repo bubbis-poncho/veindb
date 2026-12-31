@@ -1,0 +1,168 @@
+namespace vein
+
+// Lab overlay for c7d6010. Full scans or one common ordered allowlist.
+// The pending buffer contains only pairs not already ruled out by the scan.
+priv struct LabQuery {
+    unit: Vec<f64>,
+    norm: QueryNorm,
+    hits: Vec<SearchHit> = [],
+    floors: Vec<f64> = [],
+    work: SearchWork = SearchWork {},
+}
+
+@derive(Copy)
+priv struct Waiting { node: u64, query: u64, upper: f64, certain: bool }
+
+pub struct LabAnswer {
+    pub hits: Vec<Vec<SearchHit>> = [],
+    pub qualified: Vec<u64> = [],
+    pub reads: u64 = 0,
+    pub scored: u64 = 0,
+    pub pending: u64 = 0,
+    pub peak: u64 = 0,
+}
+
+priv fn lab_cut(state: LabQuery, k: u64, upper: f64) -> bool {
+    (state.hits.len() == k && upper < state.hits[k-1].score) ||
+    (state.floors.len() == k && upper < state.floors[k-1])
+}
+
+priv fn lab_floor(mut floors: Vec<f64>, k: u64, lower: f64) {
+    if floors.len() == k && lower <= floors[k-1] { return }
+    if floors.len() < k { floors.push(lower) }
+    let i = floors.len()-1
+    while i > 0 && floors[i-1] < lower {
+        floors[i] = floors[i-1]
+        i -= 1
+    }
+    floors[i] = lower
+}
+
+priv fn lab_defer(node: VectorNode, n: u64, j: u64, q: SearchQuery, mut state: LabQuery,
+    mut pending: Vec<Waiting>) {
+    let radius = node.residual * state.norm.upper + 4.0 * state.norm.guard
+    if node.residual <= 0.0 || node.packed.len() != state.unit.len() ||
+        !node.gain.is_finite() || node.gain <= 0.0 || !radius.is_finite() || radius >= 2.0 {
+        pending.push(Waiting { node: n, query: j, upper: 1.0, certain: false })
+        return
+    }
+    let score = cosine(node,state.unit)
+    let upper = std.num.min(1.0,score+radius)
+    if upper < q.min_cosine || (q.strict_cosine && upper == q.min_cosine) { return }
+    let lower = std.num.max(-1.0,score-radius)
+    let certain = lower > q.min_cosine || (!q.strict_cosine && lower == q.min_cosine)
+    if certain {
+        lab_floor(mut state.floors,q.limit,lower)
+        if lab_cut(state,q.limit,upper) { state.work.qualified += 1; return }
+    }
+    pending.push(Waiting { node: n, query: j, upper, certain })
+}
+
+priv fn lab_load(mut db: Database, index: SearchIndex, id: u64)
+    -> Vec<f64> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(bytes) = db.raw.get(vertex_key(id))? else { fail Error.Corrupt }
+    let .Some(vector) = adaptive_unit(index.options,id,bytes)? else { fail Error.Corrupt }
+    vector
+}
+
+priv fn lab_hit(mut s: LabQuery, q: SearchQuery, id: u64, score: f64) {
+    policy_hit(mut s.hits,q,id,score,mut s.work)
+}
+
+priv fn lab_skip(node: VectorNode, q: SearchQuery, mut s: LabQuery) -> bool {
+    skip_bounded(node,q,s.unit,s.norm,s.hits,mut s.work)
+}
+
+priv fn lab_flush(mut db: Database, index: SearchIndex, queries: Vec<SearchQuery>,
+    mut states: Vec<LabQuery>, mut pending: Vec<Waiting>, mut out: LabAnswer)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    out.peak = std.num.max(out.peak,pending.len())
+    out.pending += pending.len()
+    let last = std.u64.MAX
+    let vector: Vec<f64> = []
+    for w in pending {
+        let j = w.query
+        if w.certain && lab_cut(states[j],queries[j].limit,w.upper) {
+            states[j].work.qualified += 1
+            continue
+        }
+        let id = index.docs[index.graph.nodes[w.node].slot].id
+        if last != w.node {
+            vector = lab_load(mut db,index,id)?
+            last = w.node
+            out.reads += 1
+        }
+        let score = exact_cosine(vector,states[j].unit)
+        lab_hit(mut states[j],queries[j],id,score)
+        out.scored += 1
+    }
+    pending.clear()
+}
+
+// mode 1 scans node first, decoding separately. Mode 2 shares the decode.
+// Mode 3 defers up to 512 pending pairs plus the remainder of the current row.
+priv fn lab_node(mut db: Database, index: SearchIndex, n: u64, queries: Vec<SearchQuery>,
+    mut states: Vec<LabQuery>, mode: u64, mut pending: Vec<Waiting>, mut out: LabAnswer)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if mode == 3 {
+        for j in 0..queries.len() {
+            lab_defer(index.graph.nodes[n],n,j,queries[j],mut states[j],mut pending)
+        }
+        if pending.len() >= 512 { lab_flush(mut db,index,queries,mut states,mut pending,mut out)? }
+        return
+    }
+    let vector: Vec<f64> = []
+    for j in 0..queries.len() {
+        if lab_skip(index.graph.nodes[n],queries[j],mut states[j]) {
+            continue
+        }
+        let id = index.docs[index.graph.nodes[n].slot].id
+        if vector.is_empty() || mode == 1 {
+            vector = lab_load(mut db,index,id)?
+            out.reads += 1
+        }
+        let score = exact_cosine(vector,states[j].unit)
+        lab_hit(mut states[j],queries[j],id,score)
+        out.scored += 1
+    }
+}
+
+pub fn Database.lab_batch(mut db: Database, index: SearchIndex, queries: Vec<SearchQuery>, mode: u64)
+    -> LabAnswer needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != index.instance || db.revision()? != index.generation { fail Error.Conflict }
+    if queries.is_empty() || queries.len() > 32 || index.options.storage != .Packed ||
+        index.options.dimensions > 65536 || mode == 0 || mode > 3 { fail Error.InvalidLimit }
+    let states: Vec<LabQuery> = []
+    for q in queries {
+        check_search_limits(q)?
+        if q.vector.len() != index.options.dimensions || q.ef != 0 || !q.text.is_empty() ||
+            q.ids != queries[0].ids || q.limit > 64 { fail Error.InvalidRecord }
+        let unit = unit_vector(q.vector)?
+        let squares: f64 = 0.0
+        for x in unit { squares += x*x }
+        let guard = packed_guard(unit.len())
+        states.push(LabQuery { unit: move unit, norm: QueryNorm { upper: upper_norm(squares,guard), guard } })
+    }
+    let pending: Vec<Waiting> = []
+    let out = LabAnswer {}
+    if queries[0].ids is .Some(ids) {
+        let seen: Set<u64> = Set.new()
+        for id in ids {
+            if !seen.insert(id) { continue }
+            let .Some(slot) = index.by_id.lookup(id) else { continue }
+            let .Some(n) = index.docs[slot].vector else { continue }
+            lab_node(mut db,index,n,queries,mut states,mode,mut pending,mut out)?
+        }
+    } else {
+        for n in 0..index.graph.nodes.len() {
+            if index.graph.nodes[n].retired { continue }
+            lab_node(mut db,index,n,queries,mut states,mode,mut pending,mut out)?
+        }
+    }
+    lab_flush(mut db,index,queries,mut states,mut pending,mut out)?
+    for state in mut states {
+        out.qualified.push(state.work.qualified)
+        out.hits.push(std.mem.replace(mut state.hits,[]))
+    }
+    out
+}

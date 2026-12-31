@@ -1,0 +1,32 @@
+{
+  "examples": {
+    "queries": 9,
+    "rows": 18,
+    "exact_refinements": 17,
+    "reference_misses": 0
+  },
+  "permutation_ties": {
+    "queries": 648,
+    "rows": 1296,
+    "exact_refinements": 1296,
+    "reference_misses": 0
+  },
+  "ordinary": {
+    "queries": 64,
+    "rows": 3072,
+    "exact_refinements": 0,
+    "reference_misses": 0
+  },
+  "power_extremes": {
+    "queries": 80,
+    "rows": 400,
+    "exact_refinements": 268,
+    "reference_misses": 0
+  },
+  "dense_ties": {
+    "queries": 1,
+    "rows": 1024,
+    "exact_refinements": 1024,
+    "reference_misses": 0
+  }
+}
