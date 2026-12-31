@@ -1,0 +1,69 @@
+namespace pilot
+
+@derive(std.Json)
+priv struct IndexTimes {
+    auto: Vec<u64> = [],
+    plain: Vec<u64> = [],
+    bits8: Vec<u64> = [],
+    bits12: Vec<u64> = [],
+    bits16: Vec<u64> = [],
+    hashed: Vec<u64> = [],
+    directory: u64,
+    payload: u64,
+}
+
+priv fn fixture_key(i: u64, shape: str) -> u64 {
+    if shape == "dense" { return i }
+    if shape == "tenant" { return (i%64)*288230376151711744 + (i/64)*7919 + 1 }
+    if shape == "jitter" { return ((i*21121)%32768)*562949953421312 + ((i*12347+31)%16381) }
+    if shape == "stripes" { return (i%2048)*9007199254740992 + (i/2048)*997 + 118 }
+    i*281474976710657 + 7
+}
+
+priv fn index_times(mut db: vein.Database, shape: str) -> IndexTimes
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let n: u64 = 32768
+    for part in 0..32 {
+        let batch = vein.Batch {}
+        for j in 0..1024 {
+            batch.vertices.push(vein.Vertex { id: fixture_key(part*1024+j,shape), kind: "File" })
+        }
+        db.commit(batch)?
+    }
+    for part in 0..32 {
+        let batch = vein.Batch {}
+        for j in 0..1024 {
+            let i = part*1024+j
+            let src = fixture_key(i,shape)
+            for k in 0..3 {
+                let key = (i*7919+71+k*1367)%n
+                batch.edges.push(vein.Edge { src, dst: fixture_key(key,shape), label: "Uses" })
+            }
+        }
+        db.commit(batch)?
+    }
+    db.flush()?
+    let reference = db.project_with("Uses",.Out,vein.ProjectionOptions { lookup: .Binary })?
+    let t = IndexTimes { directory: 0, payload: reference.bytes() }
+    let modes: Vec<vein.ProjectionLookup> = [.Auto,.Binary,.Bits8,.Bits12,.Bits16]
+    for trial in 0..13 {
+        for step in 0..6 {
+            let slot = (step+trial)%6
+            let start = std.perf.now_ns()
+            let other = if slot == 5 { db.graph_hash_control("Uses",.Out,std.u64.MAX)? }
+                else { db.project_with("Uses",.Out,vein.ProjectionOptions { lookup: modes[slot] })? }
+            let ns = std.perf.now_ns()-start
+            if !vein.graph_build_equal(reference,other) { fail Failure.WrongResult }
+            if trial == 0 { continue }
+            if slot == 0 {
+                t.directory = other.build_directory_bytes()
+                t.auto.push(ns)
+            } else if slot == 1 { t.plain.push(ns) }
+            else if slot == 2 { t.bits8.push(ns) }
+            else if slot == 3 { t.bits12.push(ns) }
+            else if slot == 4 { t.bits16.push(ns) }
+            else { t.hashed.push(ns) }
+        }
+    }
+    t
+}

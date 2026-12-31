@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Compare archived VeinDB engines in fresh stores, or replay a graph.jsonl receipt."""
+import datetime
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+from statistics import median
+import subprocess as sp
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path("experiments/graph-layout").resolve()))
+from history import make_source, REV
+
+PAIRS = ("small", "large", "fan", "wide", "reverse", "both", "same", "imports", "history")
+HUBS = dict(hub3=3, hub32=32, hub1024=1024, hub100k=100000, sparse=100000)
+INDEX = ("dense", "tenant", "spaced", "jitter", "stripes")
+NAMES = ("scalar", "rows", "direct", "csr")
+MODES = ("auto", "plain", "bits8", "bits12", "bits16", "hashed")
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def engine():
+    paths = [Path(f) for f in ("workspace.blood", "package.lock", "scripts/graph-bench",
+                               "experiments/graph-layout/history.py", "experiments/graph-layout/run.py")]
+    for folder, pattern in [("graph", "*.blood"), ("pilot", "*.blood"), ("scripts", "graph-*.blood")]:
+        paths.extend(sorted(Path(folder).glob(pattern)))
+    return hashlib.sha256("".join(f"{p} {digest(p)}\n" for p in paths).encode()).hexdigest()
+
+
+def schedule():
+    for rep in range(4):
+        for case in HUBS:
+            for version in (("base", "new") if rep % 2 == 0 else ("new", "base")):
+                yield case, rep, version
+        if rep < 3:
+            for case in PAIRS + INDEX:
+                yield case, rep, "new"
+
+
+def compile_engine(root, revision, history):
+    root.mkdir()
+    with tempfile.TemporaryFile() as f:
+        sp.run(["git", "archive", revision], stdout=f, check=True)
+        f.seek(0)
+        sp.run(["tar", "-xf", "-"], stdin=f, cwd=root, check=True)
+    src = Path("scripts/graph-hub.blood").read_text()
+    if revision == REV:
+        src = src.replace("expected_walks: walks, max_overlay_bytes: 65536", "")
+    else:
+        src = src.replace("// other benchmarks", "qualify_graph(mut db,mode)?")
+        src = src.replace("// candidate telemetry", """let work = p.last_refresh()
+        t.peak.push(work.peak_overlay_bytes)
+        t.reread.push(work.reread_edges)
+        t.patches.push(work.delta_rows)""")
+        for stem in ("build", "index", "pair"):
+            folder = "graph" if stem == "index" else "pilot"
+            (root/folder/f"bench_{stem}.blood").write_bytes(Path(f"scripts/graph-{stem}.blood").read_bytes())
+        history = history.replace("vein.lab_pairs(", "pair_times(").replace("fails {", "fails { Failure,")
+        (root/"pilot/bench_history.blood").write_text(history)
+    (root/"pilot/main.blood").write_text(src)
+    sp.run(["blood", "--frozen", "build", "pilot.main", "--release", "-o", "./bench"], cwd=root, check=True)
+    return root/"bench"
+
+
+def execute(binary, case):
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as out:
+        with sp.Popen([binary, case, Path(tmp)/"store"], stdout=out) as child:
+            _, status, usage = os.wait4(child.pid, 0)
+            child.returncode = os.waitstatus_to_exitcode(status)
+            check(child.returncode == 0, f"{case} exited {child.returncode}")
+        out.seek(0)
+        return [json.loads(row) for row in out], usage.ru_maxrss
+
+
+def run(stream):
+    def record(**fields):
+        print(json.dumps(fields, separators=(",", ":")), file=stream, flush=True)
+
+    def cli(*args):
+        return sp.check_output(args, text=True).strip()
+
+    check(not cli("git", "status", "--porcelain", "--untracked-files=no"), "tracked changes")
+    head = cli("git", "rev-parse", "HEAD")
+    source, meta = make_source()
+    with tempfile.TemporaryDirectory() as tmp:
+        binaries = {v: compile_engine(Path(tmp)/v, rev, source) for v, rev in (("base", REV), ("new", head))}
+        cpu = next(l.split(":", 1)[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines()
+                   if l.startswith("model name"))
+        record(rev=head, base=REV, engine=engine(), history=meta["generated_source"],
+               utc=datetime.datetime.now(datetime.timezone.utc).isoformat(), cpu=cpu,
+               cpus=len(os.sched_getaffinity(0)), os=platform.platform(), compiler=cli("blood", "--version"),
+               binaries={v: digest(p) for v, p in binaries.items()})
+        for case, rep, version in schedule():
+            print("measure", case, rep, version, flush=True)
+            data, rss = execute(binaries[version], case)
+            record(case=case, rep=rep, version=version, rss_kib=rss, data=data)
+
+
+def numeric(seq, length, minimum=0):
+    return type(seq) is list and len(seq) == length and all(type(x) is int and minimum <= x < 2**64 for x in seq)
+
+
+def validate(case, version, values, truth):
+    check(len(values) == (24 if case == "history" else 1), f"{case} cardinality")
+    for i, t in enumerate(values):
+        if case in PAIRS:
+            expected = truth[i] if case == "history" else {"same": 0, "imports": 1}.get(case, 15)
+            check(type(t["count"]) is int and t["count"] == expected, f"{case} count")
+            check(numeric(t["work"], 4, 1) and numeric([t["build"]], 1, 1), f"{case} work")
+            check(all(numeric(t[k], 8, 1) for k in NAMES), f"{case} timing")
+            check(t["watch"] == ([1, 9, 2, 48, 2, 4] if case == "imports" else []), "watch")
+        elif case in INDEX:
+            check(t["payload"] == 786436, "CSR size")
+            check(t["directory"] == (0 if case in ("dense", "tenant") else 16388), "directory")
+            check(all(numeric(t[k], 12, 1) for k in MODES), f"{case} timing")
+        else:
+            degree = HUBS[case]
+            count = 144 if degree < 1000 else 24
+            check(all(numeric(t[k], count, 1) for k in ("refresh", "walk", "direct")), f"{case} timing")
+            check(numeric(t["cost"], count) and numeric([t["build"]], 1, 1), "cost")
+            check(numeric(t["matches"], count) and t["matches"] == hub_truth(degree)* (count//24), "hub topology")
+            check(all(numeric(t[k], count if version == "new" else 0)
+                      for k in ("peak", "reread", "patches")), "telemetry")
+            if version == "new":
+                check(max(t["peak"] + t["cost"]) <= 65536, "overlay cap")
+                if degree == 100000:
+                    check(t["patches"][0] == 1 and not any(t["reread"]), "hub reread")
+
+
+def hub_truth(n):
+    removed, added = set(), set()
+    counts = []
+    for r in range(24):
+        i = r % 8
+        if r < 8 or r >= 16:
+            if i % 2:
+                (added.add if r < 8 else added.discard)(i//2)
+            else:
+                (removed.add if r < 8 else removed.discard)(i//2 % max(1, n//2))
+        counts.append(n - len(removed) + len(added))
+    return counts
+
+
+def verify(lines):
+    header = next(lines)
+    data = {}
+    meta = json.loads(Path("experiments/graph-layout/history.jsonl").open().readline())
+    check(header["base"] == REV and header["history"] == meta["generated_source"], "base or fixture")
+    check(header["engine"] == engine() and re.fullmatch("[a-f0-9]{40}", header["rev"]), "engine")
+    check(header["compiler"].startswith("blood 0.0.28 ") and header["cpu"] and header["cpus"] > 0, "host")
+    check(all(re.fullmatch("[a-f0-9]{64}", header["binaries"][k]) for k in ("base", "new")), "binaries")
+    for case, rep, v in schedule():
+        row = next(lines, None)
+        check(row and (row["case"], row["rep"], row["version"]) == (case, rep, v), "incomplete or reordered")
+        check(numeric([row["rss_kib"]], 1, 1), "RSS")
+        validate(case, v, row["data"], [q["shared"] for q in meta["chosen"]])
+        data.setdefault((case, v), []).append(row)
+    check(next(lines, None) is None, "unexpected measurements")
+    return data
+
+
+def summarize(data):
+    failures = []
+
+    def gate(ok, name):
+        if not ok:
+            failures.append(name)
+
+    for case in PAIRS:
+        groups = list(zip(*(r["data"] for r in data[case, "new"])))
+        times = [[median(x for t in group for x in t[k]) for k in NAMES] for group in groups]
+        speed = [min(s, r)/d for s, r, d, c in times]
+        print(case, "median ns", *map(median, zip(*times)), "direct speedup", round(median(speed), 3),
+              "wins", sum(x >= 1 for x in speed), "/", len(speed))
+        goal = 1/1.05 if case in ("small", "both", "same") else 2
+        gate(median(speed) >= goal, case)
+    for case in HUBS:
+        regime = []
+        for v in ("base", "new"):
+            runs = data[case, v]
+            ts = [r["data"][0] for r in runs]
+            totals = [a+b for t in ts for a, b in zip(t["refresh"], t["walk"])]
+            ticks = [median(totals[i::3]) for i in range(3)]
+            regime.append(ticks)
+            print(case, v, "median total ns 1/8/128", *ticks, "peak KiB", max(r["rss_kib"] for r in runs),
+                  "overlay B", max(max(t["peak"] or t["cost"]) for t in ts),
+                  "refresh p95/p99 ns", *tails([x for t in ts for x in t["refresh"]]))
+        ratios = [b/a for a, b in zip(*regime)]
+        print(case, "median candidate/base", round(median(ratios), 4))
+        gate(median(ratios) <= (0.8 if HUBS[case] == 100000 else 1.05), case)
+    for case in INDEX:
+        ts = [r["data"][0] for r in data[case, "new"]]
+        times = [median(x for t in ts for x in t[k]) for k in MODES]
+        print(case, "median ns", *times, "auto/binary", round(times[0]/times[1], 4))
+        gate(times[0] <= (1.05 if case in ("dense", "tenant") else 0.85)*times[1], case)
+    check(not failures, f"missed targets {failures}")
+
+
+def tails(seq):
+    return [sorted(seq)[math.ceil(len(seq)*q)-1] for q in (0.95, 0.99)]
+
+
+if __name__ == "__main__":
+    path = Path(sys.argv[1] if len(sys.argv) > 1 else "graph.jsonl")
+    if len(sys.argv) == 1:
+        with path.open("x") as stream:
+            run(stream)
+    with path.open() as stream:
+        summarize(verify(map(json.loads, stream)))

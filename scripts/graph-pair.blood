@@ -1,0 +1,109 @@
+namespace pilot
+
+priv fn uses_fixture(mut db: vein.Database, n: u64, fan: bool, wide: bool, both: bool)
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let b = vein.Batch { vertices: [vein.Vertex { id: 0, kind: "Project" },vein.Vertex { id: 1, kind: "Project" }] }
+    for i in 0..96 {
+        b.vertices.push(vein.Vertex { id: 2+i, kind: if i == 31 { "Other" } else { "Tech" } })
+        if i < 32 { b.edges.push(vein.Edge { src: 0, label: "Uses", dst: 2+i }) }
+        if i >= 16 && i < 80 { b.edges.push(vein.Edge { src: 1, label: "Uses", dst: 2+i }) }
+    }
+    db.commit(b)?
+    for k in 0..n/256 {
+        let batch = vein.Batch {}
+        for j in 0..256 {
+            let id = k*256+j+98
+            batch.vertices.push(vein.Vertex { id, kind: if wide || both { "Tech" } else { "Project" } })
+            let src: u64 = if both { j%2 } else if wide { 1 } else { id }
+            let dst = if wide || both { id } else if fan { 18+j%8 } else { 82+j%16 }
+            batch.edges.push(vein.Edge { src, label: "Uses", dst })
+        }
+        db.commit(batch)?
+    }
+    db.flush()?
+}
+
+@derive(std.Json)
+priv struct PairTimes {
+    count: u64,
+    scalar: Vec<u64> = [],
+    rows: Vec<u64> = [],
+    direct: Vec<u64> = [],
+    csr: Vec<u64> = [],
+    work: Vec<u64> = [0,0,0,0],
+    build: u64,
+    watch: Vec<u64> = [],
+}
+
+priv fn pair_times(mut db: vein.Database, incoming: bool, a: u64, b: u64, expected: u64)
+    -> PairTimes needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let label = if incoming { "Imports" } else { "Uses" }
+    let dir: vein.Direction = if incoming { .In } else { .Out }
+    let pattern = if incoming { "MATCH (a:RepoFile)<-[:Imports]-(h:RepoFile)-[:Imports]->(b:RepoFile)" }
+        else { "MATCH (a:Project)-[:Uses]->(h:Tech)<-[:Uses]-(b:Project)" }
+    let sql = "$pattern WHERE a.id = $a AND b.id = $b RETURN "
+    let scalar = vein.Pattern.prepare("${sql}COUNT(*)")?
+    let listing = vein.Pattern.prepare("${sql}h.id")?
+    let budget = vein.QueryBudget { max_buffered_rows: 1000000, max_examined: 5000000 }
+    let start = std.perf.now_ns()
+    let p = db.dynamic_project(label,dir)?
+    let t = PairTimes { count: expected, build: std.perf.now_ns()-start }
+    for trial in 0..9 {
+        for step in 0..4 {
+            let which = (step + trial)%4
+            let begin = std.perf.now_ns()
+            let r = if which == 0 {
+                db.pattern_until(scalar,budget,{ _ => false }) catch {
+                    vein.QueryCancelled { .. } => fail Failure.WrongResult
+                    _ => ?
+                }
+            } else if which == 1 { db.pattern(listing,budget)? }
+            else if which == 2 { db.pattern(scalar,budget)? }
+            else { db.pattern_projected(scalar,p,budget)? }
+            let ns = std.perf.now_ns()-begin
+            t.work[which] = r.stats.examined
+            if which == 1 {
+                if r.rows.len() != expected { fail Failure.WrongResult }
+            } else if r.rows != [[.UInt(expected)]] { fail Failure.WrongResult }
+            if trial == 0 { continue }
+            if which == 0 { t.scalar.push(ns) }
+            else if which == 1 { t.rows.push(ns) }
+            else if which == 2 { t.direct.push(ns) }
+            else { t.csr.push(ns) }
+        }
+    }
+    if incoming {
+        let w = db.watch_trails(scalar,vein.QueryBudget {})?
+        if !w.bound_pair() || w.count() != expected { fail Failure.WrongResult }
+        t.watch = [w.count(),w.examined(),w.retained_rows(),w.logical_bytes()]
+        let e = vein.Edge { src: 0, label: "Imports", dst: 1 }
+        db.commit(vein.Batch { unlinks: [e] })?
+        let after = db.revision()?
+        db.commit(vein.Batch { edges: [e] })?
+        if db.poll_trails(mut w,1)? != 0 || w.revision() != after { fail Failure.WrongResult }
+        t.watch.push(w.examined())
+        if db.poll_trails(mut w,1)? != 1 || w.revision() != db.revision()? { fail Failure.WrongResult }
+        t.watch.push(w.examined())
+    }
+    t
+}
+
+priv fn qualify_graph(mut db: vein.Database, mode: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    if mode == "history" {
+        cochanges(mut db)?
+    } else if mode == "dense" || mode == "tenant" || mode == "spaced" || mode == "jitter" || mode == "stripes" {
+        let t = index_times(mut db,mode)?
+        std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+    } else if mode == "imports" {
+        build_fixture(mut db)?
+        let t = pair_times(mut db,true,1,3,1)?
+        std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+    } else {
+        let n: u64 = if mode == "small" || mode == "same" { 0 } else if mode == "both" { 256 } else { 32768 }
+        uses_fixture(mut db,n,mode=="fan",mode=="wide" || mode=="reverse",mode=="both")?
+        let same = mode == "same"
+        let t = pair_times(mut db,false,if mode=="reverse" { 1 } else { 0 },if same || mode=="reverse" { 0 } else { 1 },if same { 0 } else { 15 })?
+        std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+    }
+}

@@ -1,0 +1,97 @@
+namespace pilot
+
+@derive(std.Json)
+priv struct HubTimes {
+    build: u64,
+    refresh: Vec<u64> = [],
+    walk: Vec<u64> = [],
+    direct: Vec<u64> = [],
+    matches: Vec<u64> = [],
+    cost: Vec<u64> = [],
+    peak: Vec<u64> = [],
+    reread: Vec<u64> = [],
+    patches: Vec<u64> = [],
+}
+
+priv fn vertex_key(x: u64, sparse: bool) -> u64 {
+    if sparse && x > 0 { return 4294967311*x }
+    x
+}
+
+priv fn hub_times(mut db: vein.Database, n: u64, sparse: bool) -> HubTimes
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    db.commit(vein.Batch { vertices: [vein.Vertex { id: 0, kind: "Project" }] })?
+    let offset: u64 = 1
+    while offset <= n+8 {
+        let b = vein.Batch {}
+        let end = std.num.min(n+9,offset+1024)
+        for i in offset..end {
+            let id = vertex_key(i,sparse)
+            b.vertices.push(vein.Vertex { id, kind: "Tech" })
+            if i <= n { b.edges.push(vein.Edge { src: 0, dst: id, label: "Uses" }) }
+        }
+        db.commit(b)?
+        offset = end
+    }
+    db.flush()?
+    let start = std.perf.now_ns()
+    let p = db.dynamic_project("Uses",.Out)?
+    let t = HubTimes { build: std.perf.now_ns()-start }
+    let scratch = vein.Scratch.new()
+    let _ = p.walk(mut scratch,[0],1,n+10)?
+    let rounds: u64 = if n < 1000 { 144 } else { 24 }
+    for k in 0..rounds {
+        let r = k%24
+        let walks: u64 = if k%3 == 0 { 1 } else if k%3 == 1 { 8 } else { 128 }
+        let i = r%8
+        let target = if i%2 == 0 { n/2+1+(i/2)%std.num.max(1u64,n/2) } else { n+1+i/2 }
+        let edge = vein.Edge { src: 0, label: "Uses", dst: vertex_key(target,sparse) }
+        if (r < 8 && i%2 == 0) || (r >= 16 && i%2 == 1) {
+            db.commit(vein.Batch { unlinks: [edge] })?
+        } else if r < 8 || r >= 16 {
+            db.commit(vein.Batch { edges: [edge] })?
+        } else {
+            db.commit(vein.Batch { edges: [vein.Edge { src: 0, label: "Uses", dst: vertex_key(1,sparse), props: "{\"v\":$r}" }] })?
+        }
+        let begin = std.perf.now_ns()
+        db.refresh_bounded(mut p,vein.ProjectionBudget { expected_walks: walks, max_overlay_bytes: 65536 })?
+        let middle = std.perf.now_ns()
+        let count: u64 = 0
+        for j in 0..walks {
+            let w = p.walk(mut scratch,[0],1,n+10)?
+            count += w.rows.len()
+        }
+        let end_walk = std.perf.now_ns()
+        let direct = db.walk([0],"Uses",.Out,1,n+10)?
+        t.direct.push(std.perf.now_ns()-end_walk)
+        t.refresh.push(middle-begin)
+        t.walk.push(end_walk-middle)
+        t.cost.push(p.overlay_cost())
+        // candidate telemetry
+        if p.revision() != db.revision()? || count != walks*direct.rows.len() ||
+            direct != p.walk(mut scratch,[0],1,n+10)? ||
+            db.walk([0],"Uses",.Out,1,9)? != p.walk(mut scratch,[0],1,9)? { fail Failure.WrongResult }
+        t.matches.push(direct.rows.len()-1)
+    }
+    if p.changed_rows() != 0 || t.matches[rounds-1] != n { fail Failure.WrongResult }
+    t
+}
+
+pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode = args[0]
+        let db = vein.Database.create(args[1])?
+        {
+            errdefer db.close_quiet()
+            if mode == "hub3" || mode == "hub32" || mode == "hub1024" || mode == "hub100k" || mode == "sparse" {
+                let size: u64 = if mode == "hub3" { 3 } else if mode == "hub32" { 32 } else if mode == "hub1024" { 1024 } else { 100000 }
+                let t = hub_times(mut db,size,mode=="sparse")?
+                std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+            } else {
+                // other benchmarks
+            }
+        }
+        db.close()?
+    }
+}

@@ -1,0 +1,63 @@
+namespace vein
+
+// Private to an archived CI build. Check the complete CSR and compare
+// the production directory with a temporary full ID-to-slot hash map.
+pub fn graph_build_equal(a: Projection, b: Projection) -> bool {
+    a.ids == b.ids && a.offsets == b.offsets && a.targets == b.targets && a.stride == b.stride
+}
+
+pub fn Database.graph_hash_control(db: Database, label: str, dir: Direction, max_bytes: u64) -> Projection
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if max_bytes < 4 { fail Error.TooLarge }
+    let remaining = max_bytes - 4
+    let prefix = relation(label, dir)?
+    let n = prefix.len()
+    let ids: Vec<u64> = []
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, _ =>
+        if k.len() != 9 { fault = .Some(.Corrupt) }
+        else if remaining < 12 || ids.len() == std.u32.MAX.to_u64() { fault = .Some(.TooLarge) }
+        else {
+            remaining -= 12
+            ids.push(std.bytes.load_u64_be(k, 1))
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    let slots: Map<u64,u32> = Map.new()
+    for i in 0..ids.len() { slots.insert(ids[i],i.to_u32()) }
+    let offsets: Vec<u32> = Vec.with_capacity(ids.len() + 1)
+    let targets: Vec<u32> = []
+    // Prefix keys are already in (source, destination) order.
+    let _ = db.raw.scan_prefix_each_while(prefix, { k, _ =>
+        if k.len() != n + 16 { fault = .Some(.Corrupt) }
+        else if remaining < 4 || targets.len() == std.u32.MAX.to_u64() { fault = .Some(.TooLarge) }
+        else {
+            remaining -= 4
+            let from = std.bytes.load_u64_be(k, n)
+            let to = std.bytes.load_u64_be(k, n + 8)
+            while offsets.len() < ids.len() && ids[offsets.len()] <= from {
+                offsets.push(targets.len().to_u32())
+            }
+            if offsets.is_empty() || ids[offsets.len() - 1] != from { fault = .Some(.Corrupt) }
+            else if slots.lookup(to) is .Some(dst) { targets.push(dst) }
+            else { fault = .Some(.Corrupt) }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    while offsets.len() <= ids.len() { offsets.push(targets.len().to_u32()) }
+    // Regular graphs may skip indirect loads of per-row offsets. Check all
+    // boundaries once during construction, including empty and trailing rows.
+    let stride: u64 = 0
+    if !ids.is_empty() && targets.len() % ids.len() == 0 {
+        stride = targets.len() / ids.len()
+        for i in 0..ids.len() {
+            if offsets[i].to_u64() != i * stride {
+                stride = 0
+                break
+            }
+        }
+    }
+    Projection { ids, offsets, targets, stride }
+}

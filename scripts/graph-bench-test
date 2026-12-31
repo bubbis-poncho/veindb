@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Reject malformed measurements before making any performance decisions."""
+import runpy
+
+bench = runpy.run_path("scripts/graph-bench")
+
+
+def reject(case, data, **changes):
+    try:
+        bench["validate"](case, "new", [dict(data, **changes)], [])
+    except ValueError:
+        return
+    raise AssertionError(changes)
+
+
+hub = dict(build=1, **{k: [1]*24 for k in ("refresh", "walk", "direct", "patches", "cost", "peak")},
+           reread=[0]*24, matches=bench["hub_truth"](100000))
+index = dict(directory=16388, payload=786436, **{k: [2]*12 for k in bench["MODES"]})
+pair = dict(count=1, build=1, work=[9]*4, watch=[1, 9, 2, 48, 2, 4], **{k: [3]*8 for k in bench["NAMES"]})
+for name, data in [("sparse", hub), ("jitter", index), ("imports", pair)]:
+    bench["validate"](name, "new", [data], [])
+reject("sparse", hub, peak=[65537]*24)
+reject("sparse", hub, reread=[0]*23+[1])
+reject("sparse", hub, matches=[100000]*24)
+reject("jitter", index, plain=[1]*11)
+reject("jitter", index, directory=0)
+reject("imports", pair, watch=[])
+reject("imports", pair, count=True)
+reject("imports", pair, scalar=[0]*8)
+print("graph-bench controls passed")
