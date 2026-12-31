@@ -7,7 +7,7 @@ description: Build apps, queries, and embedded storage with VeinDB — a compact
 
 In-process embedded multi-model database written in [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). One application owns each store directory. The core uses filesystem access only (`caps: [.Fs]`).
 
-> **VeinDB 0.4.0 alpha.** Use a trusted local filesystem and keep source data rebuildable. Blood 0.0.25 stores can contain incompatible SST v3 files. Preserve those directories and rebuild from source in fresh directories.
+> **VeinDB 0.5.0 alpha.** Use a trusted local filesystem and keep source data rebuildable. Blood 0.0.25 stores can contain incompatible SST v3 files. Preserve those directories and rebuild from source in fresh directories.
 
 For all-word, phrase or weighted text search, see the [lexical guide](../../docs/LEXICAL.md). Keep a `vein_text.Cache` across requests on committed main. Use `db.search_postings` for direct lookups on a declared word index. [Client operation 41](../../bindings/WORKFLOWS.md#lexical-search) requires an idle v2 writer.
 
@@ -155,7 +155,7 @@ let agg = sub.total("A") // Option<vein.Aggregate { count, sum }>
 
 For historical point reads, use `db.vertex_as_of(id, revision)?` or `WHERE id=? AS OF REVISION ?`. To stream the newest matching rows, declare the sort field in `Index.descending` and use equality predicates on preceding fields. See [query planning](../../docs/query.md).
 
-Use [incremental watches](../../docs/WATCH.md) for ordered windows (`watch_ranked`), single-hop links (`watch_neighbors`) and exact cosine results (`watch_vectors`). Size the ranked watch budget for all qualifying rows. After reopening a store or losing the retained cursor, create a new watch.
+Use [incremental watches](../../docs/WATCH.md) for ordered windows (`watch_ranked`), single-hop links (`watch_neighbors`) and exact cosine results (`watch_vectors`). Size the ranked watch budget for all qualifying rows. Use [watch_join](../../docs/JOIN_WATCH.md) for a foreign-key join grouped by a parent field. A native row watch can [acknowledge a checkpoint and resume](../../docs/RESUME.md) while its revision is retained and the store identity matches. Reseed other watches after reopening. Use an ordered change feed when every transition matters.
 
 ### Transactions, Savepoints & Optimistic Concurrency
 ```blood

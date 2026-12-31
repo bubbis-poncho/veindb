@@ -188,7 +188,7 @@ pub fn handle_mcp_line(mut db: vein.Database, line: str) -> Option<str>
     let id_bytes = c.field("id").raw() catch { std.json.Bad { .. } => return .None }
     let id_json = std.text.from_utf8_slice(id_bytes) catch { std.Malformed { .. } => return .None }
     if method == "initialize" {
-        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"veindb-agent-brain\",\"version\":\"0.4.0\"}}}")
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"veindb-agent-brain\",\"version\":\"0.5.0\"}}}")
     }
     if method == "ping" {
         return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{}}")

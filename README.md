@@ -21,12 +21,18 @@ Say you want to find articles about energy, filter them by vector similarity, an
 within two hops of a collaborator. [One SQL query](#one-engine-every-model) can do all three
 against the same snapshot. You can also branch the store, try an edit, and inspect the diff before merging.
 
-> **[v0.4.0 alpha](https://github.com/bubbis-poncho/veindb/releases/tag/v0.4.0)** · One process owns each store on a trusted local filesystem. The disk format can still change.
+> **[v0.5.0 alpha](https://github.com/bubbis-poncho/veindb/releases/tag/v0.5.0)** · One process owns each store on a trusted local filesystem. The disk format can still change.
 > See the [current limits](#honest-boundaries-alpha) before using VeinDB with data you need to keep.
 >
 > **Upgrading from Blood 0.0.25?** Keep your old directories untouched. Rebuild stores and disk projections from source data in fresh directories. The [new `kv` table format](https://github.com/anomalyco/blood/releases/tag/v0.0.26) rejects SST v3 tables with `Error.Corrupt`.
 
 ## The Receipts
+
+**VeinDB 0.5.0.** [Incremental grouped joins](docs/JOIN_WATCH.md) and
+[resumable row watches](docs/RESUME.md) are available. With 1M synthetic
+rows, 32 subscriptions polled matching edits 4.64× faster than in 0.4.0.
+Replaying the full backlog took slightly longer. See the [measurements
+and upgrade guide](docs/RELEASE-0.5.0.md).
 
 **VeinDB 0.4.0.** [Native lexical search](docs/LEXICAL.md) adds explicit
 all-word queries, phrases, filters and highlighted excerpts. In a synthetic
@@ -113,7 +119,7 @@ let past = db.read(
 
 ### 3. Live Reactive Grouped Subscriptions & Reusable Graph Walks
 
-On the unreleased Wave 11 branch, maintain [counts and sums across a join](docs/JOIN_WATCH.md) with
+Maintain [counts and sums across a join](docs/JOIN_WATCH.md) with
 `watch_join` or the [five client bindings](bindings/WORKFLOWS.md#grouped-joins).
 [Native row checkpoints](docs/RESUME.md) support explicit acknowledgment
 and restart. See the [Wave 11 assessment](docs/WAVE-11.md) for when

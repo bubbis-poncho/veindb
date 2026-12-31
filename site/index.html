@@ -87,7 +87,7 @@
         <div class="hero-copy">
           <div class="kicker">
             <svg width="14" height="19" viewBox="0 0 20 29" fill="currentColor" aria-hidden="true"><path d="M10 0C8 6 0 12 0 19A10 10 0 1 0 20 19C20 12 12 6 10 0Z"/></svg>
-            Built in Blood <span aria-hidden="true">/</span> v0.4.0 alpha
+            Built in Blood <span aria-hidden="true">/</span> v0.5.0 alpha
           </div>
           <h1>Yet another database<br />that <em>no-one</em> asked for.</h1>
           <p>VeinDB is an embedded database written in Blood. Query tables, traverse graphs and search text and vectors in one process. No server required.</p>
@@ -118,8 +118,8 @@
         <div class="section-head">
           <span class="eyebrow">Quickstart</span>
           <h2>Run it locally.</h2>
-          <p>Install <a href="https://github.com/bubbis-poncho/veindb/blob/main/CONTRIBUTING.md#prerequisites">Blood 0.0.28</a> and try the demo on Linux. You can also download the <a href="https://github.com/bubbis-poncho/veindb/releases/tag/v0.4.0">Linux x86-64 bundle or Python wheel</a>.</p>
-          <p>Keep existing stores untouched. Rebuild data in a fresh directory because the new storage engine rejects older SST v3 tables.</p>
+          <p>Install <a href="https://github.com/bubbis-poncho/veindb/blob/main/CONTRIBUTING.md#prerequisites">Blood 0.0.28</a> and try the demo on Linux. You can also download the <a href="https://github.com/bubbis-poncho/veindb/releases/tag/v0.5.0">Linux x86-64 bundle or Python wheel</a>.</p>
+          <p>Back up existing stores. The format is unchanged from 0.4.0. Rebuild older SST v3 stores from source in fresh directories.</p>
         </div>
         <div class="command-box">
           <div class="command-tabs" role="tablist" aria-label="Quickstart method">
@@ -212,6 +212,7 @@ blood pkg fetch &amp;&amp; scripts/check
         <div class="section-head">
           <span class="eyebrow">The receipts</span>
           <h2>How fast is it?</h2>
+          <p>On a million synthetic rows, 32 subscriptions polled matching edits 4.64× faster in <a href="https://github.com/bubbis-poncho/veindb/blob/main/docs/RELEASE-0.5.0.md">VeinDB 0.5.0</a>. Replaying the full backlog took 5.76 seconds, up from 5.63.</p>
           <p>With one million synthetic documents, <a href="https://github.com/bubbis-poncho/veindb/blob/main/docs/RELEASE-0.4.0.md">VeinDB 0.4.0</a> reduced median repeated lookup time for a word in every document from 375.6 ms to 9.1 ms. The first lookup took 88.4 ms. See the <a href="https://github.com/bubbis-poncho/veindb/blob/main/docs/LEXICAL.md">guide to phrases, filters and excerpts</a>.</p>
           <p>In a 10-million-item test, <a href="https://github.com/bubbis-poncho/veindb/blob/main/docs/RELEASE-0.3.0.md">VeinDB 0.3.0</a> reduced peak worker memory through a head checkpoint from 4.56 GiB to 3.21 GiB. Smaller checkpoints can take longer.</p>
           <p>In <a href="https://github.com/bubbis-poncho/veindb/blob/main/docs/RELEASE-0.2.1.md">VeinDB 0.2.1</a>, a branch at the current revision used 32 MiB of peak worker memory through deletion on one million indexed items, down from 508 MiB. Checkpointing still builds a full image.</p>

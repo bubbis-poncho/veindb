@@ -2,7 +2,9 @@
 
 All notable changes to **VeinDB** are documented here.
 
-## Unreleased
+## [0.5.0](https://github.com/bubbis-poncho/veindb/releases/tag/v0.5.0) — Alpha
+
+- [Release measurements and upgrade guide](docs/RELEASE-0.5.0.md).
 
 - [Wave 11](docs/WAVE-11.md) adds filtered grouped join watches to Blood and all five clients. Existing subscriptions reuse a bounded journal cache.
 - Signed sums now tolerate intermediate overflow when the final total fits. Final overflow still fails before publication.
