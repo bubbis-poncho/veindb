@@ -49,6 +49,17 @@ test "metadata and ID restrictions precede top k and preserve global scores" {
         request.config.options.fields[0].weight = 2.0
         assert search(mut db, mut cache, request)?[0].score == 2.0 * filtered[0].score
         assert cache.stats().builds == 2
+        request.query.limit = 0
+        request.config.max_examined = 0
+        let rejected = try {
+            let _ = search(mut db, mut cache, request)?
+            false
+        } catch {
+            vein.Error.InvalidRecord => true
+            e => fail e
+        }
+        assert rejected && cache.stats().bytes > 0
+        request.query.limit = 1
         request.config.max_examined = 5
         let limited: Option<Vec<lexical.Hit>> = try search(mut db, mut cache, request)
         assert limited.is_none()
@@ -122,5 +133,28 @@ test "failed refresh never serves a stale result and can recover by coalescing" 
         for _ in 0..3 { other.commit(vein.Batch { vertices: [article(4, "fox", "b")] })? }
         assert other.revision()? == db.revision()?
         assert search(mut other, mut cache, req)?[0].id == 4 && cache.stats().builds == 2
+    }
+}
+
+test "long revision and edit tails fall back to a bounded current scan" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tail")?
+        defer tmp.close_quiet()
+        let db = vein.Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let cache = Cache.new()
+        let req = request_for("fox")
+        req.config.max_examined = 1
+        db.commit(vein.Batch { vertices: [article(1, "owl", "x")] })?
+        assert search(mut db, mut cache, req)?.is_empty()
+        db.commit(vein.Batch { vertices: [article(1, "cat", "y")] })?
+        db.commit(vein.Batch { vertices: [article(1, "fox", "x")] })?
+        assert search(mut db, mut cache, req)?[0].id == 1
+        assert cache.stats().builds == 2
+        db.migrate(vein.Catalog { version: 1 })?
+        db.migrate(vein.Catalog { version: 2 })?
+        assert search(mut db, mut cache, req)?[0].id == 1
+        assert cache.stats().builds == 3 && cache.stats().refreshes == 0
+        assert search(mut db, mut cache, req)?[0].id == 1 && cache.stats().hits == 1
     }
 }

@@ -188,11 +188,11 @@ In Python pass `db.lexical_search(**request)` with a dictionary.
 ```
 
 Fields name string properties. The default weight is 1.0, analyzer
-`Legacy`, mode `Any` and limit 10. Enable positions for phrase queries.
+`Legacy`, mode `Any` and limit 10. Positions are optional. Without them, the engine rechecks token order in the stored text.
 Set `query.ids` to an array of allowed unsigned vertex IDs. An empty
 array admits no hits. Omit the field for unrestricted IDs. The optional
 `filters` array requires every listed string property to equal its value
-before ranking. Send plain string values without additional JSON quoting.
+before admitting a hit to the top results. Send plain string values without additional JSON quoting.
 
 Each hit has `id`, `score` and `snippets`. Snippets are disabled unless
 `snippet_bytes` is positive. Each snippet contains `field`, `text`, the

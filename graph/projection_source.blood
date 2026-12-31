@@ -32,5 +32,7 @@ pub fn Database.changed_vertices(mut db: Database, after: u64, max_examined: u64
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let head = db.revision()?
     if after > head || after < db.history_start()? { fail Error.Conflict }
+    // Empty and edge-only batches still cost a journal read.
+    if head - after > max_examined { fail Error.TooLarge }
     search_changes(mut db, after, head, max_examined)?
 }

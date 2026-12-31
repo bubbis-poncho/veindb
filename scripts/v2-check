@@ -6,9 +6,9 @@ dest=${1:?Supply a new directory for the results}
 if [[ -e "$dest/inputs.sha256" ]]; then echo "Use a fresh output directory" >&2; exit 2; fi
 mkdir -p "$dest"
 inputs() {
-    sha256sum workspace.blood package.lock graph/*.blood pilot/*.blood profiles/*.blood cabi/*.{blood,c} examples/*/*.blood \
+    sha256sum workspace.blood package.lock graph/*.blood lexical/*.blood vein_text/*.blood pilot/*.blood profiles/*.blood cabi/*.{blood,c} examples/*/*.blood \
       bindings/*.{py,h,hpp,c,cpp} bindings/go/*.{go,mod} bindings/rust/Cargo.{lock,toml} bindings/rust/src/*.rs \
-      scripts/{check,smoke,abi-check,profile-check,feature-check,modularity-check,durable,v2-check,v2-trials}
+      scripts/{check,lexical-check,smoke,abi-check,profile-check,feature-check,modularity-check,durable,v2-check,v2-trials}
 }
 inputs > "$dest/inputs.sha256"
 scripts/check > "$dest/check.log" 2>&1

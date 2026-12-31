@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# The reusable library must work in a fresh single-package workspace without kv or VeinDB.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -r -- "$work"' EXIT
+mkdir "$work/lexical"
+cp lexical/*.blood "$work/lexical/"
+cat >"$work/workspace.blood" <<'BLOOD'
+Workspace {
+    members: ["lexical"]
+    toolchain: "0.0.28"
+}
+BLOOD
+cd "$work"
+blood test

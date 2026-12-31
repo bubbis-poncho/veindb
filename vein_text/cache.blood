@@ -67,9 +67,14 @@ priv fn build(db: vein.Database, config: Config) -> lexical.Index
     index
 }
 
-priv fn refresh(mut db: vein.Database, mut cache: Cache, config: Config)
+priv fn refresh(mut db: vein.Database, mut cache: Cache, config: Config) -> bool
     needs { std.sys.Fs } fails { vein.Error, kv.Error } {
-    let changes = db.changed_vertices(cache.stats.revision, config.max_examined)?
+    // A long tail can repeat the same ID many times. A rebuild may still
+    // fit. Only the enumeration budget permits this fallback.
+    let changes = db.changed_vertices(cache.stats.revision, config.max_examined) catch {
+        vein.Error.TooLarge => return false
+        e => fail e
+    }
     let docs: Vec<lexical.Document> = []
     let removed: Vec<u64> = []
     let remaining = config.options.max_bytes
@@ -89,6 +94,7 @@ priv fn refresh(mut db: vein.Database, mut cache: Cache, config: Config)
     }
     cache.indexes[0].apply(docs, removed) catch { e => fail translate(e) }
     cache.stats.refreshes += 1
+    true
 }
 
 priv fn same_config(prior: Option<Config>, config: Config) -> bool {
@@ -109,11 +115,13 @@ priv fn ready(mut db: vein.Database, mut cache: Cache, config: Config)
     if config.kind.is_empty() { fail vein.Error.InvalidRecord }
     let owner = db.projection_owner()
     let head = db.revision()?
+    let updated = false
     if !cache.indexes.is_empty() && cache.owner == owner && same_config(cache.config, config) &&
        cache.stats.revision <= head && cache.stats.revision >= db.history_start()? {
         if cache.stats.revision == head { cache.stats.hits += 1; return }
-        refresh(mut db, mut cache, config)?
-    } else {
+        updated = refresh(mut db, mut cache, config)?
+    }
+    if !updated {
         cache.indexes.clear()
         cache.stats.bytes = 0
         let fresh = build(db, config)?
@@ -139,6 +147,11 @@ priv fn accepts(row: vein.Vertex, filters: Vec<Equals>) -> bool fails { vein.Err
 
 pub fn search(mut db: vein.Database, mut cache: Cache, request: Request) -> Vec<lexical.Hit>
     needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    if request.query.limit == 0 || (request.query.text.is_empty() && request.query.phrases.is_empty()) {
+        fail vein.Error.InvalidRecord
+    }
+    for phrase in request.query.phrases { if phrase.is_empty() { fail vein.Error.InvalidRecord } }
+    for filter in request.filters { if filter.field.is_empty() { fail vein.Error.InvalidRecord } }
     ready(mut db, mut cache, request.config)?
     if request.filters.is_empty() {
         return cache.indexes[0].search(request.query) catch { e => fail translate(e) }
