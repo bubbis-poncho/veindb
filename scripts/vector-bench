@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Measure the production vector-batch pilot or replay a saved qualification."""
+from datetime import datetime, timezone
+from pathlib import Path
+from statistics import median
+import argparse
+import copy
+import gzip
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import struct
+import subprocess as sp
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path("experiments/batched-vectors").resolve()))
+from batch_overlap import code_workload, REV
+
+ARCHIVE = 'glove-wiki-gigaword-100.gz'
+URL = 'https://github.com/piskvorky/gensim-data/releases/download/glove-wiki-gigaword-100/' + ARCHIVE
+DIGEST = '4934d4708bf3d65f28fc984dbbfa18af9cbd2505d166a7258a1a957808559b43'
+MODES = ['bounded', 'scalar_packed', 'batch_packed', 'flat', 'batch_flat', 'scalar_flat', 'cap512', 'cap2048']
+WORK = {
+    # Shape, corpus size, dimension, group width, k
+    'code1': ('code',1023,384,1,5), 'code8': ('code',1023,384,8,5),
+    'code16': ('code',1023,384,16,5),
+    'words8': ('glove',8192,100,8,5), 'words16': ('glove',8192,100,16,5),
+    'holdout': ('holdout',98304,100,8,10),
+    'single': ('uniform',4096,384,1,5), 'tail': ('uniform',1024,128,7,1),
+    'wide': ('uniform',1024,1536,4,10), 'mixed': ('overlap',1024,768,8,10),
+    'top64': ('near',4096,384,8,64), 'top100': ('skew',2048,384,16,100),
+    'ties': ('identical',256,384,16,5), 'boundary': ('threshold',1024,384,8,5),
+    'filtered': ('filtered',4096,384,8,5), 'disjoint': ('disjoint',4096,384,8,5),
+    'full': ('uniform',2048,384,32,5),
+}
+SEED = 400009
+REPEATS = 3
+TARGETS = ('code8','code16','words8','words16')
+TIMES = ('ingest_ns','open_ns','flat_build','packed_build','first_flat','first_packed',
+         'exhaustive_ns','flat_refresh','packed_refresh','rebuild_ns','output_ns')
+
+
+def require(ok, label):
+    if not ok:
+        raise ValueError(f'vector-bench: {label}')
+
+
+def number(n):
+    return type(n) is int and n >= 0
+
+
+def sha(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for chunk in iter(lambda: f.read(1024*1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def engine():
+    paths = [Path(p) for p in ('workspace.blood','package.lock','scripts/vector-bench',
+                                'scripts/graph-rss.c','experiments/batched-vectors/batch_overlap.py')]
+    for d in ('graph','pilot'):
+        paths += sorted(Path(d).glob('*.blood'))
+    return hashlib.sha256(''.join(f'{p} {sha(p)}\n' for p in paths).encode()).hexdigest()
+
+
+def cli(*args):
+    return sp.check_output(args, text=True).strip()
+
+
+def inputs(root, archive):
+    if not archive.exists():
+        archive.parent.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=archive.parent) as tmp:
+            src = Path(tmp)/ARCHIVE
+            sp.run(['curl','-fsSL','--retry','3','--max-time','300',URL,'-o',src],check=True)
+            require(sha(src)==DIGEST,'download checksum')
+            src.rename(archive)
+    require(sha(archive)==DIGEST,'GloVe checksum')
+    with gzip.open(archive,'rb') as data:
+        require(data.readline().strip()==b'400000 100','GloVe header')
+        with (root/'glove').open('wb') as small, (root/'holdout').open('wb') as big:
+            for i in range(10000+98304+8):
+                vector = list(map(float,data.readline().split()[-100:]))
+                require(len(vector)==100 and all(map(math.isfinite,vector)), 'coordinates')
+                if i < 8192+16:
+                    small.write(struct.pack('>100d',*vector))
+                if i >= 10000:
+                    big.write(struct.pack('>100d',*vector))
+    x,q,_ = code_workload(raw=True)
+    require((len(x),len(q))==(1023,16),'source fixture')
+    with (root/'code').open('wb') as f:
+        for v in x+q:
+            f.write(struct.pack('>384d', *v))
+    return {shape:sha(root/shape) for shape in ('code','glove','holdout')}
+
+
+def ordered(rep):
+    names=list(WORK)
+    if rep==1:
+        return names[::-1]
+    if rep==2:
+        return names[8:]+names[:8]
+    return names
+
+
+def run(stream, archive):
+    require(not cli('git','status','--porcelain','--untracked-files=no'),'uncommitted source')
+    def save(row):
+        print(json.dumps(row,separators=(',',':'),allow_nan=False),file=stream,flush=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp)
+        fixtures=inputs(root,archive)
+        sp.run(['cc','-std=c11','-O2','-Wall','-Wextra','-Werror','scripts/graph-rss.c',
+                '-o',root/'rss'],check=True)
+        exe=root/'batch'
+        sp.run(['blood','--frozen','build','pilot.main','--release','-o',exe],check=True)
+        cpu=next(l.split(':',1)[1].strip() for l in Path('/proc/cpuinfo').read_text().splitlines()
+                 if l.startswith('model name'))
+        llc=Path('/sys/devices/system/cpu/cpu0/cache/index3/size')
+        save(dict(engine=engine(),revision=cli('git','rev-parse','HEAD'),binary=sha(exe),source=REV,
+                  compiler=cli('blood','--version'),lock=sha('package.lock'),cpu=cpu,host=platform.platform(),
+                  visible=len(os.sched_getaffinity(0)),llc=llc.read_text().strip() if llc.exists() else 'unknown',
+                  utc=datetime.now(timezone.utc).isoformat(),modes=MODES,fixtures=fixtures,glove=DIGEST,
+                  seed=SEED,work=WORK))
+        for rep in range(REPEATS):
+            for name in ordered(rep):
+                shape,n,d,b,k=WORK[name]
+                with tempfile.TemporaryDirectory() as temp:
+                    source=''
+                    if shape in fixtures:
+                        path=root/shape
+                        if shape in ('code','glove') and b<16:
+                            reduced=Path(temp)/'input'
+                            reduced.write_bytes(path.read_bytes()[:(n+b)*d*8])
+                            path=reduced
+                        source=str(path)
+                    cfg=dict(shape=shape,n=n,dims=d,width=b,k=k,seed=SEED,rotation=rep*3,
+                             path=str(Path(temp)/'db'),file=source)
+                    print('trial',rep,name,flush=True)
+                    lines=sp.check_output([root/'rss',exe,'vector-batch',json.dumps(cfg)],text=True).splitlines()
+                    require(len(lines)==2,'pilot output')
+                    trial=json.loads(lines[0])
+                    validate(name,trial)
+                    save(dict(name=name,rep=rep,rss_kib=int(lines[1]),trial=trial))
+
+
+FIXTURES = {'code':'47b495a214130124fd93b088df16f2f67724e52ec1469493a7a911cbb6cb2ec4',
+            'glove':'3a8de6381477c10e7430d5953fb76a0f191cf6bc60dbb27f56462f369bc81564',
+            'holdout':'353e414c1b9a60ef23021cbe55cab794e34edcd545c73a18917b85c5607e574a'}
+
+
+def validate(name,t):
+    shape,n,d,b,k=WORK[name]
+    rows=t['rows']
+    eligible=n//b if shape in ('filtered','disjoint') else n
+    require(all(number(t[f]) and t[f]>0 for f in TIMES),'missing stage')
+    require(0<t['packed_bytes']<t['flat_bytes'] and t['flat_bytes']>=n*d*8,'projection size')
+    require([r['mode'] for r in rows]==list(range(len(MODES))),'mode order')
+    counts=rows[0]['qualified']
+    require(len(counts)==b and all(number(x) and x<=eligible for x in counts),'qualification counts')
+    if shape!='threshold':
+        require(counts==[eligible]*b,'unfiltered threshold count')
+    require(len(t['truth'])==b,'ordered result count')
+    for j,hits in enumerate(t['truth']):
+        require(len(hits)==min(counts[j],k),'truncated hits')
+        ids=set()
+        order=[]
+        for hit in hits:
+            i=hit['id']
+            s=hit['score']
+            require(number(i) and 1<=i<=n and i not in ids,'id')
+            ids.add(i)
+            if shape in ('filtered','disjoint'):
+                require((i-1)%b==(0 if shape=='filtered' else j),'disallowed id')
+            require(type(s) in (float,int) and math.isfinite(s) and -1<=s<=1 and
+                    s==hit['cosine'] and hit['lexical']==0,'score')
+            if shape=='threshold':
+                require(s>0 or (s==0 and j%2==1),'threshold')
+            order.append((-s,i))
+        require(order==sorted(order),'tie order')
+        if shape=='identical':
+            require(ids==set(range(1,k+1)), 'duplicate-vector tie')
+    for i,r in enumerate(rows):
+        require(len(r['ns'])==8 and all(number(ns) and ns>0 for ns in r['ns']),'timing series')
+        require(r['qualified']==counts,'mode counts')
+        require(all(number(r[f]) for f in ('reads','logical','ambiguous','pending','peak','target')),'work')
+        require(r['reads']<=r['logical']<=eligible*b and r['ambiguous']<=r['logical'],'reads')
+        if i in (0,1):
+            require(r['logical']==r['reads'],'scalar reads')
+        if i in (3,4,5):
+            require(r['logical']==r['target']==r['pending']==0,'flat work')
+        if i not in (0,3):
+            require(0<r['peak']<=134217728,'budget')
+        if i in (1,2,6,7):
+            expected=2048 if i==7 or (i==2 and k*b>=256) else 512
+            require(r['target']==expected and r['pending']<=expected-1+(1 if i==1 else b),'capacity')
+            require(r['reads']<=eligible*(b if i==1 or shape=='disjoint' else 1),'sharing')
+            if shape=='identical':
+                require(r['logical']==n*b and r['reads']==(n*b if i==1 else n),'unsafe tie pruning')
+    explicit=7 if rows[2]['target']==2048 else 6
+    require(all(rows[2][f]==rows[explicit][f] for f in rows[2] if f not in ('ns','mode')),'automatic sizing')
+
+
+def summarize(file):
+    header,*body=[json.loads(line) for line in Path(file).read_text().splitlines()]
+    require(header['engine']==engine() and header['lock']==sha('package.lock') and
+            header['source']==REV and header['compiler'].startswith('blood 0.0.28 ') and
+            re.fullmatch('[a-f0-9]{40}',header['revision']) and
+            re.fullmatch('[a-f0-9]{64}',header['binary']), 'revision, lock or compiler')
+    require(header['modes']==MODES and header['glove']==DIGEST and header['fixtures']==FIXTURES
+            and header['work']=={k:list(v) for k,v in WORK.items()} and header['seed']==SEED,'workloads')
+    require(header['cpu'] and header['host'] and header['visible']>0 and header['utc'],'host')
+    schedule=[(r,name) for r in range(REPEATS) for name in ordered(r)]
+    require(len(body)==len(schedule),'coverage')
+    cases={name:[] for name in WORK}
+    for obs,(rep,name) in zip(body,schedule):
+        require((obs['rep'],obs['name'])==(rep,name) and number(obs['rss_kib']) and obs['rss_kib']>0,'schedule or RSS')
+        t=obs['trial']
+        validate(name,t)
+        if cases[name]:
+            prev=cases[name][0]['trial']
+            require(all(t[f]==prev[f] for f in ('truth','flat_bytes','packed_bytes')),'unstable result')
+            for left,right in zip(prev['rows'],t['rows']):
+                require(all(left[f]==right[f] for f in left if f!='ns'),'unstable work')
+        cases[name].append(obs)
+    print(header['revision'], header['cpu'], 'LLC reported', header['llc'])
+    print('case | median group ms',*MODES,'| physical reads bounded/scalar/auto | paired ratios flat/batch, bounded/batch, scalar/batch | RSS KiB')
+    misses=[]
+    for name,runs in cases.items():
+        def series(i):
+            return [x for run in runs for x in run['trial']['rows'][i]['ns']]
+        def ratio(i,j):
+            return median(a/b for a,b in zip(series(i),series(j)))
+        rows=runs[0]['trial']['rows']
+        speed=(ratio(3,4),ratio(0,2),ratio(1,2))
+        print(name,'|',*(f'{median(series(i))/1e6:.3f}' for i in range(len(MODES))),
+              '|',*(r['reads'] for r in rows[:3]),'|',*(f'{v:.2f}' for v in speed),
+              '|',max(run['rss_kib'] for run in runs))
+        if name in TARGETS:
+            for v,limit,mode in zip(speed,(1.5,2.,1.25),('flat','vs-bounded','vs-strong-scalar')):
+                if v<limit:
+                    misses.append(f'{name} {mode} {v:.3f}x below {limit}x')
+        if name in ('single','code1') and ratio(0,1)<1.5:
+            misses.append(f'{name} scalar {ratio(0,1):.3f}x below 1.5x')
+    print('verified',len(body),'fresh processes. Automatic dispatch stays disabled.')
+    require(not misses,'speed targets missed: '+', '.join(misses))
+
+
+def self_test():
+    rows=[]
+    for i in range(len(MODES)):
+        cap=2048 if i==7 else 512 if i in (1,2,6) else 0
+        reads=0 if i in (3,4,5) else 4096 if i in (0,1) else 256
+        rows.append(dict(mode=i,reads=reads,logical=4096 if reads else 0,ns=[1]*8,ambiguous=0,
+                         peak=128,pending=0,target=cap,qualified=[256]*16))
+    good=dict(rows=rows,packed_bytes=182528,flat_bytes=868608,
+              truth=[[dict(id=j+1,score=1.,cosine=1.,lexical=0.) for j in range(5)] for _ in range(16)],
+              **dict.fromkeys(TIMES,1))
+    validate('ties',good)
+    for field,value in [('ns',[1]*7),('ns',[0]*8),('target',0),('peak',1<<30),('pending',900),
+                        ('reads',255),('logical',4095),('qualified',[255]*16),('ambiguous',4097)]:
+        bad=copy.deepcopy(good)
+        bad['rows'][2][field]=value
+        try:
+            validate('ties',bad)
+        except ValueError:
+            continue
+        raise AssertionError(field)
+    for field,value in [('id',6),('score',-0.1),('cosine',2.0),('lexical',1.0)]:
+        bad=copy.deepcopy(good)
+        bad['truth'][0][0][field]=value
+        try:
+            validate('ties',bad)
+        except ValueError:
+            continue
+        raise AssertionError(field)
+    print('vector-bench controls and 13 adverse receipts passed')
+
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser()
+    g=p.add_mutually_exclusive_group()
+    g.add_argument('--replay',type=Path)
+    g.add_argument('--self-test',action='store_true')
+    p.add_argument('--archive',type=Path,default=Path('.blood/archives')/ARCHIVE)
+    args=p.parse_args()
+    if args.self_test:
+        self_test()
+    elif args.replay:
+        summarize(args.replay)
+    else:
+        with Path('vectors.jsonl').open('x') as out:
+            run(out,args.archive)
+        summarize('vectors.jsonl')
