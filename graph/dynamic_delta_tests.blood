@@ -159,3 +159,74 @@ test "read hint compacts dense edits once and later sparse changes reuse the pac
         check_adjacency(mut db, packed, mut s, [1])?
     }
 }
+
+test "repeated updates retire both packed and sparse overlays on exact restoration" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("delta-controls")?
+        defer tmp.close_quiet()
+        let sizes: Vec<u64> = [3,32,1024]
+        for n in sizes {
+            let db = Database.create(tmp.join("source-$n")?)?
+            defer db.close_quiet()
+            let batch = adjacency_hub(n)
+            for i in 0..4 { batch.vertices.push(named(3 + 2*i,"odd-$i")) }
+            db.commit(batch)?
+            let p = db.dynamic_project("Imports", .Out)?
+            let s = Scratch.new()
+            let initial = p.walk(mut s, [1], 1, n + 4)?
+            for round in 0..24 {
+                let step = (round % 8) / 2
+                let even = 2 + 2*(step % n)
+                let odd = 3 + 2*step
+                if round >= 8 && round < 16 {
+                    let edge = imports(1,3)
+                    edge.props = "{\"rev\":$round}"
+                    db.commit(Batch { edges: [edge] })?
+                } else if (round < 8) == (round % 2 == 0) {
+                    let id = if round < 8 { even } else { odd }
+                    db.commit(Batch { unlinks: [imports(1,id)] })?
+                } else {
+                    let id = if round < 8 { odd } else { even }
+                    db.commit(Batch { edges: [imports(1,id)] })?
+                }
+                db.refresh_bounded(mut p, ProjectionBudget { max_overlay_bytes: 65536 })?
+                if n == 1024 { assert p.last_refresh().reread_rows == 0 }
+                let fresh = db.project("Imports", .Out)?
+                let caps: Vec<u64> = [9, n + 4]
+                for cap in caps {
+                    let direct = db.walk([1], "Imports", .Out, 1, cap)?
+                    assert p.walk(mut s, [1], 1, cap)? == direct
+                    assert fresh.walk(mut s, [1], 1, cap)? == direct
+                }
+            }
+            assert p.overlay_cost() == 0 && p.changed_rows() == 0
+            assert p.walk(mut s, [1], 1, n + 4)? == initial
+            db.refresh_projection(mut p)?
+            assert p.last_refresh() == ProjectionRefresh {}
+        }
+    }
+}
+
+test "a merged incident deletion suppresses all earlier hub edits and keeps subsequent relinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("delta-merge")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(adjacency_hub(128))?
+        let p = db.dynamic_project("Imports", .Out)?
+        let s = Scratch.new()
+        db.commit(Batch { edges: [imports(1,0), imports(1,std.u64.MAX)] })?
+        db.refresh_projection(mut p)?
+        db.name_snapshot("pin")?
+        db.branch("proposal", "pin")?
+        db.revise_branch("proposal", BranchDelta {
+            deleted: [0,4], batch: Batch { vertices: [named(11,"new")], edges: [imports(1,11)] },
+        }, .Cascade)?
+        db.merge("proposal")?
+        db.commit(Batch { vertices: [named(0,"reset"), named(4,"again")], edges: [imports(1,4)] })?
+        db.refresh_projection(mut p)?
+        check_adjacency(mut db, p, mut s, [1,11])?
+        assert p.walk(mut s, [1], 1, 2)?.rows[1].id == 2
+    }
+}
