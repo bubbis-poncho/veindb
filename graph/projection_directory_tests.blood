@@ -1,0 +1,64 @@
+namespace vein
+
+test "prefix lookup preserves misses, boundary values, clustered tenants and direct dense IDs" {
+    let ids: Vec<u64> = [0,1,7,30,31,32,2147483648,4294967296,18446744073709551614,std.u64.MAX]
+    let probes: Vec<u64> = [2,6,8,29,33,2147483647,2147483649,4294967295,4294967297,18446744073709551613]
+    let modes: Vec<ProjectionLookup> = [.Bits8,.Bits12,.Bits16]
+    for mode in modes {
+        let d = projection_directory(ids,mode,std.u64.MAX)
+        assert !d.starts.is_empty()
+        for i in 0..ids.len() { assert locate_destination(ids,ids[i],d) == .Some(i) }
+        for key in probes { assert locate_destination(ids,key,d).is_none() }
+    }
+    let dense: Vec<u64> = []
+    let spaced: Vec<u64> = []
+    let concentrated: Vec<u64> = []
+    for i in 0..8192 {
+        dense.push(i)
+        spaced.push(i*4294967311+9)
+        concentrated.push((i/128)*288230376151711744 + i%128)
+    }
+    assert projection_directory(dense,.Auto,std.u64.MAX).starts.is_empty()
+    assert projection_directory(concentrated,.Auto,std.u64.MAX).starts.is_empty()
+    assert projection_directory(spaced,.Binary,std.u64.MAX).starts.is_empty()
+    assert projection_directory(spaced,.Auto,16387).starts.is_empty()
+    let table = projection_directory(spaced,.Auto,16388)
+    assert table.starts.len() == 4097
+    for i in 0..spaced.len() {
+        assert locate_destination(spaced,spaced[i],table) == .Some(i)
+        assert locate_destination(spaced,spaced[i]-1,table).is_none()
+    }
+    assert locate_destination(spaced,std.u64.MAX,table).is_none()
+}
+
+test "temporary prefix directory yields storage to targets at an exact CSR budget" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-prefix")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..300 {
+            let id = (i+1)*4294967311
+            batch.vertices.push(Vertex { id, kind: "File" })
+            batch.edges.push(Edge { src: id, label: "Uses", dst: ((i+1)%300+1)*4294967311 })
+        }
+        db.commit(batch)?
+        let directions: Vec<Direction> = [.Out,.In]
+        for dir in directions {
+            let a = db.project_with("Uses",dir,ProjectionOptions { lookup: .Binary })?
+            assert a.build_directory_bytes() == 0 && a.bytes() == 4804
+            let b = db.project_with("Uses",dir,ProjectionOptions { lookup: .Bits8, max_bytes: a.bytes() })?
+            assert b.build_directory_bytes() == 1028
+            assert b.ids == a.ids && b.offsets == a.offsets && b.targets == a.targets && b.stride == a.stride
+            let c = db.project_with("Uses",dir,ProjectionOptions { lookup: .Bits16, max_bytes: a.bytes() })?
+            assert c.build_directory_bytes() == 0 && c.targets == a.targets
+            let scratch = Scratch.new()
+            assert a.walk(mut scratch,[4294967311],400,400)? == b.walk(mut scratch,[4294967311],400,400)?
+            let failed: Option<Projection> = try db.project_with("Uses",dir,ProjectionOptions {
+                lookup: .Bits8, max_bytes: a.bytes()-1,
+            })
+            assert failed.is_none()
+        }
+    }
+}

@@ -139,7 +139,7 @@ pub fn Projection.walk(
 pub fn Projection.walk_into(p: Projection, mut scratch: Scratch, roots: [u64],
     depth: u64, limit: u64, mut result: Walk) fails { Error } {
     if limit == 0 { fail Error.InvalidLimit }
-    scratch.begin(p.ids.len())
+    begin_projection_scratch(mut scratch,p.ids.len())
     result.truncated = false
     if p.dense() && limit <= 256 {
         let cap = std.num.min(limit, p.ids.len())
@@ -204,7 +204,7 @@ pub fn Projection.walk_buffer(p: Projection, mut scratch: Scratch, roots: [u64],
         for i in 0..r.rows.len() { out[i] = r.rows[i] }
         return WalkCount { visits: r.rows.len(), truncated: r.truncated }
     }
-    scratch.begin(p.ids.len())
+    begin_projection_scratch(mut scratch,p.ids.len())
     p.dense_into(mut scratch, roots, depth, mut out)?
 }
 

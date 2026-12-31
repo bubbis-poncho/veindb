@@ -27,7 +27,7 @@ REQUIRED = {
 CORE = {"Database.commit", "Database.query", "Database.field_json", "Database.migrate"}
 MODULES = {
     "sql": ["query_sql", "relational", "relational_exec", "relational_count", "relational_plan", "spill"],
-    "graph": ["dynamic", "dynamic_disk", "walk", "projection", "disk_projection",
+    "graph": ["dynamic", "dynamic_disk", "walk", "projection", "projection_directory", "disk_projection",
               "disk_projection_build", "pattern", "trail_count"],
     "full_text": [],
     "vector": ["search_policy", "search_bounds", "search_vectors", "search_refresh", "search_cache", "search_topology", "adaptive_vectors", "adaptive_vector_search"],

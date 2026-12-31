@@ -1,0 +1,68 @@
+namespace vein
+
+/// Lookup strategy used only while translating edge destinations to CSR slots.
+/// Explicit widths request a table when it fits. Dense IDs always use direct lookup.
+@derive(Copy, std.Eq)
+pub enum ProjectionLookup { Auto, Binary, Bits8, Bits12, Bits16 }
+
+@derive(Copy)
+pub struct ProjectionOptions {
+    /// Logical peak of the CSR arrays plus any temporary prefix directory.
+    pub max_bytes: u64 = std.u64.MAX,
+    pub lookup: ProjectionLookup = .Auto,
+}
+
+priv struct ProjectionDirectory {
+    shift: u64 = 0,
+    mask: u64 = 0,
+    starts: Vec<u32> = [],
+}
+
+// Occupancy sampling avoids putting a large table above just a few hot
+// buckets. The IDs are strictly increasing. Subtracting the shared high
+// prefix by masking preserves bucket order throughout the occupied range.
+priv fn spread_prefixes(ids: Vec<u64>, shift: u64, mask: u64) -> bool {
+    let count: u64 = 0
+    let previous = std.u64.MAX
+    for i in 0..128 {
+        let bucket = (ids[i * ids.len() / 128] >> shift) & mask
+        if bucket != previous { count += 1 }
+        previous = bucket
+    }
+    count >= 96
+}
+
+priv fn projection_directory(ids: Vec<u64>, mode: ProjectionLookup, remaining: u64) -> ProjectionDirectory {
+    if mode == .Binary || ids.is_empty() || ids[ids.len()-1] == ids.len()-1 { return ProjectionDirectory {} }
+    if mode == .Auto && ids.len() < 8192 { return ProjectionDirectory {} }
+    let mask: u64 = if mode == .Bits8 { 255 } else if mode == .Bits16 { 65535 } else { 4095 }
+    if 4 * (mask + 2) > remaining { return ProjectionDirectory {} }
+    let shift: u64 = 0
+    let spread = ids[0] ^ ids[ids.len()-1]
+    while spread > mask {
+        shift += 1
+        spread = spread >> 1
+    }
+    if mode == .Auto && !spread_prefixes(ids,shift,mask) { return ProjectionDirectory {} }
+    let starts: Vec<u32> = Vec.with_capacity(mask+2)
+    for i in 0..ids.len() {
+        let slot = (ids[i] >> shift) & mask
+        while starts.len() <= slot { starts.push(i.to_u32()) }
+    }
+    while starts.len() < mask+2 { starts.push(ids.len().to_u32()) }
+    ProjectionDirectory { shift, mask, starts }
+}
+
+priv fn locate_destination(ids: Vec<u64>, to: u64, d: ProjectionDirectory) -> Option<u64> {
+    if d.starts.is_empty() { return locate(ids,to) }
+    if to < ids[0] || to > ids[ids.len()-1] { return .None }
+    let slot = (to >> d.shift) & d.mask
+    let lo = d.starts[slot].to_u64()
+    let hi = d.starts[slot+1].to_u64()
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        if ids[mid] < to { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < ids.len() && ids[lo] == to { return .Some(lo) }
+    .None
+}
