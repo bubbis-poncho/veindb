@@ -2,6 +2,8 @@
 """Compare VeinDB direct postings on alternating, disposable stores. Pass a JSONL to replay."""
 import hashlib
 import json
+import math
+import re
 from pathlib import Path
 import platform
 from statistics import median
@@ -72,11 +74,14 @@ def run(out):
     def save(row):
         print(json.dumps(row, separators=(",", ":")), file=out, flush=True)
 
+    if sp.check_output(["git", "status", "--porcelain", "--", "scripts/text-*", "package.lock"]):
+        raise ValueError("commit the fixture, benchmark driver and lock before measuring HEAD")
     head = sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     with tempfile.TemporaryDirectory() as tmp:
         binaries = {s: build(Path(tmp)/s, rev) for s, rev in (("base", BASE), ("new", head))}
         demo = adapter(Path(tmp)/"new")
-        save(dict(adapter=digest(ADAPTER), adapter_binary=digest(demo.read_bytes()), base=BASE, new=head, compiler=sp.check_output(["blood", "--version"], text=True).strip(),
+        save(dict(adapter=digest(ADAPTER), adapter_binary=digest(demo.read_bytes()), base=BASE, new=head,
+                  compiler=sp.check_output(["blood", "--version"], text=True).strip(),
                   cpu=next(s for s in Path("/proc/cpuinfo").read_text().splitlines() if s.startswith("model name")),
                   kernel=platform.release(), fixture=digest(FIXTURE), lock=digest(Path("package.lock").read_bytes()),
                   binaries={s: digest(b.read_bytes()) for s, b in binaries.items()}))
@@ -87,8 +92,6 @@ def run(out):
                     data = sample(binaries[side], Path(db), n, case)
                     save(dict(n=n, pair=pair, side=side, case=case, **data))
                     print(n, pair, side, case, data["ns"][0], data["rss_kib"], flush=True)
-
-
                 if n == 100000 and side == "new":
                     raw = sp.check_output([demo, Path(db)/"store"], text=True)
                     for line in raw.splitlines():
@@ -102,6 +105,13 @@ def report(path):
     header, *rows = [json.loads(line) for line in path.read_text().splitlines()]
     if header["base"] != BASE or header["fixture"] != digest(FIXTURE):
         raise ValueError("unknown fixture or baseline")
+    if (header["lock"] != digest(Path("package.lock").read_bytes()) or
+            header["compiler"] != "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)" or
+            not re.fullmatch("[0-9a-f]{40}", header["new"]) or header["new"] == BASE or
+            set(header["binaries"]) != {"base", "new"} or not header["cpu"] or not header["kernel"] or
+            not all(re.fullmatch("[0-9a-f]{64}", h)
+                    for h in [header["adapter_binary"], *header["binaries"].values()])):
+        raise ValueError("missing or unexpected build identity")
     expected = [(n, pair, side, case) for n, pair, side in order() for case in CASES]
     samples = rows[len(expected):]
     rows = rows[:len(expected)]
@@ -119,10 +129,18 @@ def report(path):
             ids = [h["id"] for h in hits]
             if len(set(ids)) != len(ids) or len(ids) != (1 if case == "item117" else 10):
                 raise ValueError("unexpected hit count")
+            if (any(not 0 <= i < n for i in ids) or
+                    any(not math.isfinite(h["score"]) or h["score"] <= 0 or
+                        h["score"] != h["lexical"] or h["cosine"] != 0 for h in hits) or
+                    hits != sorted(hits, key=lambda x: (-x["score"], x["id"]))):
+                raise ValueError("invalid ranking")
+            if case == "item117" and ids != [117] or case == "topic17" and any(i % 100 != 17 for i in ids):
+                raise ValueError("unexpected term match")
             if case == "restricted" and sorted(ids) != list(range(10)):
                 raise ValueError("filter mismatch")
         by_key[key] = row
     print(header)
+    misses = []
     for n in TIERS:
         for case in CASES:
             ratios = []
@@ -132,13 +150,20 @@ def report(path):
                     raise ValueError(f"{n} {p} {case} score or order mismatch")
                 ratios.append((a["ns"][0]/b["ns"][0], median(a["ns"][3:] or a["ns"])/median(b["ns"][3:] or b["ns"]),
                                b["rss_kib"]/a["rss_kib"]))
-            print(n, case, "median base/new cold, warm and new/base RSS", *map(median, zip(*ratios)))
-
+            cold, warm, rss = map(median, zip(*ratios))
+            print(n, case, "median base/new cold, warm and new/base RSS", cold, warm, rss)
+            if case == "write" and 1/cold > 1.10:
+                misses.append(f"{n} write > 10% slower")
+            if case in ("report", "restricted") and rss > 0.50:
+                misses.append(f"{n} {case} RSS reduction < 50%")
+            if n == 100000 and warm < {"report": 5, "restricted": 10}.get(case, 0):
+                misses.append(f"{n} {case} warm speedup below target")
 
     if header["adapter"] != digest(ADAPTER):
         raise ValueError("adapter mismatch")
     if len(samples) != 3 * 93:
         raise ValueError("incomplete adapter benchmark")
+    speedups = []
     for p in (1, 2, 3):
         group = [r for r in samples if r["pair"] == p]
         for mode in ("widen", "all", "phrase", "positions", "refresh"):
@@ -146,15 +171,28 @@ def report(path):
             if len(trials) != (1 if mode == "refresh" else 23):
                 raise ValueError("wrong number of trials")
             for r in trials:
-                if r["ns"] <= 0 or len(set(r["ids"])) != 10 or any(i % 11 != 2 or i % 100 != 17 for i in r["ids"]):
+                if (r["ns"] <= 0 or len(r["ids"]) != 10 or len(set(r["ids"])) != 10 or
+                        (r["size"] == 0) != (mode == "widen") or
+                        any(not 0 <= i < 100000 or i % 11 != 2 or i % 100 != 17 for i in r["ids"])):
                     raise ValueError("bad adapter sample")
                 if mode != "refresh" and r["ids"] != samples[0]["ids"]:
                     raise ValueError("adapter disagreement")
                 if mode == "refresh" and samples[0]["ids"][0] in r["ids"]:
                     raise ValueError("deleted result")
             warm = sorted(r["ns"] for r in trials[3:])
+            if mode == "widen":
+                reference = warm[18]
+            if mode == "all":
+                speedups.append(reference / warm[18])
             print("adapter", p, mode, "bytes", trials[0]["size"], "first", trials[0]["ns"],
                   "warm p95", warm[18] if warm else None)
+
+
+    if median(speedups) < 2:
+        misses.append("adapter warm p95 speedup below 2x")
+    if misses:
+        raise ValueError(", ".join(misses))
+    print("Paired warm search, memory, ingest and adapter targets passed")
 
 
 if __name__ == "__main__":

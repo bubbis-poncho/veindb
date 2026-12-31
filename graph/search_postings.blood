@@ -101,7 +101,7 @@ priv fn load_posting(mut index: SearchIndex, mut slots: Map<u64, u64>, offset: u
     add_term(mut index.inverted, word, slot, freq)
 }
 
-priv fn posting_index(mut db: Database, name: str, text: Option<str>) -> SearchIndex
+priv fn posting_index(mut db: Database, name: str, selected: Option<Map<str, u64>>) -> SearchIndex
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let c = db.catalog()?
     let options = SearchOptions { kind: "" }
@@ -119,8 +119,7 @@ priv fn posting_index(mut db: Database, name: str, text: Option<str>) -> SearchI
     }
     let base = posting_prefix(name, "")?
     let prefixes: Vec<std.bytes.Bytes> = []
-    if text is .Some(query) {
-        let terms = term_counts(folded_text(query)?)
+    if selected is .Some(terms) {
         for word in terms.keys_view() {
             // An unindexable token cannot match any row.
             if word.len() <= posting_limit(name) { prefixes.push(posting_prefix(name, word)?) }
@@ -160,6 +159,6 @@ pub fn Database.search_postings(mut db: Database, name: str, query: SearchQuery)
             return single_word(mut db, name, word, query)?
         }
     }
-    let index = posting_index(mut db, name, .Some(query.text.clone()))?
+    let index = posting_index(mut db, name, .Some(move terms))?
     index.search(query)?
 }

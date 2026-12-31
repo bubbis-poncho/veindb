@@ -158,3 +158,35 @@ test "long revision and edit tails fall back to a bounded current scan" {
         assert search(mut db, mut cache, req)?[0].id == 1 && cache.stats().hits == 1
     }
 }
+
+test "default detached scores agree with legacy postings on any words and sparse restrictions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("parity")?
+        defer tmp.close_quiet()
+        let db = vein.Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.migrate(vein.Catalog { version: 1, indexes: [
+            vein.Index { name: "terms", kind: "Doc", fields: ["body"], full_text: true },
+        ] })?
+        let batch = vein.Batch {}
+        for id in 0..350 {
+            let topic = id % 17
+            let tail = if id % 7 == 0 { " report" } else if id % 3 == 0 { " extra detail" } else { "" }
+            batch.vertices.push(article(id, "report topic$topic item$id$tail", "t"))
+        }
+        db.commit(batch)?
+        let cache = Cache.new()
+        for text in ["REPORT extra detail report", "detail extra REPORT topic4", "missing", "item18", "!!!"] {
+            for sparse in [false, true] {
+                let req = request_for(text)
+                if sparse { req.query.ids = .Some([42, 42, 35, 18, 19, 0, 1000]) }
+                let actual = search(mut db, mut cache, req)?
+                let old = db.search_postings("terms", vein.SearchQuery { text: text.clone(), ids: req.query.ids.clone() })?
+                assert actual.len() == old.len()
+                for i in 0..actual.len() {
+                    assert actual[i].id == old[i].id && actual[i].score == old[i].score
+                }
+            }
+        }
+    }
+}
