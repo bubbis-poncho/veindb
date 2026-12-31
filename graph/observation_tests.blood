@@ -1,0 +1,49 @@
+namespace vein
+
+test "native observations follow a changing frontier while the wire format and prepared request stay stable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("observations")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let initial = Batch {}
+        for id in 1..14 {
+            initial.vertices.push(Vertex { id, kind: if id <= 11 { "File" } else { "Commit" } })
+        }
+        initial.edges.push(Edge { src: 1, label: "Uses", dst: 12 })
+        initial.edges.push(Edge { src: 2, label: "Uses", dst: 13 })
+        db.commit(initial)?
+        let budget = QueryBudget {}
+        let route = "MATCH (a:File)-[:Uses]->(l:Commit)<-[:Uses]-(x:File)-[:Uses]->(r:Commit)<-[:Uses]-(b:File)"
+        let p = Pattern.prepare("$route WHERE a.id=1 AND b.id=2 RETURN x.id")?
+        for n in 0..10 {
+            if n > 0 {
+                db.commit(Batch { edges: [
+                    Edge { src: n+2, label: "Uses", dst: 12 },
+                    Edge { src: n+2, label: "Uses", dst: 13 },
+                ] })?
+            }
+            let result = db.pattern_adaptive(p,budget)?
+            let obs = result.observation
+            let scan = db.pattern(p,budget)?
+            assert scan.observation.fallback == .Shape
+            assert result.rows == scan.rows && result.rows.len() == n && result.columns == scan.columns
+            assert obs.examined == result.stats.examined && obs.fallback == .None
+            assert obs.distinct_keys == n && obs.witnesses == 2*n
+            assert obs.peak_bytes <= budget.max_bytes && obs.peak_bytes >= 32*n
+            if n == 0 { assert obs.operator == .BridgeEmpty }
+            else if n <= 8 { assert obs.operator == .BridgeProbe }
+            else { assert obs.operator == .BridgeIndex }
+            let text = result.json()?
+            assert !text.contains("observation") && !text.contains("peak_bytes")
+        }
+        let pair = "MATCH (a:File)-[:Uses]->(h:Commit)<-[:Uses]-(b:File) WHERE a.id=1 AND b.id=3 RETURN h.id"
+        let shared = db.read(pair, [], budget)?
+        assert shared.observation.operator == .PairRows && shared.rows == [[.UInt(12)]]
+        assert shared.observation.witnesses == 1 && shared.observation.distinct_keys == 1
+        let tight = db.read(pair, [], QueryBudget { max_bytes: 4096 })?
+        assert tight.observation.fallback == .Budget && tight.rows == shared.rows
+        let ordered = db.read("$pair LIMIT 1", [], budget)?
+        assert ordered.observation.fallback == .Ordering && ordered.rows == shared.rows
+    }
+}

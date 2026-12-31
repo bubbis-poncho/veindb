@@ -172,6 +172,13 @@ advances at commit boundaries. For [dynamic walks](../../docs/dynamic.md),
 Inspect `last_refresh()` for reread work. [Projection construction](../../docs/WALK-V2.md)
 selects an optional temporary directory for well-spread sparse IDs.
 
+On main, return the middle ID in a bound two-hop MATCH to list shared
+neighbors. Use [grouped COUNT(*)](../../docs/GROUP_COUNTS.md) for counts
+by a left-side key. Inspect [result.observation](../../docs/QUERY_OBSERVATIONS.md)
+in Blood. Opt into [pattern_adaptive](../../docs/BRIDGE.md) for ordered
+four-hop trails. For distinct pairs sharing two witnesses, use
+[cycle_each](../../docs/CYCLE.md) or its explicit disk variant.
+
 ### Transactions, Savepoints & Optimistic Concurrency
 ```blood
 // Exclusive linear transaction with savepoint
