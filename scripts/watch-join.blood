@@ -1,0 +1,106 @@
+namespace pilot
+
+// Candidate-only overlay. The same prepared SELECT and row limits apply
+// to the resident watch and to each fresh live SQL result.
+@derive(std.Json)
+priv struct JoinTrials {
+    seed_ns: u64 = 0,
+    logical_bytes: u64 = 0,
+    sparse_ns: u64 = 0,
+    sparse_fresh_ns: u64 = 0,
+    hot_ns: u64 = 0,
+    hot_fresh_ns: u64 = 0,
+}
+
+priv fn join_product(id: u64, category: u64) -> vein.Vertex {
+    vein.Vertex { id, kind: "Product", props: "{\"category\":\"g$category\"}" }
+}
+
+priv fn join_line(id: u64, owner: u64, amount: u64) -> vein.Vertex {
+    vein.Vertex { id, kind: "Line", props: "{\"owner\":$owner,\"amount\":$amount}" }
+}
+
+priv fn join_trial(mut db: vein.Database, mut watch: vein.JoinWatch, stmt: vein.Select,
+    budget: vein.QueryBudget, n: u64, moved: u64)
+    -> (u64, u64) needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let start = std.perf.now_ns()
+    let changes = db.poll_join(mut watch, 1)?
+    let incremental = std.perf.now_ns() - start
+    let again = std.perf.now_ns()
+    let fresh = db.select(stmt, budget)?
+    let full = std.perf.now_ns() - again
+
+    if watch.revision() != db.revision()? || changes.len() != 2 { fail Failure.WrongResult }
+    for change in changes {
+        let .Some(before) = change.before else { fail Failure.WrongResult }
+        let .Some(after) = change.after else { fail Failure.WrongResult }
+        if before.count + moved != after.count && after.count + moved != before.count {
+            fail Failure.WrongResult
+        }
+    }
+    let groups = watch.groups()
+    if groups.len() != 4 || fresh.rows.len() != 4 { fail Failure.WrongResult }
+    let count: u64 = 0
+    let total: i64 = 0
+    for i in 0..4 {
+        let group = groups[i]
+        let .Some(sum) = group.sum else { fail Failure.WrongResult }
+        if group.key != .Text("g$i") { fail Failure.WrongResult }
+        count += group.count
+        total += sum
+        let matched = for row in fresh.rows {
+            if row.len() == 3 && row[0] == group.key && row[1] == .UInt(group.count) &&
+                row[2] == .Int(sum) { break true }
+        } else { false }
+        if !matched { fail Failure.WrongResult }
+    }
+    if count != n || total != n.to_i64() + 16 { fail Failure.WrongResult }
+    (incremental, full)
+}
+
+pub fn run_join(path: str, n: u64) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    if n != 1000 && n != 100000 && n != 1000000 { fail Failure.Usage }
+    let result = JoinTrials {}
+    let db = vein.Database.create(path)?
+    {
+        errdefer db.close_quiet()
+        let parents = vein.Batch {}
+        for id in 1..=16 { parents.vertices.push(join_product(id, id % 4)) }
+        db.commit(parents)?
+        let i: u64 = 0
+        while i < n {
+            let batch = vein.Batch {}
+            for _ in 0..500 {
+                let owner: u64 = if i % 2 == 0 { 1 } else { 2 + (i / 2) % 15 }
+                batch.vertices.push(join_line(100 + i, owner, 1))
+                i += 1
+            }
+            db.commit(batch)?
+        }
+        db.flush()?
+        let stmt = vein.Select.prepare("SELECT Product.category, COUNT(*), SUM(Line.amount) FROM Line JOIN Product ON Line.owner = Product.id GROUP BY Product.category")?
+        let budget = vein.QueryBudget {
+            max_examined: 2 * (n + 16), max_buffered_rows: n + 16, max_bytes: 268435456,
+        }
+        let start = std.perf.now_ns()
+        let watch = db.watch_join(stmt, budget)?
+        result.seed_ns = std.perf.now_ns() - start
+        result.logical_bytes = watch.logical_bytes()
+
+        // Move one line from g2 to g3 and increase its amount from 1 to 17.
+        db.commit(vein.Batch { vertices: [join_line(101, 3, 17)] })?
+        let (sparse, sparse_fresh) = join_trial(mut db, mut watch, stmt, budget, n, 1)?
+        result.sparse_ns = sparse
+        result.sparse_fresh_ns = sparse_fresh
+
+        // Reclassify the owner of all even lines, exactly half the input.
+        db.commit(vein.Batch { vertices: [join_product(1, 0)] })?
+        let (hot, hot_fresh) = join_trial(mut db, mut watch, stmt, budget, n, n / 2)?
+        result.hot_ns = hot
+        result.hot_fresh_ns = hot_fresh
+    }
+    db.close()?
+    let json = std.json.encode(result)
+    std.sys.Stdio.write_out("$json\n")?
+}
