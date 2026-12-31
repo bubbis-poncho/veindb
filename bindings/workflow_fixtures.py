@@ -35,6 +35,9 @@ fixtures = {
     "reject": dict(batch=dict(vertices=[vertex(102, "rival", 3, [0, 1], 92)], edges=[], unlinks=[]),
                    deleted=[], schema=None),
     "groups": [[vertex(2001, "", 3, [0, 1], 92)], [vertex(2002, "", 4, [1, 1], 92)]],
+    # The draft creates 102. Main must stay empty for this ID until merge.
+    "lexical": dict(config=dict(kind="Note", options=dict(fields=[dict(name="body")], positions=True)),
+                    query=dict(text="BLUE", ids=[102], snippet_bytes=64)),
     "vector": dict(options=dict(kind="Note", dimensions=2, vector_field="vec"),
                    query=dict(vector=[0, 1], limit=1), policy={}),
     "memory": dict(stream=1000, id=1001, key="capital", body="Paris", source="atlas", valid_from=1),
@@ -42,6 +45,7 @@ fixtures = {
 }
 
 fixtures["small_watch"] = dict(fixtures["ranked"], max_bytes=1)
+fixtures["limited_text"] = dict(fixtures["lexical"], query=dict(text="blue", max_bytes=1))
 fixtures["limited"] = dict(fixtures["vector"], max_bytes=1)
 
 if __name__ == "__main__":

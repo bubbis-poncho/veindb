@@ -1,8 +1,8 @@
 # VeinDB embedded bindings
 
-Use the [session workflow guide](WORKFLOWS.md) for branch previews, hybrid SQL,
-temporal reads, live queries, change feeds and agent memory in all five
-languages. The [Linux Python wheel](python/README.md) bundles the shared library.
+Use the [session workflow guide](WORKFLOWS.md) for branch previews, lexical
+search, hybrid SQL, temporal reads, live queries, change feeds and agent
+memory in all five languages. The [Linux Python wheel](python/README.md) bundles the shared library.
 
 ## ABI v1
 

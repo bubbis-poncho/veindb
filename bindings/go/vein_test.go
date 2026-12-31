@@ -131,6 +131,10 @@ func TestWorkflows(t *testing.T) {
 	read(s.EditBranch("draft", input("edit"), false))
 	check(read(s.Diff("draft")), "corrected")
 	check(read(s.Compare("draft")), `"conflicts":[]`)
+	lexical := input("lexical")
+	if string(read(s.LexicalSearch(lexical))) != "[]" {
+		t.Fatal("unmerged note appeared in main")
+	}
 	var result struct{ Rows [][]any }
 	must(json.Unmarshal(read(s.Hybrid(input("hybrid"), input("values"))), &result))
 	if len(result.Rows) != 2 || len(result.Rows[0]) != 3 || len(result.Rows[1]) != 3 ||
@@ -154,6 +158,12 @@ func TestWorkflows(t *testing.T) {
 	if string(read(s.Merge("draft"))) != "3" {
 		t.Fatal("wrong merge revision")
 	}
+	if _, err := s.LexicalSearch(input("limited_text")); err != Error(-12) {
+		t.Fatalf("lexical query budget: %v", err)
+	}
+	hits := read(s.LexicalSearch(lexical))
+	check(hits, `[{"id":102,`)
+	check(hits, `"text":"blue"`)
 	if _, err := s.Poll(seed.Token, 0); err != Error(-1) {
 		t.Fatalf("bad count: %v", err)
 	}

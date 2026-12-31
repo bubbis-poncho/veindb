@@ -271,6 +271,9 @@ impl Session {
     pub fn vector_search(&mut self, request: &str) -> Result<String, Error> {
         self.read(40, 0, request, "")
     }
+    pub fn lexical_search(&mut self, request: &str) -> Result<String, Error> {
+        self.read(41, 0, request, "")
+    }
     pub fn as_of(&mut self, id: u64, revision: u64) -> Result<String, Error> {
         self.read(36, revision, &id.to_string(), "")
     }

@@ -49,6 +49,8 @@ fn workflows(path: &str, root: &std::path::Path) -> Result<(), Error> {
     s.edit_branch("draft", &input("edit"), false)?;
     assert!(s.diff("draft")?.contains("corrected"));
     assert!(s.compare("draft")?.contains(r#""conflicts":[]"#));
+    let lexical = input("lexical");
+    assert_eq!(s.lexical_search(&lexical)?, "[]");
     let result = s.hybrid(&input("hybrid"), &input("values"))?;
     let (_, tail) = result.split_once(r#""rows":[[102,"corrected","#).unwrap();
     let (first, second) = tail.split_once(r#"],[101,"original","#).unwrap();
@@ -60,6 +62,9 @@ fn workflows(path: &str, root: &std::path::Path) -> Result<(), Error> {
     assert!(seed.contains(r#""initial":[{"id":101,"#));
     let token = watch_token(&seed);
     assert_eq!(s.merge("draft")?, "3");
+    assert_eq!(s.lexical_search(&input("limited_text")), Err(Error(-12)));
+    let hits = s.lexical_search(&lexical)?;
+    assert!(hits.starts_with(r#"[{"id":102,"#) && hits.contains(r#""text":"blue""#));
     assert_eq!(s.poll(token, 0), Err(Error(-1)));
     assert!(s.poll(token, 1)?.contains(r#""id":102,"#));
     s.unwatch(token)?;

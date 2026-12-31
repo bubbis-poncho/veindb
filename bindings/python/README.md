@@ -41,6 +41,8 @@ python3 bindings/python/proposal.py
 [Preview a proposal](proposal.py) uses a branch to change a workshop
 location and its organizer. It searches the proposed graph, checks the diff,
 reopens the store, merges the proposal and polls a watch for the result.
+[Lexical search](../WORKFLOWS.md#lexical-search) finds the new location
+on main only after the merge.
 See also the [memory correction example](recall.py),
 [recall semantics](../../docs/MEMORY.md) and [session API](../README.md).
 

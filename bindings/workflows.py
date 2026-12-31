@@ -1,6 +1,7 @@
 """Cross-language contract plus Python lifecycle, error and isolation checks."""
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
+import json
 import math
 import sys
 import tempfile
@@ -52,6 +53,75 @@ def constrained_poll(db):
         assert page["revision"] == watch.revision == 3
         assert page["delta"] == [{"id": 102, "before": None, "after": ["corrected"]}]
         assert watch.poll(1)["delta"] == []
+
+
+def lexical_api(store):
+    store.create()
+    store.batch(**f["seed"])
+    with store.connect() as db:
+        with db.snapshot() as snapshot, status(-13):
+            snapshot.lexical_search(**f["lexical"])
+        with db.optimistic(), status(-13):
+            db.lexical_search(**f["lexical"])
+        db.begin()
+        with status(-13):
+            db.lexical_search(**f["lexical"])
+        db.rollback()
+        for bad in (b"{", b"\xff", b"{}"):
+            with status(-1):
+                db._call(41, data=bad)
+        with status(-12):
+            db._call(41, data=b" " * (1048576 + 1))
+        config = f["lexical"]["config"]
+        for key in ("limit", "snippet_bytes", "max_candidates", "max_postings", "max_bytes"):
+            with status(-12):
+                db.lexical_search(config=config, query={"text": "blue", key: 2**64 - 1})
+        for limit in (-1, 2**64):
+            with status(-1):
+                db.lexical_search(config=config, query=dict(text="blue", limit=limit))
+        with status(-12):
+            db.lexical_search(config=dict(config, max_examined=2**64 - 1), query=dict(text="blue"))
+        for key in ("max_docs", "max_bytes"):
+            options = {**config["options"], key: 2**64 - 1}
+            with status(-12):
+                db.lexical_search(config=dict(config, options=options), query=dict(text="blue"))
+        assert db.lexical_search(**f["lexical"]) == []
+        db.begin()
+        rows = [dict(id=i, kind="Note", props=json.dumps(dict(
+            body="café blue book", category="city" if i % 2 == 0 else "town"))) for i in range(102, 122)]
+        db.stage(vertices=rows)
+        db.commit()
+        hits = db.lexical_search(**f["lexical"])
+        assert [h["id"] for h in hits] == [102] and hits[0]["score"] > 0
+        # The complete JSON is larger than the initial Python buffer.
+        query = dict(text="blue book", mode="All", phrases=["blue book"], snippet_bytes=64, limit=20)
+        settings = dict(config=config, query=query, filters=[dict(field="category", value="city")])
+        hits = db.lexical_search(**settings)
+        assert [h["id"] for h in hits] == list(range(102, 122, 2))
+        for hit in hits:
+            snippet, = hit["snippets"]
+            assert snippet["field"] == "body"
+            excerpt = snippet["text"].encode()
+            original = "café blue book".encode()
+            assert original[snippet["start"]:][:len(excerpt)] == excerpt
+            assert b"blue" in [excerpt[m["start"]:m["end"]] for m in snippet["matches"]]
+        assert db.lexical_search(**dict(settings, query=dict(query, ids=[103]))) == []
+        assert db.lexical_search(**dict(settings, query=dict(query, exclude="café"))) == []
+        with status(-12):
+            db.lexical_search(**f["limited_text"])
+        assert db.lexical_search(**settings) == hits
+        # Replace a matching body, then advance retention past the cached revision.
+        db.begin()
+        db.stage(vertices=[dict(id=102, kind="Note", props='{"body":"red book","category":"city"}')])
+        db.commit()
+        db.retain_from(db.head()["revision"])
+        assert db.lexical_search(**f["lexical"]) == []
+        assert [h["id"] for h in db.lexical_search(**settings)] == list(range(104, 122, 2))
+    with store.connect() as db:
+        with status(-12):
+            db.lexical_search(config=dict(config, max_examined=1), query=dict(text="blue"))
+        assert db.lexical_search(**f["lexical"]) == []
+        assert [h["id"] for h in db.lexical_search(config=config, query=dict(text="red"))] == [102]
 
 
 def exercise(store, other):
@@ -112,7 +182,9 @@ def exercise(store, other):
         assert rows.initial == [] and graph.initial == [91]
         assert groups.initial[0]["total"]["sum"] == 1
         assert vectors.initial[0]["id"] == 101
+        assert db.lexical_search(**f["lexical"]) == []
         assert db.merge("draft") == 3
+        assert [h["id"] for h in db.lexical_search(**f["lexical"])] == [102]
         assert math.isclose(search(db, branch="", text_weight=0.5)["rows"][0][2], score)
         assert db.as_of(101, 2)["name"] == "original"
         temporal = "SELECT id FROM Note ORDER BY id VALID AT ? AS OF REVISION ?"
@@ -230,5 +302,6 @@ if __name__ == "__main__":
             with status(-12):
                 db.vector_search(**args, max_examined=1)
             assert db.vector_search(**args, max_examined=2)["hits"][0]["id"] == 1
+        lexical_api(Store(sys.argv[1], Path(work) / "lexical"))
         exercise(Store(sys.argv[1], Path(work) / "notes"), Store(sys.argv[1], Path(work) / "other"))
-    print("Branch search, conflict, retention, memory and five live modes passed")
+    print("Lexical and branch search, conflict, retention, memory and five live modes passed")

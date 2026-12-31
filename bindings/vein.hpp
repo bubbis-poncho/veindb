@@ -123,6 +123,7 @@ public:
     std::string maintain() { return read(VEIN_MAINTAIN,0); }
     std::string append_groups(std::string_view request) { return read(VEIN_APPEND_GROUPS,0,request); }
     std::string vector_search(std::string_view request) { return read(VEIN_VECTOR_SEARCH,0,request); }
+    std::string lexical_search(std::string_view request) { return read(VEIN_LEXICAL_SEARCH,0,request); }
     std::string head() { return read(VEIN_HEAD,0); }
     std::string name_snapshot(std::string_view name) { return read(VEIN_NAME_SNAPSHOT,0,name); }
     std::string branch(std::string_view name, std::string_view from) {

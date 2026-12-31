@@ -192,6 +192,10 @@ class Session:
         return self._call(40, data=_json(dict(options=options, query=query,
                                               policy=policy, max_bytes=max_bytes, max_examined=max_examined)))
 
+    def lexical_search(self, *, config, query, filters=()):
+        """Rank current main records and return hits with optional UTF-8 snippet spans."""
+        return self._call(41, data=_json(dict(config=config, query=query, filters=filters)))
+
     def head(self):
         return self._call(20)
 

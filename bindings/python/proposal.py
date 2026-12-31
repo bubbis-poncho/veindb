@@ -51,6 +51,8 @@ def main():
 
         with veindb.open(path) as db:
             assert preview(db, "proposal") == result
+            config = dict(kind="Note", options=dict(fields=[dict(name="body")]))
+            assert db.lexical_search(config=config, query=dict(text="Berlin")) == []
             with db.watch("rows", sql="SELECT name FROM Note") as watch:
                 if db.compare("proposal")["conflicts"]:
                     db.discard("proposal")
@@ -60,6 +62,9 @@ def main():
                 assert page["delta"] == [{"id": 1, "before": ["Oslo"], "after": ["Berlin"]}]
                 print("Published", page)
             assert preview(db) == result
+            hit, = db.lexical_search(config=config, query=dict(text="Berlin"))
+            assert hit["id"] == 1
+            assert db.lexical_search(config=config, query=dict(text="Oslo")) == []
             assert db.as_of(1, 2)["name"] == "Oslo"
 
 

@@ -23,6 +23,8 @@ static void workflows(const std::string& path, const std::string& root) {
     s.edit_branch("draft", input("edit"), false);
     assert(s.diff("draft").find("corrected") != std::string::npos);
     assert(s.compare("draft").find(R"("conflicts":[])") != std::string::npos);
+    auto lexical = input("lexical");
+    assert(s.lexical_search(lexical) == "[]");
     auto result = s.hybrid(input("hybrid"), input("values"));
     const std::string prefix = R"("rows":[[102,"corrected",)";
     auto start = result.find(prefix);
@@ -46,6 +48,12 @@ static void workflows(const std::string& path, const std::string& root) {
     assert(seed.find(key) == 0);
     auto token = std::stoull(seed.substr(key.size()));
     assert(s.merge("draft") == "3");
+    try {
+        s.lexical_search(input("limited_text"));
+        assert(false);
+    } catch (const vein::error& e) { assert(e.status == VEIN_LIMIT); }
+    auto hits = s.lexical_search(lexical);
+    assert(hits.find(R"([{"id":102,)") == 0 && hits.find(R"("text":"blue")") != std::string::npos);
     try {
         s.poll(token, 0);
         assert(false);

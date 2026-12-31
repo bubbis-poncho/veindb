@@ -5,6 +5,10 @@ namespace vein_abi
 priv fn workflow(mut db: vein.Database, mut state: WriterState, op: u64) -> i64
     needs { Bridge, std.sys.Fs } fails { vein.Error, kv.Error } {
     let arg = Bridge.arg()
+    if op == 41 {
+        if arg != 0 || Bridge.size(1) != 0 { fail vein.Error.InvalidRecord }
+        if Bridge.size(0) > 1048576 { fail vein.Error.TooLarge }
+    }
     let data = incoming(0)
     if op >= 30 && op <= 32 { return live_call(mut db, mut state, op, arg, data)? }
     let answer = workflow_json(mut db, mut state.search, op, arg, data, incoming(1))?
@@ -73,6 +77,26 @@ priv fn workflow_json(mut db: vein.Database, mut cache: SessionSearch, op: u64, 
         let hits = db.search_with_policy(mut cache.main[0], request.query, request.policy, mut work)?
         return "{\"cached\":${std.json.encode(cached)},\"hits\":${std.json.encode(hits)},\"work\":${std.json.encode(work)}}"
     }
+    else if op == 41 {
+        let request = std.json.decode<vein_text.Request>(name) catch { _ => fail vein.Error.InvalidRecord }
+        // Client budgets may narrow the session ceilings, never raise them.
+        if request.config.max_examined > 1000000 || request.config.options.max_docs > 1000000 ||
+            request.config.options.max_bytes > 268435456 || request.query.max_postings > 10000000 ||
+            request.query.max_candidates > 1000000 || request.query.max_bytes > 67108864 ||
+            request.query.limit > 10000 || request.query.snippet_bytes > 65536 { fail vein.Error.TooLarge }
+        let hits: Vec<lexical.Hit> = vein_text.search(mut db, mut cache.words, request)?
+        // Escaping input and including match offsets can grow a snippet.
+        // Bound the complete encoded response before handing it to COPY.
+        let out = "["
+        for hit in hits {
+            let item = std.json.encode(hit)
+            if out.len() > 1 { out.push(",") }
+            if out.len() >= 134217728 || item.len() >= 134217728 - out.len() { fail vein.Error.TooLarge }
+            out.push(item)
+        }
+        out.push("]")
+        return out
+    }
     else { fail vein.Error.InvalidRecord }
     std.json.encode(db.revision()?)
 }
@@ -126,6 +150,7 @@ priv fn hybrid_value(v: std.json.Cursor) -> vein.HybridValue fails { vein.Error 
 // A session is already bound to one database. Separate caches ensure that
 // the pinned branch view cannot replace or satisfy a main query.
 priv struct SessionSearch {
+    words: vein_text.Cache = vein_text.Cache {},
     main: Vec<vein.SearchIndex> = [],
     options: Option<vein.SearchOptions> = .None,
     budget: u64 = 0,

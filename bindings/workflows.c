@@ -42,6 +42,10 @@ int main(int argc, char **argv) {
     fixture("edit", a, sizeof a);
     assert(!strcmp(request(h, VEIN_EDIT_BRANCH, 0, "draft", a), "2"));
     assert(strstr(request(h, VEIN_DIFF, 0, "draft", ""), "corrected"));
+    fixture("lexical", b, sizeof b);
+    assert(!strcmp(request(h, VEIN_LEXICAL_SEARCH, 0, b, ""), "[]"));
+    assert(vein_v2_call(h, VEIN_LEXICAL_SEARCH, UINT64_MAX, INPUT(b), NULL, 0, NULL, 0) == VEIN_INVALID);
+    assert(vein_v2_call(h, VEIN_LEXICAL_SEARCH, 0, INPUT(b), INPUT("{}"), NULL, 0) == VEIN_INVALID);
     fixture("hybrid", a, sizeof a);
     fixture("values", b, sizeof b);
     const char *row = strstr(request(h, VEIN_HYBRID, 0, a, b), "[[102,\"corrected\",");
@@ -59,6 +63,11 @@ int main(int argc, char **argv) {
     uint64_t token;
     assert(strstr(seed, "original") && sscanf(seed, "{\"token\":%" SCNu64, &token) == 1);
     assert(!strcmp(request(h, VEIN_MERGE, 0, "draft", ""), "3"));
+    fixture("limited_text", a, sizeof a);
+    assert(vein_v2_call(h, VEIN_LEXICAL_SEARCH, 0, INPUT(a), NULL, 0, NULL, 0) == VEIN_LIMIT);
+    fixture("lexical", a, sizeof a);
+    const char *hits = request(h, VEIN_LEXICAL_SEARCH, 0, a, "");
+    assert(strstr(hits, "[{\"id\":102,") && strstr(hits, "\"text\":\"blue\""));
     assert(vein_v2_call(h, VEIN_POLL, token, INPUT("0"), NULL, 0, NULL, 0) == VEIN_INVALID);
     assert(strstr(request(h, VEIN_POLL, token, "1", ""), "corrected"));
     assert(!strcmp(request(h, VEIN_UNWATCH, token, "", ""), "true"));

@@ -73,7 +73,8 @@ enum vein_op {
     VEIN_MERGE=26, VEIN_DISCARD=27, VEIN_HYBRID=28,
     VEIN_CHANGES=29, VEIN_WATCH=30, VEIN_POLL=31, VEIN_UNWATCH=32,
     VEIN_REMEMBER=33, VEIN_RECALL=34, VEIN_RETAIN=35, VEIN_AS_OF=36,
-    VEIN_STORAGE_STATS=37, VEIN_MAINTAIN=38, VEIN_APPEND_GROUPS=39, VEIN_VECTOR_SEARCH=40
+    VEIN_STORAGE_STATS=37, VEIN_MAINTAIN=38, VEIN_APPEND_GROUPS=39, VEIN_VECTOR_SEARCH=40,
+    VEIN_LEXICAL_SEARCH=41
 };
 int64_t vein_v2_open_with(const uint8_t *path, size_t path_len, const uint8_t *options, size_t options_len);
 int64_t vein_v2_open(const uint8_t *path, size_t path_len);

@@ -195,6 +195,9 @@ func (s *Session) AppendGroups(request []byte) ([]byte, error) {
 func (s *Session) VectorSearch(request []byte) ([]byte, error) {
 	return s.read(C.VEIN_VECTOR_SEARCH, 0, request, nil)
 }
+func (s *Session) LexicalSearch(request []byte) ([]byte, error) {
+	return s.read(C.VEIN_LEXICAL_SEARCH, 0, request, nil)
+}
 func (s *Session) AsOf(id, revision uint64) ([]byte, error) {
 	return s.read(C.VEIN_AS_OF, revision, strconv.AppendUint(nil, id, 10), nil)
 }

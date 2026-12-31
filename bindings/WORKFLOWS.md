@@ -10,7 +10,7 @@ Both run from an [offline wheel](python/README.md).
 
 Use a connected writer with no active transaction. A detached snapshot reader,
 a staged transaction or any outstanding optimistic transaction returns
-`VEIN_CONFLICT` for operations 20–40. Ordinary queries retain their existing
+`VEIN_CONFLICT` for operations 20–41. Ordinary queries retain their existing
 rules. Each session owns its caches and at most 64 live watches. Closing a
 session drops these resources. Named references survive close and reopen.
 
@@ -58,9 +58,9 @@ Python's `edit_branch` takes these as individual keyword arguments.
 Use `query` for [valid time and transaction time](../docs/BITEMPORAL.md),
 including `SELECT name FROM Note ORDER BY id VALID AT ? AS OF REVISION ?`.
 
-The input and args limits are 64 and 8 MiB respectively. Memory operations
-accept at most 1 MiB. Output is limited to 128 MiB per reply. When the
-returned count exceeds capacity, immediately use `VEIN_COPY` on the same
+The input and args limits are 64 and 8 MiB respectively. Memory and lexical
+search operations accept at most 1 MiB. Output is limited to 128 MiB per
+reply. When the returned count exceeds capacity, immediately use `VEIN_COPY` on the same
 session with a larger buffer. Serialize this pair. Repeating the original
 operation can publish twice or skip a page. Reconcile a storage or ambiguous
 write failure against the database before retrying. Never share handles
@@ -140,6 +140,7 @@ Only retry a write after reconciling its outcome.
 | 38 MAINTAIN | maintain | Maintain | No input. Flush, compact and collect dead blobs synchronously. Returns counters. |
 | 39 APPEND_GROUPS | append_groups | AppendGroups | Array of arrays of vertices. Returns final revision. |
 | 40 VECTOR_SEARCH | vector_search | VectorSearch | Object with options, query, policy and optional max_bytes and max_examined. Returns cached, hits and work. |
+| 41 LEXICAL_SEARCH | lexical_search | LexicalSearch | Object with config, query and optional filters. Returns an array of hits. |
 
 Append one to 1,024 nonempty groups of unnamed vertices to an unindexed
 store without column constraints. IDs must strictly increase across the
@@ -152,3 +153,71 @@ empty policy uses exhaustive full precision. The default projection budget
 is 64 MiB. On a cold build, max_examined limits the number of vertices
 visited across all kinds and defaults to one million. A cache hit needs
 no reconstruction and consumes no build examinations. Branch search continues to use the hybrid workflow.
+
+## Lexical search
+
+Search the current committed main revision on an idle writer. Each session
+has one lexical cache, separate from its hybrid and vector caches. Unmerged
+edits stay on the branch. A successful merge or record edit changes the
+main revision, so the next search has to reflect the new data.
+
+Pass the following object as the input to `VEIN_LEXICAL_SEARCH` with arg
+zero and args empty. The C++, Go and Rust methods take the same JSON.
+In Python pass `db.lexical_search(**request)` with a dictionary.
+
+```json
+{
+  "config": {
+    "kind": "Note",
+    "options": {
+      "fields": [{"name": "title", "weight": 2.0}, {"name": "body"}],
+      "analyzer": "Unicode",
+      "positions": true
+    }
+  },
+  "query": {
+    "text": "blue book",
+    "mode": "All",
+    "phrases": ["blue book"],
+    "exclude": "draft",
+    "limit": 5,
+    "snippet_bytes": 128
+  },
+  "filters": [{"field": "category", "value": "city"}]
+}
+```
+
+Fields name string properties. The default weight is 1.0, analyzer
+`Legacy`, mode `Any` and limit 10. Enable positions for phrase queries.
+Set `query.ids` to an array of allowed unsigned vertex IDs. An empty
+array admits no hits. Omit the field for unrestricted IDs. The optional
+`filters` array requires every listed string property to equal its value
+before ranking. Send plain string values without additional JSON quoting.
+
+Each hit has `id`, `score` and `snippets`. Snippets are disabled unless
+`snippet_bytes` is positive. Each snippet contains `field`, `text`, the
+UTF-8 byte offset `start` in the original property and a list of
+`matches`. Each match has half-open byte offsets `start` and `end`
+relative to the snippet text. In Python, slice
+`snippet["text"].encode("utf-8")[match["start"]:match["end"]]`
+before decoding.
+
+The encoded request limit is 1 MiB and the response limit is 128 MiB.
+Use `VEIN_COPY` for a short buffer. The following limits apply to
+operation 41. The first six default to the ceiling shown. A smaller
+budget can reject a request with `VEIN_LIMIT` and no partial results.
+Malformed input returns `VEIN_INVALID`.
+
+| Request field | Ceiling |
+|---|---:|
+| config.max_examined | 1,000,000 |
+| config.options.max_docs | 1,000,000 |
+| config.options.max_bytes | 268,435,456 |
+| query.max_postings | 10,000,000 |
+| query.max_candidates | 1,000,000 |
+| query.max_bytes | 67,108,864 |
+| query.limit | 10,000 |
+| query.snippet_bytes | 65,536 |
+
+The byte budgets cover logical index and query data. Account separately
+for session state, temporary allocations and JSON transfer buffers.

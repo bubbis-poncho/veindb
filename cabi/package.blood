@@ -8,6 +8,8 @@ Package {
     }
     deps: [
         Dep { name: "vein", caps: [.Fs] }
+        Dep { name: "vein_text", caps: [.Fs] }
+        Dep { name: "lexical" }
         Dep { name: "kv", source: .Blood, caps: [.Fs] }
     ]
 }
