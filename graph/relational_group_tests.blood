@@ -1,0 +1,170 @@
+namespace vein
+
+priv fn check_group_parity(mut db: Database, stmt: Select, budget: QueryBudget)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let ordinary = db.select_until(stmt,budget,{ _ => false })?
+    let grouped = db.select(stmt,budget)?
+    assert ordinary.rows == grouped.rows && ordinary.columns == grouped.columns
+    assert ordinary.stats == grouped.stats
+    assert ordinary.observation.operator == .General && ordinary.observation.fallback == .Cancellation
+    assert grouped.observation.operator == .GroupCount && grouped.observation.fallback == .None
+    assert grouped.observation.examined == grouped.stats.examined
+    assert grouped.json()? == ordinary.json()?
+    grouped
+}
+
+test "group counts preserve the first hit, typed keys, NULLs, order, limits and a historical view" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("group-count")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let sql = "SELECT A.g AS dept, COUNT(*) AS n FROM A JOIN B ON B.k=A.k WHERE B.ok=? GROUP BY A.g"
+        let stmt = Select.prepare(sql)?.bind([.Bool(true)])?
+        let budget = QueryBudget {}
+        let empty = check_group_parity(mut db,stmt,budget)?
+        assert empty.rows.is_empty() && empty.observation.peak_bytes == 0
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "A", props: r#"{"k":7,"g":"later"}"# },
+            Vertex { id: 2, kind: "A", props: r#"{"k":null,"g":"excluded"}"# },
+            Vertex { id: 3, kind: "A", props: r#"{"k":true,"g":null}"# },
+            Vertex { id: 4, kind: "A", props: r#"{"k":1,"g":"x"}"# },
+            Vertex { id: 5, kind: "A", props: r#"{"k":"1","g":"later"}"# },
+            Vertex { id: 6, kind: "A", props: r#"{"k":1,"g":"x"}"# },
+            Vertex { id: 7, kind: "A", props: r#"{"k":"1"}"# },
+            Vertex { id: 8, kind: "B", props: r#"{"k":1,"ok":true}"# },
+            Vertex { id: 9, kind: "B", props: r#"{"k":1,"ok":true}"# },
+            Vertex { id: 10, kind: "B", props: r#"{"k":"1","ok":true}"# },
+            Vertex { id: 11, kind: "B", props: r#"{"k":true,"ok":true}"# },
+            Vertex { id: 12, kind: "B", props: r#"{"k":null,"ok":true}"# },
+            Vertex { id: 13, kind: "B", props: r#"{"k":7,"ok":false}"# },
+            Vertex { id: 14, kind: "B", props: r#"{"k":8,"ok":true}"# },
+        ] })?
+        let rev = db.revision()?
+        let first = check_group_parity(mut db,stmt,budget)?
+        assert first.rows == [[.Null,.UInt(2)],[.Text("x"),.UInt(4)],[.Text("later"),.UInt(1)]]
+        assert first.stats.matched == 7 && first.observation.distinct_keys == 4 && first.observation.witnesses == 5
+        let tails: Vec<str> = [" ORDER BY n DESC LIMIT 2", " ORDER BY dept", " LIMIT 0", " LIMIT 1"]
+        for tail in tails {
+            let ordered = Select.prepare("$sql$tail")?.bind([.Bool(true)])?
+            let result = check_group_parity(mut db,ordered,budget)?
+            assert result.stats.matched == 7 && result.observation == first.observation
+            let read = db.read("$sql$tail",[.Bool(true)],budget)?
+            assert read.rows == result.rows && read.observation == result.observation
+        }
+        let stopped = try {
+            let _ = db.select_until(stmt,budget,{ stats => stats.matched == 3 })?
+            false
+        } catch { QueryCancelled { stats } => stats.matched == 3, e => fail e }
+        assert stopped
+        db.remove(8,.Restrict)?
+        let current = check_group_parity(mut db,stmt,budget)?
+        assert current.stats.matched == 5
+        let old = db.as_of(rev)?
+        let history = old.select(stmt,budget)?
+        assert history.rows == first.rows && history.observation == first.observation
+        let historical = db.read("$sql ORDER BY n DESC LIMIT 1 AS OF REVISION ?",[.Bool(true),.UInt(rev)],budget)?
+        assert historical.rows == [[.Text("x"),.UInt(4)]] && historical.stats.matched == 7
+    }
+}
+
+test "group counts share live byte charges and retry without rereading on a tight legacy budget" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("group-budget")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "A", props: r#"{"k":7,"g":"x"}"# },
+            Vertex { id: 2, kind: "B", props: r#"{"k":7}"# },
+        ] })?
+        let stmt = Select.prepare("SELECT A.g, COUNT(*) FROM A JOIN B ON A.k=B.k GROUP BY A.g")?
+        // Selected inputs 97 + 64, right frequency 13, group lookup 14, output 65.
+        let budget = QueryBudget { max_buffered_rows: 1, max_examined: 4, max_bytes: 253 }
+        let exact = check_group_parity(mut db,stmt,budget)?
+        assert exact.observation.peak_bytes == 253 && exact.stats.examined == 4
+        for cap in [252u64,161] {
+            budget.max_bytes = cap
+            let ordinary = db.select(stmt,budget)?
+            assert ordinary.observation.fallback == .Budget && ordinary.observation.operator == .General
+            assert ordinary.stats == exact.stats && ordinary.rows == exact.rows
+        }
+        assert_count_too_large(mut db,stmt,QueryBudget { max_bytes: 160 })?
+        assert_count_too_large(mut db,stmt,QueryBudget { max_buffered_rows: 0 })?
+        assert_count_too_large(mut db,stmt,QueryBudget { max_examined: 3 })?
+        let other: Vec<str> = [
+            "SELECT B.k, COUNT(*) FROM A JOIN B ON A.k=B.k GROUP BY B.k",
+            "SELECT A.g, COUNT(A.k) FROM A JOIN B ON A.k=B.k GROUP BY A.g",
+            "SELECT A.g, COUNT(*) FROM A JOIN B ON A.k=B.k WHERE A.id IN (SELECT id FROM A) GROUP BY A.g",
+        ]
+        for sql in other {
+            let fallback = db.read(sql,[],QueryBudget {})?
+            assert fallback.observation.fallback == .Shape && fallback.stats.matched == 1
+        }
+        db.commit(Batch { vertices: [Vertex { id: 3, kind: "B", props: r#"{"k":[7]}"# }] })?
+        let rejected = try { let _ = db.select(stmt,QueryBudget {})?; false }
+            catch { Error.InvalidRecord => true, e => fail e }
+        assert rejected
+    }
+}
+
+test "ten thousand matches per left row produce ten groups within default limits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("group-large")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..10000 {
+            let g = i%10
+            batch.vertices.push(Vertex { id: i+1, kind: "A", props: "{\"k\":0,\"g\":\"d-$g\"}" })
+            batch.vertices.push(Vertex { id: i+10001, kind: "B", props: r#"{"k":0}"# })
+        }
+        db.commit(batch)?
+        let stmt = Select.prepare("SELECT A.g, COUNT(*) FROM A JOIN B ON A.k=B.k GROUP BY A.g")?
+        let result = db.select(stmt,QueryBudget {})?
+        assert result.stats.matched == 100000000 && result.stats.returned == 10
+        assert result.observation.operator == .GroupCount && result.observation.peak_bytes == 1630843
+        assert result.observation.distinct_keys == 1 && result.observation.witnesses == 10000
+        for i in 0..10 { assert result.rows[i] == [.Text("d-$i"),.UInt(10000000)] }
+        let refused = try { let _ = db.select_until(stmt,QueryBudget {},{ _ => false })?; false }
+            catch { Error.TooLarge => true, e => fail e }
+        assert refused
+    }
+}
+
+test "group weights use checked addition and preserve a full unsigned count on failure" {
+    let data = Relation { remaining: 256 }
+    let groups: Map<str,u64> = Map.new()
+    add_group_count(mut data,mut groups,.Int(1),std.u64.MAX,1)?
+    let over = try { add_group_count(mut data,mut groups,.UInt(1),1,1)?; false }
+        catch { Error.TooLarge => true, e => fail e }
+    assert over && data.rows == [[.Int(1),.UInt(std.u64.MAX)]]
+}
+
+test "group counts preserve the probe cutoff, duplicate weights, skew and ties" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("group-index")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..65 {
+            batch.vertices.push(count_join_vertex(i, "A", "$i"))
+            batch.vertices.push(count_join_vertex(i+65, "B", "$i"))
+        }
+        for i in 0..256 { batch.vertices.push(count_join_vertex(i+130, "B", "1")) }
+        db.commit(batch)?
+        db.migrate(Catalog { version: 1, indexes: [Index { name: "bk", kind: "B", fields: ["k"] }] })?
+        let query = Select.prepare("SELECT A.k, COUNT(*) AS n FROM A JOIN B ON A.k=B.k WHERE A.id < ? GROUP BY A.k ORDER BY n DESC LIMIT 10")?
+        for n in [64u64,65] {
+            let stmt = query.bind([.UInt(n)])?
+            let work = if n == 64 { 386+320 } else { 386+386 }
+            let r = check_group_parity(mut db,stmt,QueryBudget { max_examined: work })?
+            assert r.stats.examined == work && r.stats.matched == n+256 && r.stats.returned == 10
+            assert r.observation.witnesses == n && r.observation.distinct_keys == n
+            assert r.rows[0] == [.UInt(1),.UInt(257)]
+            assert_count_too_large(mut db,stmt,QueryBudget { max_examined: work-1 })?
+        }
+    }
+}
