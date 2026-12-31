@@ -45,10 +45,31 @@ pub struct QueryStats {
     pub stopped: bool = false,
 }
 
+/// Physical operator that answered this request. General leaves the existing
+/// source plan in QueryStats authoritative.
+@derive(Copy, std.Eq, std.Show)
+pub enum QueryOperator { General, PairRows, BridgeIndex, BridgeProbe, BridgeEmpty, GroupCount }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PlanFallback { None, Shape, Budget, Cancellation, Ordering }
+
+/// Counters for specialized join and graph operators. Peak bytes count
+/// logical live payload of this stage, excluding allocator and storage buffers.
+@derive(Copy, std.Eq, std.Show)
+pub struct QueryObservation {
+    pub operator: QueryOperator = .General,
+    pub fallback: PlanFallback = .None,
+    pub distinct_keys: u64 = 0,
+    pub witnesses: u64 = 0,
+    pub peak_bytes: u64 = 0,
+    pub examined: u64 = 0,
+}
+
 pub struct QueryResult {
     pub columns: Vec<str>,
     pub rows: Vec<Vec<SqlValue>>,
     pub stats: QueryStats,
+    pub observation: QueryObservation = QueryObservation {},
 }
 
 /// Bind placeholders in lexical order, preserving the original statement.
