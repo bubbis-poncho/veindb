@@ -8,11 +8,11 @@ pub fn Database.join_trial(db: Database, slot: u64, budget: CycleBudget,
     if slot <= 6 {
         let options: Vec<CyclePlan> = [.Auto,.Expand,.Intersect,.Group,.ProbeB,.ProbeD,.Packed]
         q.plan = options[slot]
-        return db.cycle_each(q,budget,cancel,each)
+        return db.cycle_each(q,budget,cancel,each)?
     }
     if slot <= 12 {
         let modes: Vec<PackedMode> = [.FullB,.FullD,.TouchedB,.TouchedD,.Local,.Binary]
-        return db.cycle_packed(q,modes[slot-7],budget,cancel,each)
+        return db.cycle_packed(q,modes[slot-7],budget,cancel,each)?
     }
     // Reference implementations with the original eight maps and per-A deduplication.
     db.lab_each(q,slot-7,budget,cancel,each)?

@@ -160,6 +160,19 @@ test "packed cycles sort unsigned ranks, deduplicate witnesses and clear row scr
             assert r.plan == .Packed && r.sort_comparisons > 0
             assert r.scratch_bytes == 6*8 + ((n+63)/64)*(if n > 512 { 24 } else { 16 })
             assert r.starts_b == 6 && r.starts_d == 0 && r.empty_rows == 2
+            if n == 512 {
+                let tight = CycleBudget { max_bytes: r.peak_bytes, max_examined: r.examined }
+                let same = db.cycle_each(q,tight,{ _ => false },{ _,_ => true })?
+                assert same.returned == r.returned && same.examined == r.examined
+                for budget in [CycleBudget { max_bytes: r.peak_bytes-1 }, CycleBudget { max_examined: r.examined-1 }] {
+                    let calls: u64 = 0
+                    let refused = try {
+                        let _ = db.cycle_each(q,budget,{ _ => false },{ _,_ => calls += 1; true })?
+                        false
+                    } catch { Error.TooLarge => true, e => fail e }
+                    assert refused && calls == 0
+                }
+            }
             for mode in modes {
                 actual.clear()
                 let other = db.cycle_packed(q,mode,CycleBudget {},{ _ => false },{ a,c =>
