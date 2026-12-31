@@ -117,8 +117,8 @@ to both plans and stay unchanged after a failed poll.
 For a **bound pair watch**, allow one row and 32 bytes for the endpoint
 summary plus one row and 16 bytes per retained common ID. Seed work counts
 each endpoint lookup, adjacency entry visited, opposite-arm probe and
-common-hub kind lookup. Temporary adjacency pages hold up to 65 IDs per
-arm, separately limited in total by `max_buffered_rows` and
+common-hub kind lookup. Temporary adjacency pages start at up to 65 IDs per
+arm and can grow to 256 IDs per arm, limited in total by `max_buffered_rows` and
 `max_bytes / 8`. Polls charge every journal edit as below and each logical
 edge or vertex lookup, including misses. A candidate needs at most two
 edge lookups and one vertex lookup. A point lookup may read several

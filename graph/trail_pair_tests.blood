@@ -151,7 +151,7 @@ test "bound trail admission and poll failures leave count, state, work and curso
         db.commit(Batch { vertices: [
             Vertex { id: 1, kind: "P" }, Vertex { id: 2, kind: "P" },
             Vertex { id: 3, kind: "H" }, Vertex { id: 4, kind: "H" },
-        ], edges: [x.clone(), y.clone()] })?
+        ], edges: [x.clone(), y] })?
         let budget = QueryBudget { max_buffered_rows: 2, max_bytes: 48, max_examined: 7 }
         let w = db.watch_trails(p, budget)?
         let rev = w.revision()

@@ -69,6 +69,7 @@ priv fn visit_csr(p: DynamicProjection, mut scratch: Scratch, mut result: Walk,
 
 // Keep the next packed target buffered while yielding lower edited IDs.
 // The same merge drives packed walks and the exact retirement check.
+@derive(Copy)
 priv struct PackedCursor {
     priv offset: u64 = 0,
     priv id: u64 = 0,

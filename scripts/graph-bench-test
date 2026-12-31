@@ -27,4 +27,47 @@ reject("jitter", index, directory=0)
 reject("imports", pair, watch=[])
 reject("imports", pair, count=True)
 reject("imports", pair, scalar=[0]*8)
+
+# Exercise the acceptance decisions independently of receipt parsing.
+import contextlib
+import copy
+import io
+
+
+def decisions(rows):
+    with contextlib.redirect_stdout(io.StringIO()):
+        bench["summarize"](rows)
+
+
+def missed(key, field, value):
+    changed = copy.deepcopy(control)
+    row = changed[key, "new"][0]["data"][0]
+    row[field] = [value]*len(row[field])
+    try:
+        decisions(changed)
+    except ValueError as exc:
+        if str(exc) != f"missed targets ['{key}']":
+            raise
+        return
+    raise AssertionError((key, field, value))
+
+
+def run(data):
+    return [dict(data=[dict(data)], rss_kib=1000)]
+
+
+control = {(k, "new"): run(dict(pair, direct=[1]*8)) for k in bench["PAIRS"]}
+for case in bench["HUBS"]:
+    control[case, "new"] = run(hub)
+    control[case, "base"] = run(dict(hub, refresh=[3]*24))
+for case in bench["INDEX"]:
+    control[case, "new"] = run(dict(index, auto=[1]*12))
+decisions(control)
+missed("large", "direct", 2)
+missed("both", "direct", 4)
+missed("history", "rows", 1)
+missed("hub100k", "refresh", 3)
+missed("hub3", "walk", 4)
+missed("words", "auto", 2)
+missed("tenant", "auto", 3)
 print("graph-bench controls passed")

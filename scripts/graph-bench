@@ -145,7 +145,8 @@ def validate(case, version, values, truth):
             check(type(t["count"]) is int and t["count"] == expected, f"{case} count")
             check(numeric(t["work"], 4, 1) and numeric([t["build"]], 1, 1), f"{case} work")
             check(all(numeric(t[k], 8, 1) for k in NAMES), f"{case} timing")
-            check(t["watch"] == ([1, 9, 2, 48, 2, 4] if case == "imports" else []), "watch")
+            expected_watch = [1, 9, 2, 48, 2, 4] if case == "imports" else []
+            check(numeric(t["watch"], len(expected_watch)) and t["watch"] == expected_watch, "watch")
         elif case in INDEX:
             check(t["payload"] == (772660 if case == "words" else 786436), "CSR size")
             check(t["directory"] == (0 if case in ("dense", "tenant") else 16388), "directory")
@@ -155,7 +156,7 @@ def validate(case, version, values, truth):
             count = 144 if degree < 1000 else 24
             check(all(numeric(t[k], count, 1) for k in ("refresh", "walk", "direct")), f"{case} timing")
             check(numeric(t["cost"], count) and numeric([t["build"]], 1, 1), "cost")
-            check(numeric(t["matches"], count) and t["matches"] == hub_truth(degree)* (count//24), "hub topology")
+            check(numeric(t["matches"], count) and t["matches"] == hub_truth(degree) * (count//24), "hub topology")
             check(all(numeric(t[k], count if version == "new" else 0)
                       for k in ("peak", "reread", "patches")), "telemetry")
             if version == "new":
@@ -181,14 +182,17 @@ def hub_truth(n):
 def verify(lines):
     header = next(lines)
     data = {}
-    meta = json.loads(Path("experiments/graph-layout/history.jsonl").open().readline())
+    with Path("experiments/graph-layout/history.jsonl").open() as source:
+        meta = json.loads(source.readline())
     check(header["base"] == REV and header["history"] == meta["generated_source"], "base or fixture")
     check(header["engine"] == engine() and re.fullmatch("[a-f0-9]{40}", header["rev"]), "engine")
-    check(header["compiler"].startswith("blood 0.0.28 ") and header["cpu"] and header["cpus"] > 0, "host")
+    check(header["compiler"] == "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)" and
+          header["cpu"] and header["cpus"] > 0 and header["os"].startswith("Linux-"), "host")
+    check(header["binaries"]["base"] != header["binaries"]["new"], "identical executables")
     check(all(re.fullmatch("[a-f0-9]{64}", header["binaries"][k]) for k in ("base", "new")), "binaries")
     for case, rep, v in schedule():
         row = next(lines, None)
-        check(row and (row["case"], row["rep"], row["version"]) == (case, rep, v), "incomplete or reordered")
+        check(row and type(row["rep"]) is int and (row["case"], row["rep"], row["version"]) == (case, rep, v), "incomplete or reordered")
         check(numeric([row["rss_kib"]], 1, 1), "RSS")
         validate(case, v, row["data"], [q["shared"] for q in meta["chosen"]])
         data.setdefault((case, v), []).append(row)
@@ -220,7 +224,8 @@ def summarize(data):
             ticks = [median(totals[i::3]) for i in range(3)]
             regime.append(ticks)
             print(case, v, "median total ns 1/8/128", *ticks, "peak KiB", max(r["rss_kib"] for r in runs),
-                  "overlay B", max(max(t["peak"] or t["cost"]) for t in ts),
+                  "peak staged B" if v == "new" else "max retained B",
+                  max(max(t["peak"] or t["cost"]) for t in ts),
                   "refresh p95/p99 ns", *tails([x for t in ts for x in t["refresh"]]))
         ratios = [b/a for a, b in zip(*regime)]
         print(case, "median candidate/base", round(median(ratios), 4))
