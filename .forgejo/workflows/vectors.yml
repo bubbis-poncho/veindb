@@ -1,0 +1,69 @@
+name: VeinDB exact vector qualification
+on:
+  push:
+    branches: [ci/w21focus, ci/w21bench]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veindb-vectors-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Vector and arithmetic checks
+    runs-on: docker-large
+    container:
+      image: poncho/runner-blood:clang16-node22
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Cache pinned compiler and embedding archives
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: .blood/archives
+          key: veindb-vectors-0.0.28-6722f48e-glove-4934d470
+          restore-keys: |
+            veindb-blood-linux-x86_64-0.0.28-6722f48e
+      - name: Check pinned toolchain and lock
+        shell: bash
+        run: scripts/ci-blood candidate
+      - name: Focused native tests
+        if: github.ref == 'refs/heads/ci/w21focus'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tests=(graph/{search_batch*,cached_batch,certified*}_tests.blood)
+          (( ${#tests[@]} > 0 ))
+          blood --frozen test --show-output "${tests[@]}"
+          blood --frozen check
+          blood --frozen lint
+      - name: Verify the original study and benchmark validators
+        if: github.ref != 'refs/heads/ci/w21focus'
+        shell: bash
+        run: python3 -B experiments/batched-vectors/verify.py && scripts/certified-check --self-test && scripts/vector-bench --self-test
+      - name: Check mathematical cosine against the independent integer oracle
+        if: github.ref != 'refs/heads/ci/w21focus'
+        shell: bash
+        run: scripts/certified-check
+      - name: Measure whole groups and strong scalar controls
+        if: github.ref != 'refs/heads/ci/w21focus'
+        shell: bash
+        run: scripts/vector-bench
+      - name: Preserve raw observations
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in certified vectors; do
+            if [[ -f "$name.jsonl" ]]; then
+              sha256sum "$name.jsonl"
+              gzip -cn "$name.jsonl" | base64 -w 1024 | sed "s/^/$name-data /"
+            fi
+          done
