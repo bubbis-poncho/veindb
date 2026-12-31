@@ -1,0 +1,161 @@
+namespace vein
+
+// A bidirectional hub, isolated 0 and u64.MAX, and odd IDs left for future
+// insertions. The projection's dense ordinals differ from the external IDs.
+priv fn adjacency_hub(size: u64) -> Batch {
+    let batch = Batch { vertices: [named(0,"zero"), named(1,"hub"), named(std.u64.MAX,"max")] }
+    for i in 1..size + 1 {
+        let id = i * 2
+        batch.vertices.push(named(id, "leaf-$id"))
+        batch.edges.push(imports(1, id))
+        batch.edges.push(imports(id, 1))
+    }
+    batch
+}
+
+priv fn check_adjacency(mut db: Database, p: DynamicProjection, mut scratch: Scratch,
+    roots: [u64]) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let fresh = db.project("Imports", p.dir)?
+    assert p.revision() == db.revision()?
+    let limits: Vec<u64> = [roots.len(), 9, 64, 128, 129, 512]
+    for depth in 0..4 {
+        for limit in limits {
+            let expected = db.walk(roots, "Imports", p.dir, depth, limit)?
+            assert fresh.walk(mut scratch, roots, depth, limit)? == expected
+            assert p.walk(mut scratch, roots, depth, limit)? == expected
+        }
+    }
+}
+
+test "one hub unlink uses only a sorted journal edit with atomic peak accounting" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("delta-hub")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(adjacency_hub(128))?
+        let p = db.dynamic_project("Imports", .Out)?
+        let s = Scratch.new()
+        let prior = p.walk(mut s, [1], 1, 200)?
+        let revision = p.revision()
+        db.commit(Batch { unlinks: [imports(1, 88)] })?
+        let budget = ProjectionBudget { max_overlay_bytes: 71 }
+        let failed: Option<()> = try db.refresh_bounded(mut p, budget)
+        assert failed.is_none() && p.revision() == revision && p.last_refresh() == ProjectionRefresh {}
+        assert p.walk(mut s, [1], 1, 200)? == prior
+        budget.max_overlay_bytes = 72
+        db.refresh_bounded(mut p, budget)?
+        assert p.last_refresh() == ProjectionRefresh { dirty_rows: 1, delta_rows: 1, peak_overlay_bytes: 72 }
+        assert p.overlay_bytes() == 24 && p.overlay_cost() == 64 && p.changed_rows() == 1
+        check_adjacency(mut db, p, mut s, [1])?
+        db.commit(Batch { unlinks: [imports(1, 88), imports(1, 0)], edges: [imports(1, 2)] })?
+        budget.max_overlay_bytes = 136
+        db.refresh_bounded(mut p, budget)?
+        assert p.last_refresh().peak_overlay_bytes == 136 && p.overlay_bytes() == 24
+        assert p.last_refresh().reread_rows == 0
+        db.commit(Batch { edges: [imports(1, 88)] })?
+        db.refresh_bounded(mut p, budget)?
+        assert p.overlay_cost() == 0 && projection_clean(p)
+        assert p.walk(mut s, [1], 1, 200)? == prior
+        db.commit(Batch { vertices: [named(1,"renamed")], edges: [imports(1, 2)] })?
+        db.refresh_bounded(mut p, budget)?
+        assert projection_clean(p) && p.last_refresh().reread_rows == 0
+    }
+}
+
+test "sorted edits, overflow vertices and deleted IDs merge in both directions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("delta-reuse")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(adjacency_hub(192))?
+        let front = db.dynamic_project("Imports", .Out)?
+        let back = db.dynamic_project("Imports", .In)?
+        let s = Scratch.new()
+        let last = std.u64.MAX
+        db.commit(Batch {
+            vertices: [named(7,"seven"), named(9,"nine")],
+            edges: [imports(last,1), imports(1,last), imports(1,7), imports(7,1), imports(1,1),
+                imports(0,1), imports(1,0), imports(7,9), imports(9,last), imports(last,9)],
+            unlinks: [imports(1,4), imports(10,1), imports(1,2), imports(2,1)],
+        })?
+        db.refresh_projection(mut front)?
+        db.refresh_projection(mut back)?
+        assert front.last_refresh().delta_rows == 1 && back.last_refresh().delta_rows == 1
+        check_adjacency(mut db, front, mut s, [1,1,7])?
+        check_adjacency(mut db, back, mut s, [7,7,9])?
+        // The same scratch must survive wraparound while alternating between
+        // new and original ordinals. Missing roots and excessive roots fail.
+        s.epoch = std.u16.MAX
+        assert front.walk(mut s, [1,1,7], 3, 512)? == db.walk([1,1,7], "Imports", .Out, 3, 512)?
+        assert s.epoch == 1 && s.queue.len() > 0
+        assert (try front.walk(mut s, [7,9], 1, 1)).is_err()
+        assert (try front.walk(mut s, [7], 0, 0)).is_err()
+        assert (try front.walk(mut s, [11], 1, 1)).is_err()
+        db.remove(7, .Cascade)?
+        db.remove(last, .Cascade)?
+        db.remove(6, .Cascade)?
+        db.commit(Batch {
+            vertices: [named(7,"new seven"), named(last,"new max"), named(6,"new six")],
+            edges: [imports(7,9), imports(6,1), imports(1,last)],
+        })?
+        db.refresh_projection(mut front)?
+        db.refresh_projection(mut back)?
+        check_adjacency(mut db, front, mut s, [1])?
+        check_adjacency(mut db, back, mut s, [1])?
+        check_adjacency(mut db, front, mut s, [7,last,9])?
+        db.commit(Batch { edges: [imports(1,7), imports(7,1)] })?
+        db.remove(7, .Cascade)?
+        db.commit(Batch { vertices: [named(7,"third seven")] })?
+        db.refresh_projection(mut front)?
+        db.refresh_projection(mut back)?
+        check_adjacency(mut db, front, mut s, [1])?
+        check_adjacency(mut db, back, mut s, [1])?
+        db.commit(Batch { edges: [imports(1,7), imports(7,1)] })?
+        db.remove(1, .Cascade)?
+        db.commit(Batch { vertices: [named(1,"new hub")], edges: [imports(1,last), imports(7,1)] })?
+        db.refresh_projection(mut front)?
+        db.refresh_projection(mut back)?
+        check_adjacency(mut db, front, mut s, [7,1])?
+        check_adjacency(mut db, back, mut s, [last,1])?
+    }
+}
+
+test "read hint compacts dense edits once and later sparse changes reuse the packed row" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("delta-compact")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(adjacency_hub(128))?
+        let sparse = db.dynamic_project("Imports", .Out)?
+        let packed = db.dynamic_project("Imports", .Out)?
+        let s = Scratch.new()
+        db.commit(Batch { unlinks: [imports(1,4), imports(1,2), imports(1,6)] })?
+        db.refresh_projection(mut sparse)?
+        assert sparse.last_refresh().delta_rows == 1 && sparse.overlay_bytes() == 72
+        db.refresh_bounded(mut packed, ProjectionBudget { expected_walks: 128 })?
+        assert packed.last_refresh().compacted_rows == 1 && packed.last_refresh().reread_rows == 1
+        assert packed.last_refresh().reread_edges == 125 && packed.overlay_bytes() == 125
+        assert sparse.walk(mut s, [1], 2, 200)? == packed.walk(mut s, [1], 2, 200)?
+        db.commit(Batch { edges: [imports(1,0), imports(1,4), imports(1,std.u64.MAX)],
+            unlinks: [imports(1,12), imports(1,64)] })?
+        db.refresh_projection(mut packed)?
+        assert packed.last_refresh().reread_rows == 0 && packed.overlay_bytes() == 245
+        check_adjacency(mut db, packed, mut s, [1])?
+        db.commit(Batch { edges: [imports(1,2)], unlinks: [imports(2,1)] })?
+        let before = packed.last_refresh()
+        let revision = packed.revision()
+        let prior = packed.walk(mut s, [1], 3, 512)?
+        // The final low-degree row is empty, the hub requires more bytes
+        // than remain after reserving the two staging slots.
+        let budget = ProjectionBudget { max_overlay_bytes: packed.overlay_cost() + 96 + 125 }
+        let failed: Option<()> = try db.refresh_bounded(mut packed, budget)
+        assert failed.is_none() && packed.revision() == revision && packed.last_refresh() == before
+        assert packed.walk(mut s, [1], 3, 512)? == prior
+        db.refresh_projection(mut packed)?
+        assert packed.last_refresh().compacted_rows == 1 && packed.last_refresh().reread_rows == 2
+        check_adjacency(mut db, packed, mut s, [1])?
+    }
+}
