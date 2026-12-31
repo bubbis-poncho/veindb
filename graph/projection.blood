@@ -104,8 +104,12 @@ priv fn Scratch.begin(mut s: Scratch, size: u64) {
     s.queue.clear()
 }
 
-pub fn Projection.walk(p: Projection, mut scratch: Scratch, roots: [u64],
-    depth: u64, limit: u64) -> Walk fails { Error } {
+// Shared by the baseline and overlay traversals, including epoch rollover.
+priv fn begin_projection_scratch(mut s: Scratch, size: u64) { s.begin(size) }
+
+pub fn Projection.walk(
+    p: Projection, mut scratch: Scratch, roots: [u64], depth: u64, limit: u64
+) -> Walk fails { Error } {
     let result = Walk { rows: Vec.with_capacity(std.num.min(128, std.num.min(limit, p.ids.len()))) }
     p.walk_into(mut scratch, roots, depth, limit, mut result)?
     result
