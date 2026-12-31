@@ -1,0 +1,126 @@
+namespace vein
+
+test "endpoint count agrees with both row enumeration and scan for all directions and edge identities" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pair-shapes")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..6 {
+            batch.vertices.push(Vertex { id: i, kind: if i == 5 { "Other" } else { "P" } })
+            for j in 0..6 {
+                if i == j || i == 0 || j == 1 || (i * 3 + j) % 4 == 2 {
+                    batch.edges.push(Edge { src: i, dst: j, label: "L" })
+                }
+                if i == j || j % 2 == 0 { batch.edges.push(Edge { src: i, dst: j, label: "K" }) }
+            }
+        }
+        db.commit(batch)?
+        let budget = QueryBudget {}
+        for first in ["-[x:L]->","<-[x:L]-"] {
+            for second in ["-[y:L]->","<-[y:L]-","-[y:K]->","<-[y:K]-"] {
+                let pattern = "MATCH route = (src:P)${first}(count:P)${second}(dst:P)"
+                for b in [0u64,1,5,6] {
+                    let prefix = "$pattern WHERE dst.id = $b AND src.id = 0 RETURN "
+                    let rows = db.read("${prefix}count.id", [], budget)?
+                    let query = "${prefix}COUNT(*) AS total"
+                    let direct = db.read(query, [], budget)?
+                    let scan = db.pattern_until(Pattern.prepare(query)?, budget, { _ => false })?
+                    assert direct.stats.plan == .Primary && scan.stats.plan == .Scan
+                    assert direct.stats.matched == rows.rows.len() && direct.stats.returned == 1
+                    assert direct.columns == ["total"] && direct.rows == scan.rows
+                    assert direct.rows[0][0] == .UInt(rows.rows.len())
+                }
+            }
+        }
+        let same = r#"MATCH (a:P)-[:L]->(m:P)<-[:L]-(b:P) WHERE a.id = $id AND b.id = $id RETURN COUNT(*)"#
+        let zero = db.read(same, [.Int(0)], QueryBudget { max_examined: 2 })?
+        assert zero.stats.examined == 2 && zero.rows[0][0] == .UInt(0)
+    }
+}
+
+test "pair cursors merge multiple pages, probe either tail and stop at sparse maximum IDs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pair-skew")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch { vertices: [
+            Vertex { id: 0, kind: "P" }, Vertex { id: std.u64.MAX, kind: "P" },
+            Vertex { id: 1, kind: "P" }, Vertex { id: 2, kind: "P" },
+        ] }
+        for i in 0..195 {
+            let id = (i + 1) * 1000000007
+            batch.vertices.push(Vertex { id, kind: "P" })
+            batch.edges.push(Edge { src: 0, label: "L", dst: id })
+            if i >= 175 { batch.edges.push(Edge { src: 1, label: "L", dst: id }) }
+            if i % 2 == 0 { batch.edges.push(Edge { src: 2, label: "L", dst: id }) }
+            if i < 194 { batch.edges.push(Edge { src: std.u64.MAX, label: "L", dst: id }) }
+        }
+        for id in [0u64,1,2,std.u64.MAX] {
+            batch.edges.push(Edge { src: id, label: "L", dst: std.u64.MAX })
+        }
+        db.commit(batch)?
+        let q = r#"MATCH (a:P)-[:L]->(h:P)<-[:L]-(b:P) WHERE a.id = $a AND b.id = $b RETURN COUNT(*)"#
+        let prepared = Pattern.prepare(q)?
+        for a in [0u64,1,2,std.u64.MAX] {
+            for b in [0u64,1,2,std.u64.MAX] {
+                let p = prepared.bind([.UInt(a), .UInt(b)])?
+                let scan = db.pattern_until(p, QueryBudget {}, { _ => false })?
+                for slots in [1u64,2,7,130] {
+                    let budget = QueryBudget { max_buffered_rows: slots }
+                    let direct = db.pattern(p, budget)?
+                    assert direct.rows == scan.rows && direct.stats.plan == .Primary
+                    if slots == 130 && ((a == 0 && b == 1) || (a == 1 && b == 0)) {
+                        assert direct.stats.examined == 2 + 65 + 21 + 21 + 21
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "pair work accounts for probes including misses, kinds, rejection and cancellation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pair-work")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..6 {
+            batch.vertices.push(Vertex { id: i, kind: if i == 5 { "Bad" } else { "P" } })
+        }
+        for i in 2..6 {
+            batch.edges.push(Edge { src: 0, dst: i, label: "L" })
+            if i != 4 { batch.edges.push(Edge { src: 1, dst: i, label: "L" }) }
+        }
+        db.commit(batch)?
+        let prefix = "MATCH (a:P)-[x:L]->(h:P)<-[:L]-(b:P) WHERE a.id = 0 AND b.id = 1"
+        let p = Pattern.prepare("$prefix RETURN COUNT(*)")?
+        let budget = QueryBudget { max_examined: 13, max_buffered_rows: 1, max_bytes: 32 }
+        let direct = db.pattern(p, budget)?
+        assert direct.stats == QueryStats { plan: .Primary, examined: 13, matched: 2, returned: 1 }
+        for short in [QueryBudget { max_examined: 12 }, QueryBudget { max_buffered_rows: 0 },
+                QueryBudget { max_bytes: 31 }] {
+            let refused = try {
+                let _ = db.pattern(p, short)?
+                false
+            } catch { Error.TooLarge => true, e => fail e }
+            assert refused
+        }
+        let seen: u64 = 0
+        let cancelled = try {
+            let _ = db.pattern_until(p, QueryBudget {}, { s =>
+                seen += 1
+                s.examined == 5
+            })?
+            false
+        } catch { QueryCancelled { stats } => stats.plan == .Scan && stats.examined == 5, e => fail e }
+        assert cancelled && seen == 5
+        for extra in [" AND h.id = 2", " AND x.src = 0", " AND a.id = 0", " AND b.id = 1"] {
+            let fallback = db.read("$prefix$extra RETURN COUNT(*)", [], QueryBudget {})?
+            assert fallback.stats.plan == .Scan
+        }
+    }
+}

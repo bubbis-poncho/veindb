@@ -331,7 +331,15 @@ priv fn match_root(mut db: Database, mut state: MatchState, p: Pattern, plan: Ma
 
 pub fn Database.pattern(mut db: Database, p: Pattern, budget: QueryBudget) -> QueryResult
     needs { std.sys.Fs } fails { Error, kv.Error } {
-    db.pattern_until(p, budget, { _ => false }) catch {
+    let plan = match_plan(p)?
+    if plan.fields.is_empty() && pair_shape(plan) is .Some(pair) {
+        let stats = QueryStats { plan: .Primary }
+        if pair_endpoints(mut db, plan, pair, budget, mut stats)? {
+            pair_common(mut db, plan, pair, budget, mut stats, { _, _ => true })?
+        }
+        return pair_result(p, stats)
+    }
+    run_pattern(mut db, p, plan, budget, { _ => false }) catch {
         QueryCancelled { .. } => fail Error.Corrupt
         _ => ?
     }
@@ -339,7 +347,13 @@ pub fn Database.pattern(mut db: Database, p: Pattern, budget: QueryBudget) -> Qu
 
 pub fn Database.pattern_until(mut db: Database, p: Pattern, budget: QueryBudget, cancel: (QueryStats) -> bool)
     -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    // Keep cancellation on the input-by-input scan contract.
     let plan = match_plan(p)?
+    run_pattern(mut db, p, plan, budget, cancel)?
+}
+
+priv fn run_pattern(mut db: Database, p: Pattern, plan: MatchPlan, budget: QueryBudget,
+    cancel: (QueryStats) -> bool) -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     let stats = QueryStats { plan: .Scan }
     if plan.fields.is_empty() {
         let state = seed_trails(db, plan, budget, mut stats, cancel, { _ => false })?
