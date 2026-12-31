@@ -442,6 +442,20 @@ pub fn Pattern.prepare(text: str) -> Pattern fails { Error } {
         }
     }
     sql_require_token(mut r, "RETURN")?
+    let pos = r.at
+    if r.take("COUNT") && r.take("(") {
+        sql_require_token(mut r, "*")?
+        sql_require_token(mut r, ")")?
+        p.fields.push("COUNT(*)")
+        if r.take("AS") { p.columns.push(r.ident()?) }
+        else { p.columns.push("COUNT(*)") }
+        let _ = r.take(";")
+        r.space()
+        if r.at != text.len() { fail Error.InvalidRecord }
+        return p
+    }
+    // A vertex or relationship alias may itself be named count.
+    r.at = pos
     loop {
         let field = pattern_field(mut r, p.path_alias)?
         if r.take("AS") { p.columns.push(r.ident()?) }

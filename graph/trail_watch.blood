@@ -1,0 +1,210 @@
+namespace vein
+
+// A plan names at most two labels. One tag and two untruncated endpoint IDs
+// are therefore sufficient to distinguish every link, including self-loops.
+priv fn trail_key(e: TrailLink) -> Vec<u8> {
+    let k = std.bytes.Bytes.with_capacity(17)
+    k.push_byte(if e.first { 1 } else { 0 })
+    k.push_u64_be(e.src)
+    k.push_u64_be(e.dst)
+    std.bytes.Bytes.into_vec(move k)
+}
+
+priv struct TrailIndex {
+    links: Map<Vec<u8>, TrailLink> = Map.new(),
+    incident: Map<u64, Set<Vec<u8>>> = Map.new(),
+}
+
+priv fn TrailIndex.edit(mut index: TrailIndex, id: u64, key: Vec<u8>, present: bool) {
+    let keys = index.incident.remove(id) ?? Set.new<Vec<u8>>()
+    if present { let _ = keys.insert(key.clone()) }
+    else { let _ = keys.remove(key) }
+    if !keys.is_empty() { index.incident.insert(id, move keys) }
+}
+
+priv fn TrailIndex.store(mut index: TrailIndex, key: Vec<u8>, e: TrailLink) {
+    let present = e.left || e.right
+    let old = index.links.contains(key)
+    if present { index.links.insert(key.clone(), e) }
+    else if old { let _ = index.links.remove(key) }
+    if old == present { return }
+    index.edit(e.src, key, present)
+    if e.src != e.dst { index.edit(e.dst, key, present) }
+}
+
+/// Materialized count of two-step directed trails on committed main.
+pub struct TrailWatch {
+    priv owner: u64,
+    priv revision: u64,
+    priv budget: QueryBudget,
+    priv plan: MatchPlan,
+    priv state: TrailState,
+    priv index: TrailIndex,
+}
+
+pub fn TrailWatch.revision(w: TrailWatch) -> u64 { w.revision }
+pub fn TrailWatch.logical_bytes(w: TrailWatch) -> u64 { w.state.usage.bytes }
+pub fn TrailWatch.count(w: TrailWatch) -> u64 { w.state.total }
+
+pub fn Database.watch_trails(mut db: Database, p: Pattern, budget: QueryBudget) -> TrailWatch
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let plan = match_plan(p)?
+    if !plan.fields.is_empty() { fail Error.InvalidRecord }
+    let stats = QueryStats { plan: .Scan }
+    let index = TrailIndex {}
+    let state = seed_trails(db, plan, budget, mut stats, { _ => false }, { e =>
+        index.store(trail_key(e), e)
+        true
+    }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+    TrailWatch { owner: db.instance, revision: db.revision()?, budget, plan, state, index }
+}
+
+// Stage newest edits first. Earlier deletions kill the old incidence even
+// if a later commit recreates the endpoint with identical properties.
+priv struct TrailPage {
+    left: u64,
+    roles: Map<u64, TrailRoles> = Map.new(),
+    erased: Set<u64> = Set.new(),
+    links: Map<Vec<u8>, TrailLink> = Map.new(),
+}
+
+priv fn TrailPage.edges(mut page: TrailPage, plan: MatchPlan, edges: Vec<Edge>, present: bool) fails { Error } {
+    if edges.len() > page.left { fail Error.TooLarge }
+    page.left -= edges.len()
+    for e in edges {
+        if e.label != plan.segments[0].label && e.label != plan.segments[1].label { continue }
+        if page.erased.contains(e.src) || page.erased.contains(e.dst) { continue }
+        let link = trail_link(plan, e, false)?
+        let key = trail_key(link)
+        if page.links.contains(key) { continue }
+        if present { link = trail_link(plan, e, true)? }
+        page.links.insert(move key, link)
+    }
+}
+
+priv fn TrailPage.stage(mut page: TrailPage, plan: MatchPlan, event: Change) fails { Error } {
+    for id in event.deleted_ids() {
+        if page.left == 0 { fail Error.TooLarge }
+        page.left -= 1
+        let _ = page.erased.insert(id)
+        if !page.roles.contains(id) { page.roles.insert(id, TrailRoles {}) }
+    }
+    for v in event.batch.vertices {
+        if page.left == 0 { fail Error.TooLarge }
+        page.left -= 1
+        if !page.roles.contains(v.id) { page.roles.insert(v.id, trail_roles(plan, v)?) }
+    }
+    page.edges(plan, event.batch.edges, true)?
+    page.edges(plan, event.batch.unlinks, false)?
+}
+
+// Only leaf membership changes require revisiting incident links. A hub
+// entering or leaving the filter can exchange its entire subtotal at once.
+priv fn trail_incident(mut page: TrailPage, w: TrailWatch) fails { Error } {
+    for id in page.roles.keys_view() {
+        let old = w.state.roles.lookup(id) ?? TrailRoles {}
+        let .Some(now) = page.roles.lookup(id) else { fail Error.Corrupt }
+        if old.left == now.left && old.right == now.right && !page.erased.contains(id) { continue }
+        let .Some(keys) = w.index.incident.get_view(id) else { continue }
+        if keys.len() > page.left { fail Error.TooLarge }
+        page.left -= keys.len()
+        for key in keys.items_view() {
+            if page.links.contains(key) { continue }
+            let .Some(link) = w.index.links.lookup(key) else { fail Error.Corrupt }
+            if page.erased.contains(link.src) || page.erased.contains(link.dst) {
+                link.left = false
+                link.right = false
+            }
+            page.links.insert(key.clone(), link)
+        }
+    }
+}
+
+priv fn final_role(page: TrailPage, w: TrailWatch, id: u64) -> TrailRoles {
+    page.roles.lookup(id) ?? (w.state.roles.lookup(id) ?? TrailRoles {})
+}
+
+priv fn TrailUsage.release(mut state: TrailUsage, bytes: u64) {
+    state.rows -= 1
+    state.bytes -= bytes
+}
+
+// The pending buckets always include *all* old and new effects of each
+// touched link. Evaluate each affected hub exactly once on both sides.
+priv fn trail_patch(w: TrailWatch, page: TrailPage) -> TrailState fails { Error } {
+    let next = TrailState { total: w.state.total, usage: w.state.usage }
+    for id in page.roles.keys_view() {
+        if w.state.roles.contains(id) { next.usage.release(16) }
+        if w.state.buckets.lookup(id) is .Some(b) { next.buckets.insert(id, b) }
+    }
+    for key in page.links.keys_view() {
+        if w.index.links.lookup(key) is .Some(e) {
+            next.usage.release(96)
+            let src = w.state.roles.lookup(e.src) ?? TrailRoles {}
+            let dst = w.state.roles.lookup(e.dst) ?? TrailRoles {}
+            fold_trail(mut next.buckets, w.state.buckets, w.plan, e, src, dst, false)
+        }
+    }
+    for key in page.links.keys_view() {
+        let .Some(e) = page.links.lookup(key) else { fail Error.Corrupt }
+        if !e.left && !e.right { continue }
+        let src = final_role(page,w,e.src)
+        let dst = final_role(page,w,e.dst)
+        fold_trail(mut next.buckets, w.state.buckets, w.plan, e, src, dst, true)
+    }
+    // Release every old charge before admitting replacements at the cap.
+    for id in next.buckets.keys_view() {
+        if w.state.buckets.lookup(id) is .Some(b) {
+            next.usage.release(32)
+            if w.state.roles.lookup(id) is .Some(r) && r.hub { next.total -= trail_product(b)? }
+        }
+    }
+    for id in page.roles.keys_view() {
+        if page.roles.lookup(id) is .Some(r) && r.any() { next.usage.charge(16, w.budget)? }
+    }
+    for key in page.links.keys_view() {
+        let .Some(link) = page.links.lookup(key) else { fail Error.Corrupt }
+        if link.left || link.right { next.usage.charge(96, w.budget)? }
+    }
+    for id in next.buckets.keys_view() {
+        let .Some(b) = next.buckets.lookup(id) else { fail Error.Corrupt }
+        if !b.any() { continue }
+        next.usage.charge(32, w.budget)?
+        if final_role(page,w,id).hub {
+            next.total = next.total.checked_add(trail_product(b)?) catch { _ => fail Error.TooLarge }
+        }
+    }
+    next
+}
+
+/// Advance through at most commits complete revisions. Return the final
+/// total even for an empty page. Failure leaves cursor and state unchanged.
+pub fn Database.poll_trails(mut db: Database, mut w: TrailWatch, commits: u64) -> u64
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let end = watch_end(mut db, w.owner, w.revision, commits)?
+    if end == w.revision { return w.state.total }
+    let page = TrailPage { left: w.budget.max_examined }
+    let pos = end
+    while pos > w.revision {
+        pos -= 1
+        let cached = watch_change(mut db, pos+1)?
+        page.stage(w.plan, cached.event)?
+        keep_change(mut db.watch_log, move cached)
+    }
+    trail_incident(mut page, w)?
+    let next = trail_patch(w,page)?
+    page.roles.for_each { id, r =>
+        if r.any() { w.state.roles.insert(id,r) } else { let _ = w.state.roles.remove(id) }
+    }
+    next.buckets.for_each { id, b =>
+        if b.any() { w.state.buckets.insert(id,b) } else { let _ = w.state.buckets.remove(id) }
+    }
+    page.links.for_each { key, link => w.index.store(key,link) }
+    w.state.usage = next.usage
+    w.state.total = next.total
+    w.revision = end
+    w.state.total
+}
