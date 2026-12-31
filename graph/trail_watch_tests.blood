@@ -118,7 +118,7 @@ test "trail watch budget failure and conflict never partially publish" {
         let foreign: Option<u64> = try other.poll_trails(mut w, 1)
         assert invalid.is_none() && foreign.is_none()
         let loop_edge = Edge { src: 2, dst: 2, label: "L" }
-        db.commit(Batch { edges: [loop_edge.clone()] })?
+        db.commit(Batch { edges: [loop_edge] })?
         let excess: Option<u64> = try db.poll_trails(mut w, 1)
         assert excess.is_none() && w.revision() == rev && w.logical_bytes() == 160 && w.count() == 0
         db.commit(Batch { unlinks: [e] })?
