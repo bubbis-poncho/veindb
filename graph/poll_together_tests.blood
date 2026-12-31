@@ -90,3 +90,25 @@ test "cohort rolls back on late arithmetic failure and honors retention" {
         for s in cohort { assert s.revision() == floor-1 && s.total("x").is_some() }
     }
 }
+
+test "grouped cohort validates intermediate amounts even when the last revision is valid" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohort")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let sql = "SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE active=? GROUP BY sku"
+        let cohort: Vec<Subscription> = [db.subscribe_bound(sql,[.Bool(false)])?,db.subscribe_bound(sql,[.Bool(true)])?]
+        let before = db.revision()?
+        db.commit(Batch { vertices: [
+            product(1,"a",7,false),Vertex { id: 2, kind: "Product", props: r#"{"active":true,"sku":"b"}"# },
+        ] })?
+        db.commit(Batch { vertices: [product(2,"b",3,true)] })?
+        let bad: Option<Vec<Vec<Difference>>> = try db.poll_together(mut cohort,2)
+        assert bad.is_none()
+        assert db.watch_log.hits == 0
+        for s in cohort { assert s.revision() == before && s.keys().is_empty() }
+        let _ = db.poll(mut cohort[0],2)?
+        assert cohort[0].total("a") == .Some(Aggregate { count: 1, sum: 7 })
+    }
+}

@@ -208,7 +208,7 @@ priv struct GroupVisits {
     pos: u64 = 0,
 }
 
-priv fn GroupVisits.first(mut visits: GroupVisits, id: u64) -> bool {
+priv fn first_group_visit(mut visits: GroupVisits, id: u64) -> bool {
     if visits.replay {
         visits.pos += 1
         return visits.latest[visits.pos-1]
@@ -225,7 +225,7 @@ priv fn stage_group(s: Subscription, mut page: GroupPage, mut cached: WatchEntry
     for id in change.deleted_ids() {
         if page.left == 0 { fail Error.TooLarge }
         page.left -= 1
-        if visits.first(id) && s.rows.contains(id) { page.final_rows.push(GroupEdit { id, value: .None }) }
+        if first_group_visit(mut visits, id) && s.rows.contains(id) { page.final_rows.push(GroupEdit { id, value: .None }) }
     }
     let n = change.batch.vertices.len()
     let reuse = page.share && n > 0 && cached.projected.values.len() == n &&
@@ -247,7 +247,7 @@ priv fn stage_group(s: Subscription, mut page: GroupPage, mut cached: WatchEntry
         // The final contribution already matches the materialized row
         // when only unrelated fields changed. In particular removing a
         // negative contribution from a maximum sum can overflow.
-        if !visits.first(v.id) || s.rows.lookup(v.id) == value { continue }
+        if !first_group_visit(mut visits, v.id) || s.rows.lookup(v.id) == value { continue }
         if value is .Some(entry) {
             if page.staged_rows == s.budget.max_buffered_rows { fail Error.TooLarge }
             page.staged_rows += 1
