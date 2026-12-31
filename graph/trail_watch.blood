@@ -40,9 +40,15 @@ pub struct TrailWatch {
     priv plan: MatchPlan,
     priv state: TrailState,
     priv index: TrailIndex,
+    priv pair: Option<TrailPairSummary> = .None,
+    priv work: u64,
 }
 
 pub fn TrailWatch.revision(w: TrailWatch) -> u64 { w.revision }
+pub fn TrailWatch.bound_pair(w: TrailWatch) -> bool { w.pair.is_some() }
+pub fn TrailWatch.retained_rows(w: TrailWatch) -> u64 { w.state.usage.rows }
+/// Work charged to max_examined by the last successful seed or poll.
+pub fn TrailWatch.examined(w: TrailWatch) -> u64 { w.work }
 pub fn TrailWatch.logical_bytes(w: TrailWatch) -> u64 { w.state.usage.bytes }
 pub fn TrailWatch.count(w: TrailWatch) -> u64 { w.state.total }
 
@@ -50,6 +56,9 @@ pub fn Database.watch_trails(mut db: Database, p: Pattern, budget: QueryBudget) 
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let plan = match_plan(p)?
     if !plan.fields.is_empty() { fail Error.InvalidRecord }
+    if pair_shape(plan) is .Some(pair) {
+        return seed_trail_pair(mut db, move plan, pair, budget)?
+    }
     let stats = QueryStats { plan: .Scan }
     let index = TrailIndex {}
     let state = seed_trails(db, plan, budget, mut stats, { _ => false }, { e =>
@@ -59,7 +68,7 @@ pub fn Database.watch_trails(mut db: Database, p: Pattern, budget: QueryBudget) 
         QueryCancelled { .. } => fail Error.Corrupt
         _ => ?
     }
-    TrailWatch { owner: db.instance, revision: db.revision()?, budget, plan, state, index }
+    TrailWatch { owner: db.instance, revision: db.revision()?, budget, plan, state, index, work: stats.examined }
 }
 
 // Stage newest edits first. Earlier deletions kill the old incidence even
@@ -187,7 +196,11 @@ priv fn trail_patch(w: TrailWatch, page: TrailPage) -> TrailState fails { Error 
 pub fn Database.poll_trails(mut db: Database, mut w: TrailWatch, commits: u64) -> u64
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let end = watch_end(mut db, w.owner, w.revision, commits)?
-    if end == w.revision { return w.state.total }
+    if end == w.revision {
+        w.work = 0
+        return w.state.total
+    }
+    if w.pair is .Some(summary) { return poll_trail_pair(mut db, mut w, summary, end)? }
     let page = TrailPage { left: w.budget.max_examined }
     let pos = end
     while pos > w.revision {
@@ -207,6 +220,7 @@ pub fn Database.poll_trails(mut db: Database, mut w: TrailWatch, commits: u64) -
     page.links.for_each { key, link => store_trail_link(mut w.index, key,link) }
     w.state.usage = next.usage
     w.state.total = next.total
+    w.work = w.budget.max_examined - page.left
     w.revision = end
     w.state.total
 }
