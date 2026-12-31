@@ -44,6 +44,12 @@ As a result a nonscalar property on a candidate vertex or edge can fail the
 count even when an expanding row query would never reach that record.
 `length(path)` is always two.
 
+When the only filters bind each endpoint ID to a nonnegative integer by
+equality, `Database.pattern` and `Database.read` can use the primary plan.
+[Counts with two bound endpoint IDs](PAIR.md) covers the intersection,
+`Database.pattern_projected`, and the work and memory limits for those
+queries. `Database.pattern_until` keeps the scan and its cancellation points.
+
 ## Following commits
 
 ```blood
@@ -63,7 +69,7 @@ transition matters. Branch edits enter this view on merge. Reseed after
 reopen or a retention gap. A foreign owner or expired revision returns
 `Conflict`. A zero poll size returns `InvalidLimit`.
 
-The watch retains link eligibility even if an endpoint currently fails a
+The general watch retains link eligibility even if an endpoint fails a
 vertex predicate. A leaf entering or leaving a filter visits its incident
 links. A pure middle-vertex predicate change activates or deactivates an
 entire subtotal. Each affected link contributes its old and final values once,
@@ -71,7 +77,54 @@ even if both endpoints and the link change. Deletion invalidates old incidence
 across a delete and recreate cycle. Only the final version of each edited
 item is projected. State and cursor publish together after all validation.
 
+### Watching two known endpoints
+
+A count watch with exactly two endpoint ID equalities uses the same primary
+intersection. Each direction and label is independent. Bind parameters or
+use integer literals. Any extra predicate selects the general watch.
+
+```blood
+let p = vein.Pattern.prepare("MATCH (a:RepoFile)<-[:Imports]-(h:RepoFile)-[:Imports]->(b:RepoFile) WHERE a.id = 1 AND b.id = 3 RETURN COUNT(*)")?
+let w = db.watch_trails(p, vein.QueryBudget {})?
+assert w.bound_pair()
+let work = w.examined()
+let rows = w.retained_rows()
+let bytes = w.logical_bytes()
+```
+
+A middle vertex can supply at most one trail because each arm fixes a
+source, label and destination. The watch retains the common IDs for which
+the two stored links are distinct. It keeps a kind eligibility bit even
+for a middle vertex of the wrong kind. Each endpoint has a separate bit
+that can switch the entire count off or back on. On the pilot's 4,096-file
+Imports topology, files 1 and 3 share just one importer, file 0. Seeding
+this watch uses nine logical examinations and retains two rows (48 bytes).
+
+Polling walks the delivered commits in order. An edge edit can touch either
+or both arms. The watch coalesces the resulting hub IDs with edited or
+deleted retained hubs, then checks each candidate at the delivered revision.
+When more commits await delivery, historical point reads keep later changes
+out of the result. Deleting a bound endpoint clears the old intersection.
+Recreating the endpoint needs explicit links to restore any trail.
+
 ## Resource limits
+
+`w.examined()` reports work charged to `max_examined` by the last successful
+seed or poll. An empty poll reports zero. `w.retained_rows()` and
+`w.logical_bytes()` report the current logical state. These measures apply
+to both plans and stay unchanged after a failed poll.
+
+For a **bound pair watch**, allow one row and 32 bytes for the endpoint
+summary plus one row and 16 bytes per retained common ID. Seed work counts
+each endpoint lookup, adjacency entry visited, opposite-arm probe and
+common-hub kind lookup. Temporary adjacency pages hold up to 65 IDs per
+arm, separately limited in total by `max_buffered_rows` and
+`max_bytes / 8`. Polls charge every journal edit as below and each logical
+edge or vertex lookup, including misses. A candidate needs at most two
+edge lookups and one vertex lookup. A point lookup may read several
+internal storage records. The watch never scans unrelated label ranges.
+
+The **general count and watch** charge the following work and state.
 
 - `max_examined` charges each scanned vertex and each link under the selected
   labels at seed or query time. Polls charge every journal vertex write,
@@ -82,8 +135,13 @@ item is projected. State and cursor publish together after all validation.
   Charge one row and 16 bytes for a vertex eligible in any role, one row and
   32 bytes per nonempty bucket, and for watches only one row and 96 bytes
   per link passing at least one arm's edge predicates, including its incidence
-  keys. Allow at least one row and 32 bytes for the scalar result. Use
-  `w.logical_bytes()` for the state charge.
+  keys. Allow at least one row and 32 bytes for the scalar result.
+- `QueryStats` reports a scan. `matched` is the number of qualifying trails
+  and `returned` is one. Cancellation runs during input scans and the
+  per-hub reduction. The match counter advances by whole hub subtotals.
+
+Both watch plans follow the same publication and failure rules.
+
 - Logical charges exclude allocator overhead, the bound pattern, journal
   cache, one decoded event and temporary page maps. The maps scale with
   examined edits and affected incidence. Polls check the final retained
@@ -91,10 +149,10 @@ item is projected. State and cursor publish together after all validation.
 - Work, state and unsigned count overflow return `TooLarge`. A failed poll
   leaves the previous count, revision and logical size unchanged. Retry a
   smaller page for excess work or reseed with more capacity.
-- `QueryStats` reports a scan. `matched` is the number of qualifying trails
-  and `returned` is one. Cancellation runs during input scans and the
-  per-hub reduction. The match counter advances by whole hub subtotals.
 
 The [enumeration comparisons](../graph/trail_count_tests.blood) exercise
 all orientations and repeated labels. [Watch tests](../graph/trail_watch_tests.blood)
 compare the journal view with fresh seeds and ordinary row queries.
+[Bound pair tests](../graph/trail_pair_tests.blood) compare lagging pages
+to ordinary rows captured at each revision, and exercise cascading deletes,
+ID reuse, merging, exact resource limits and retry after read failures.

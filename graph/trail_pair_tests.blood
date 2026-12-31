@@ -1,0 +1,274 @@
+namespace vein
+
+priv fn check_pair_watch(mut db: Database, mut w: TrailWatch, prefix: str)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let n = db.poll_trails(mut w, std.u64.MAX)?
+    let rows = db.read("$prefix RETURN a.id, h.id, b.id", [], QueryBudget {})?
+    assert n == rows.rows.len() && n == w.count() && w.revision() == db.revision()?
+    let p = Pattern.prepare("$prefix RETURN COUNT(*)")?
+    let fresh = db.watch_trails(p, QueryBudget {})?
+    assert fresh.bound_pair() && w.bound_pair() && fresh.count() == n
+    assert fresh.retained_rows() == w.retained_rows() && fresh.logical_bytes() == w.logical_bytes()
+    assert w.logical_bytes() == 32 + 16 * (w.retained_rows() - 1)
+}
+
+test "bound trail watch fits default budget on the pilot Imports topology" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-pair-imports")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..4096 {
+            batch.vertices.push(Vertex { id: i, kind: "RepoFile" })
+            for dst in [(i+1)%4096, (5*i+3)%4096, (9*i+5)%4096] {
+                batch.edges.push(Edge { src: i, dst, label: "Imports" })
+            }
+        }
+        db.commit(batch)?
+        db.flush()?
+        let prefix = "MATCH (a:RepoFile)<-[:Imports]-(h:RepoFile)-[:Imports]->(b:RepoFile) WHERE a.id = 1 AND b.id = 3"
+        let p = Pattern.prepare("$prefix RETURN COUNT(*)")?
+        let w = db.watch_trails(p, QueryBudget {})?
+        assert w.bound_pair() && w.count() == 1 && w.examined() == 9
+        assert w.retained_rows() == 2 && w.logical_bytes() == 48
+        db.commit(Batch { unlinks: [batch.edges[0].clone()] })?
+        assert db.poll_trails(mut w, 1)? == 0 && w.examined() == 2 && w.logical_bytes() == 32
+        db.commit(Batch { edges: [batch.edges[0].clone()] })?
+        assert db.poll_trails(mut w, 1)? == 1 && w.examined() == 4
+        check_pair_watch(mut db, mut w, prefix)?
+        assert w.examined() == 0
+    }
+}
+
+test "bound trail pages use delivered kinds and links across cascades, ID reuse and branch merge" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-pair-revisions")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let prefix = "MATCH (a:A)-[:L]->(h:H)<-[:L]-(b:B) WHERE a.id = 1 AND b.id = 2"
+        let p = Pattern.prepare("$prefix RETURN COUNT(*)")?
+        let w = db.watch_trails(p, QueryBudget {})?
+        assert w.count() == 0 && w.retained_rows() == 1
+        let hub = Vertex { id: std.u64.MAX, kind: "H" }
+        let a = Vertex { id: 1, kind: "A" }
+        let b = Vertex { id: 2, kind: "B" }
+        let x = Edge { src: 1, dst: hub.id, label: "L" }
+        let y = Edge { src: 2, dst: hub.id, label: "L" }
+        db.commit(Batch { vertices: [a.clone(), b.clone(), hub.clone()], edges: [x.clone(), y.clone()] })?
+        db.commit(Batch { vertices: [Vertex { id: hub.id, kind: "Other" }] })?
+        db.commit(Batch { vertices: [hub.clone()] })?
+        db.remove(hub.id, .Cascade)?
+        db.commit(Batch { vertices: [hub.clone()], edges: [x.clone()] })?
+        db.commit(Batch { edges: [y.clone()] })?
+        db.flush()?
+        for expected in [1u64, 0, 1, 0, 0, 1] { assert db.poll_trails(mut w, 1)? == expected }
+        check_pair_watch(mut db, mut w, prefix)?
+        db.commit(Batch { vertices: [Vertex { id: 1, kind: "Other" }, Vertex { id: hub.id, kind: "Other" }] })?
+        check_pair_watch(mut db, mut w, prefix)?
+        assert w.count() == 0 && w.logical_bytes() == 48
+        db.commit(Batch { vertices: [hub.clone()] })?
+        db.commit(Batch { vertices: [a.clone()] })?
+        db.remove(2, .Cascade)?
+        db.commit(Batch { vertices: [b.clone()] })?
+        assert db.poll_trails(mut w, 1)? == 0
+        assert db.poll_trails(mut w, 1)? == 1 && w.examined() == 1
+        assert db.poll_trails(mut w, 2)? == 0 && w.retained_rows() == 1
+        db.commit(Batch { edges: [y.clone()] })?
+        db.remove(1, .Cascade)?
+        db.commit(Batch { vertices: [a.clone()], edges: [x.clone()] })?
+        check_pair_watch(mut db, mut w, prefix)?
+        assert w.count() == 1
+        db.name_snapshot("pin")?
+        db.branch("proposal", "pin")?
+        db.revise_branch("proposal", BranchDelta { deleted: [hub.id] }, .Cascade)?
+        assert db.poll_trails(mut w, 1)? == 1
+        db.merge("proposal")?
+        check_pair_watch(mut db, mut w, prefix)?
+        assert w.count() == 0 && w.retained_rows() == 1
+    }
+}
+
+test "bound trail edits agree with explicit rows for both labels, every orientation and repeated IDs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-pair-shape")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for id in 0..3 { batch.vertices.push(Vertex { id, kind: "P" }) }
+        db.commit(batch)?
+        let patterns: Vec<str> = []
+        let watches: Vec<TrailWatch> = []
+        for b in 0..2 {
+            for x in ["-[:L]->", "<-[:L]-"] {
+                for y in ["-[:L]->", "<-[:L]-", "-[:K]->", "<-[:K]-"] {
+                    let prefix = "MATCH (a:P)${x}(h:P)${y}(b:P) WHERE b.id = $b AND a.id = 0"
+                    let p = Pattern.prepare("$prefix RETURN COUNT(*)")?
+                    watches.push(db.watch_trails(p, QueryBudget {})?)
+                    patterns.push(prefix)
+                }
+            }
+        }
+        for i in 0..9 {
+            db.commit(Batch { edges: [
+                Edge { src: i/3, dst: i%3, label: "L" },
+                Edge { src: i%3, dst: i/3, label: "K" },
+            ] })?
+            for j in 0..patterns.len() { check_pair_watch(mut db, mut watches[j], patterns[j])? }
+        }
+        // 0->1 can play either arm of 0->h->1 with the two endpoint loops.
+        db.commit(Batch { unlinks: [Edge { src: 0, dst: 1, label: "L" }] })?
+        for j in 0..patterns.len() { check_pair_watch(mut db, mut watches[j], patterns[j])? }
+        db.commit_with(Batch {}, [2, 0], .Cascade)?
+        for j in 0..patterns.len() { check_pair_watch(mut db, mut watches[j], patterns[j])? }
+    }
+}
+
+test "bound trail admission and poll failures leave count, state, work and cursor unchanged" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-pair-budget")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        let q = Pattern.prepare(r#"MATCH (a:P)-[:L]->(h:H)<-[:L]-(b:P) WHERE a.id = $a AND b.id = $b RETURN COUNT(*)"#)?
+        let p = q.bind([.Int(1), .UInt(2)])?
+        let x = Edge { src: 1, dst: 3, label: "L" }
+        let y = Edge { src: 2, dst: 3, label: "L" }
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "P" }, Vertex { id: 2, kind: "P" },
+            Vertex { id: 3, kind: "H" }, Vertex { id: 4, kind: "H" },
+        ], edges: [x.clone(), y.clone()] })?
+        let budget = QueryBudget { max_buffered_rows: 2, max_bytes: 48, max_examined: 7 }
+        let w = db.watch_trails(p, budget)?
+        let rev = w.revision()
+        assert w.bound_pair() && w.count() == 1 && w.examined() == 5
+        for small in [QueryBudget { max_bytes: 47 }, QueryBudget { max_buffered_rows: 1 },
+            QueryBudget { max_examined: 4 }] {
+            let refused = try { let _ = db.watch_trails(p, small)?; false }
+                catch { Error.TooLarge => true, e => fail e }
+            assert refused
+        }
+        let invalid = try { let _ = db.poll_trails(mut w, 0)?; false }
+            catch { Error.InvalidLimit => true, e => fail e }
+        let foreign = try { let _ = other.poll_trails(mut w, 1)?; false }
+            catch { Error.Conflict => true, e => fail e }
+        assert invalid && foreign
+        db.commit(Batch { edges: [Edge { src: 1, dst: 4, label: "L" }, Edge { src: 2, dst: 4, label: "L" }] })?
+        let full = try { let _ = db.poll_trails(mut w, 1)?; false }
+            catch { Error.TooLarge => true, e => fail e }
+        assert full && w.count() == 1 && w.revision() == rev && w.logical_bytes() == 48 && w.examined() == 5
+        db.commit(Batch { unlinks: [x.clone()] })?
+        assert db.poll_trails(mut w, 2)? == 1 && w.examined() == 7 && w.retained_rows() == 2
+        for i in 0..8 { db.commit(Batch { vertices: [Vertex { id: 100+i, kind: "Other" }] })? }
+        let over = try { let _ = db.poll_trails(mut w, 8)?; false }
+            catch { Error.TooLarge => true, e => fail e }
+        assert over && w.revision() == rev+2 && w.examined() == 7 && w.logical_bytes() == 48
+        assert db.poll_trails(mut w, 7)? == 1
+        db.retain_from(db.revision()?)?
+        let stale = try { let _ = db.poll_trails(mut w, 1)?; false }
+            catch { Error.Conflict => true, e => fail e }
+        assert stale && w.count() == 1 && w.revision() == rev+9 && w.logical_bytes() == 48
+    }
+}
+
+test "additional predicates preserve the general trail watch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-pair-fallback")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let query = "MATCH (a:P)-[x:L]->(h:H)<-[:L]-(b:P) WHERE a.id=1 AND b.id=2 AND x.score>2 RETURN COUNT(*)"
+        let w = db.watch_trails(Pattern.prepare(query)?, QueryBudget {})?
+        assert !w.bound_pair() && w.examined() == 0 && w.retained_rows() == 0
+        db.commit(Batch {
+            vertices: [Vertex { id: 1, kind: "P" }, Vertex { id: 2, kind: "P" }, Vertex { id: 3, kind: "H" }],
+            edges: [Edge { src: 1, dst: 3, label: "L", props: r#"{"score":1}"# }, Edge { src: 2, dst: 3, label: "L" }],
+        })?
+        assert db.poll_trails(mut w, 1)? == 0 && w.examined() == 5
+        db.commit(Batch { edges: [Edge { src: 1, dst: 3, label: "L", props: r#"{"score":3}"# }] })?
+        assert db.poll_trails(mut w, 1)? == 1 && w.examined() == 1
+    }
+}
+
+test "lagging bound watches match independent row counts at 64 distinct edge configurations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-pair-lag")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let prefix = "MATCH (a:A)-[:L]->(h:H)-[:K]->(b:B) WHERE a.id = 0 AND b.id = 1"
+        let p = Pattern.prepare("$prefix RETURN COUNT(*)")?
+        let start = db.revision()?
+        let one = db.watch_trails(p, QueryBudget {})?
+        let many = db.watch_trails(p, QueryBudget {})?
+        let expected: Vec<u64> = []
+        let edges: Vec<Edge> = []
+        for id in 2..5 {
+            edges.push(Edge { src: 0, dst: id, label: "L" })
+            edges.push(Edge { src: id, dst: 1, label: "K" })
+        }
+        for mask in 0..64 {
+            let edit = Batch { vertices: [
+                Vertex { id: 0, kind: if mask%7 == 4 { "Other" } else { "A" } },
+                Vertex { id: 1, kind: if mask%5 == 3 { "Other" } else { "B" } },
+            ] }
+            for id in 2..5 {
+                edit.vertices.push(Vertex { id, kind: if (mask + id)%4 == 2 { "Other" } else { "H" } })
+            }
+            let bit: u64 = 1
+            for edge in edges {
+                if mask/bit%2 == 1 { edit.edges.push(edge.clone()) }
+                else if mask > 0 && (mask-1)/bit%2 == 1 { edit.unlinks.push(edge.clone()) }
+                bit *= 2
+            }
+            db.commit(edit)?
+            let rows = db.read("$prefix RETURN h.id", [], QueryBudget {})?
+            expected.push(rows.rows.len())
+        }
+        db.flush()?
+        for n in expected { assert db.poll_trails(mut one, 1)? == n }
+        for _ in 0..10 {
+            let n = db.poll_trails(mut many, 7)?
+            assert n == expected[many.revision()-start-1]
+        }
+        assert one.revision() == db.revision()? && many.revision() == one.revision()
+        assert one.retained_rows() == 4 && many.retained_rows() == 4
+    }
+}
+
+test "missing journal and corrupt point reads after a staged reset never partially publish" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-pair-corrupt")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let prefix = "MATCH (a:P)-[:L]->(h:H)<-[:L]-(b:P) WHERE a.id = 1 AND b.id = 2"
+        let p = Pattern.prepare("$prefix RETURN COUNT(*)")?
+        let a = Vertex { id: 1, kind: "P" }
+        db.commit(Batch {
+            vertices: [a.clone(), Vertex { id: 2, kind: "P" }, Vertex { id: 3, kind: "H" }, Vertex { id: 4, kind: "Other" }],
+            edges: [Edge { src: 1, dst: 3, label: "L" }, Edge { src: 2, dst: 3, label: "L" },
+                Edge { src: 2, dst: 4, label: "L" }],
+        })?
+        let w = db.watch_trails(p, QueryBudget {})?
+        let rev = w.revision()
+        let examined = w.examined()
+        db.remove(1, .Cascade)?
+        db.commit(Batch { vertices: [a.clone()], edges: [Edge { src: 1, dst: 4, label: "L" }] })?
+        for key in [journal_key(rev+2), vertex_key(4)] {
+            let .Some(value) = db.raw.get(key)? else { fail Error.Corrupt }
+            if key.byte(0) == 'V' { db.raw.put(key, b"bad")? } else { db.raw.delete(key)? }
+            let corrupt = try { let _ = db.poll_trails(mut w, 2)?; false }
+                catch { Error.Corrupt => true, e => fail e }
+            assert corrupt && w.revision() == rev && w.count() == 1
+            assert w.logical_bytes() == 48 && w.examined() == examined
+            db.raw.put(key, value)?
+        }
+        check_pair_watch(mut db, mut w, prefix)?
+        assert w.count() == 0 && w.logical_bytes() == 48
+    }
+}
