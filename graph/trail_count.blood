@@ -122,6 +122,47 @@ priv struct TrailState {
     total: u64 = 0,
 }
 
+priv fn scan_trail_part(db: Database, plan: MatchPlan, budget: QueryBudget, part: u64,
+    mut state: TrailState, mut stats: QueryStats, cancel: (QueryStats) -> bool, keep: (TrailLink) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let empty: Map<u64, TrailBucket> = Map.new()
+    let fault: Option<Error> = .None
+    let stopped = false
+    let prefix = std.bytes.Bytes.new()
+    if part == 0 { prefix.push_str("V") }
+    else { prefix = relation(plan.segments[part-1].label,.Out)? }
+    let _ = db.raw.scan_prefix_each_while(prefix, { key, data =>
+        let result = try {
+            if stats.examined == budget.max_examined { fail Error.TooLarge }
+            stats.examined += 1
+            stopped = cancel(stats)
+            if !stopped && part == 0 {
+                if key.len() != 9 { fail Error.Corrupt }
+                let v = decode_vertex(data, std.bytes.load_u64_be(key, 1))?
+                let r = trail_roles(plan, v)?
+                if has_trail_roles(r) {
+                    charge_trail_usage(mut state.usage, 16, budget)?
+                    state.roles.insert(v.id, r)
+                }
+            } else if !stopped {
+                let e = trail_link(plan, decode_edge(key, data)?, true)?
+                if e.left || e.right {
+                    if keep(e) { charge_trail_usage(mut state.usage, 96, budget)? }
+                    let src = state.roles.lookup(e.src) ?? TrailRoles {}
+                    let dst = state.roles.lookup(e.dst) ?? TrailRoles {}
+                    let n = state.buckets.len()
+                    fold_trail(mut state.buckets, empty, plan, e, src, dst, true)
+                    for _ in n..state.buckets.len() { charge_trail_usage(mut state.usage, 32, budget)? }
+                }
+            }
+        }
+        if result is .Err(e) { fault = .Some(e) }
+        fault.is_none() && !stopped
+    })?
+    if fault is .Some(e) { fail e }
+    if stopped { fail QueryCancelled { stats } }
+}
+
 // The scalar plan needs no adjacency materialization. A watch additionally
 // keeps incident links, even for endpoints which currently fail a predicate.
 priv fn seed_trails(db: Database, plan: MatchPlan, budget: QueryBudget, mut stats: QueryStats,
@@ -129,51 +170,16 @@ priv fn seed_trails(db: Database, plan: MatchPlan, budget: QueryBudget, mut stat
     -> TrailState needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     if budget.max_buffered_rows == 0 || budget.max_bytes < 32 { fail Error.TooLarge }
     let state = TrailState {}
-    let empty: Map<u64, TrailBucket> = Map.new()
-    let fault: Option<Error> = .None
-    let stopped = false
     for part in 0..3 {
         if part == 2 && plan.segments[1].label == plan.segments[0].label { break }
-        let prefix = std.bytes.Bytes.new()
-        if part == 0 { prefix.push_str("V") }
-        else { prefix = relation(plan.segments[part-1].label,.Out)? }
-        let _ = db.raw.scan_prefix_each_while(prefix, { key, data =>
-            let result = try {
-                if stats.examined == budget.max_examined { fail Error.TooLarge }
-                stats.examined += 1
-                stopped = cancel(stats)
-                if !stopped && part == 0 {
-                    if key.len() != 9 { fail Error.Corrupt }
-                    let v = decode_vertex(data, std.bytes.load_u64_be(key, 1))?
-                    let r = trail_roles(plan, v)?
-                    if has_trail_roles(r) {
-                        charge_trail_usage(mut state.usage, 16, budget)?
-                        state.roles.insert(v.id, r)
-                    }
-                } else if !stopped {
-                    let e = trail_link(plan, decode_edge(key, data)?, true)?
-                    if e.left || e.right {
-                        if keep(e) { charge_trail_usage(mut state.usage, 96, budget)? }
-                        let src = state.roles.lookup(e.src) ?? TrailRoles {}
-                        let dst = state.roles.lookup(e.dst) ?? TrailRoles {}
-                        let n = state.buckets.len()
-                        fold_trail(mut state.buckets, empty, plan, e, src, dst, true)
-                        for _ in n..state.buckets.len() { charge_trail_usage(mut state.usage, 32, budget)? }
-                    }
-                }
-            }
-            if result is .Err(e) { fault = .Some(e) }
-            fault.is_none() && !stopped
-        })?
-        if fault is .Some(e) { fail e }
-        if stopped { fail QueryCancelled { stats } }
+        scan_trail_part(db, plan, budget, part, mut state, mut stats, cancel, keep)?
     }
     for id in state.buckets.keys_view() {
         relation_poll(stats,cancel)?
-        if state.roles.lookup(id) is .Some(r) && r.hub {
-            let .Some(bucket) = state.buckets.lookup(id) else { fail Error.Corrupt }
-            stats.matched = stats.matched.checked_add(trail_product(bucket)?) catch { _ => fail Error.TooLarge }
-        }
+        let .Some(r) = state.roles.lookup(id) else { continue }
+        if !r.hub { continue }
+        let .Some(bucket) = state.buckets.lookup(id) else { fail Error.Corrupt }
+        stats.matched = stats.matched.checked_add(trail_product(bucket)?) catch { _ => fail Error.TooLarge }
     }
     relation_poll(stats,cancel)?
     state.total = stats.matched
