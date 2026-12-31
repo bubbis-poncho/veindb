@@ -1,8 +1,7 @@
 namespace vein
 
-/// Immutable CSR baseline plus the latest version of each changed source row.
-/// Refresh consolidates all changes to one source with one disk prefix scan.
-/// Untouched CSR rows are shared across refreshes and never rebuilt.
+/// Immutable CSR baseline with sorted edge edits or packed replacement rows.
+/// Refresh stages the entire change set before advancing the cursor.
 pub struct DynamicProjection {
     priv owner: u64,
     priv label: str,
@@ -10,15 +9,40 @@ pub struct DynamicProjection {
     priv version: u64,
     priv base: Projection,
     priv payload: u64 = 0,
+    priv refresh: ProjectionRefresh = ProjectionRefresh {},
     priv changed: Map<u64, Adjacent> = Map.new(),
     priv membership: Map<u64, bool> = Map.new(),
     priv removed_at: Map<u64, u64> = Map.new(),
 }
 
+// Version zero denotes an unmaterialized CSR row. A positive version
+// identifies a gap-coded replacement. Either can have a sorted edit list.
 priv struct Adjacent {
-    priv version: u64,
+    priv version: u64 = 0,
     priv bytes: Vec<u8> = [],
+    priv degree: u64 = 0,
+    priv edits: Vec<ProjectionEdit> = [],
 }
+
+@derive(Copy)
+priv struct ProjectionEdit {
+    priv id: u64,
+    priv version: u64,
+    priv present: bool,
+}
+
+/// Work performed by the last successful refresh. Counts are per call.
+@derive(Copy, std.Eq)
+pub struct ProjectionRefresh {
+    pub dirty_rows: u64 = 0,
+    pub delta_rows: u64 = 0,
+    pub compacted_rows: u64 = 0,
+    pub reread_rows: u64 = 0,
+    pub reread_edges: u64 = 0,
+    pub peak_overlay_bytes: u64 = 0,
+}
+
+pub fn DynamicProjection.last_refresh(p: DynamicProjection) -> ProjectionRefresh { p.refresh }
 
 pub fn Database.dynamic_project(mut db: Database, label: str, dir: Direction)
     -> DynamicProjection needs { std.sys.Fs } fails { Error, kv.Error } {
@@ -34,42 +58,9 @@ priv fn projection_clean(p: DynamicProjection) -> bool {
     p.changed.len() == 0 && p.membership.len() == 0 && p.removed_at.len() == 0
 }
 
-priv fn DynamicProjection.has_vertex(p: DynamicProjection, id: u64) -> bool {
+priv fn projection_has_vertex(p: DynamicProjection, id: u64) -> bool {
     if p.membership.lookup(id) is .Some(live) { return live }
     locate(p.base.ids, id).is_some()
-}
-
-priv fn DynamicProjection.visible(p: DynamicProjection, id: u64, row_version: u64) -> bool {
-    // Deleting an ID and then creating it again does not restore its former
-    // incident edges. Only an explicit link after the deletion can do that.
-    if p.removed_at.lookup(id) is .Some(at) { return at < row_version }
-    true
-}
-
-priv struct ProjectionDelta {
-    priv dirty: Set<u64> = Set.new(),
-    priv membership: Map<u64, bool> = Map.new(),
-    priv tombstones: Map<u64, u64> = Map.new(),
-}
-
-priv fn ProjectionDelta.track(mut delta: ProjectionDelta, p: DynamicProjection, row: Edge) {
-    if row.label != p.label { return }
-    let src = if p.dir == .Out { row.src } else { row.dst }
-    let _ = delta.dirty.insert(src)
-}
-
-priv fn ProjectionDelta.add(mut delta: ProjectionDelta, p: DynamicProjection, event: Change) {
-    for id in event.deleted_ids() {
-        delta.membership.insert(id, false)
-        delta.tombstones.insert(id, event.revision)
-    }
-    for v in event.batch.vertices {
-        if delta.tombstones.contains(v.id) || !p.has_vertex(v.id) {
-            delta.membership.insert(v.id, true)
-        }
-    }
-    for link in event.batch.edges { delta.track(p, link) }
-    for link in event.batch.unlinks { delta.track(p, link) }
 }
 
 // The ordered adjacency prefix yields increasing u64s. Encode gaps as
@@ -96,7 +87,7 @@ priv fn next_gap(bytes: Vec<u8>, mut offset: u64) -> u64 {
     }
 }
 
-/// Encoded target payload excluding keys, row metadata and allocator slack.
+/// Gap bytes plus 24 logical bytes per retained edit, excluding row metadata.
 pub fn DynamicProjection.overlay_bytes(p: DynamicProjection) -> u64 {
     p.payload
 }
@@ -133,6 +124,7 @@ priv fn read_adjacency(db: Database, p: DynamicProjection, id: u64, version: u64
             if !row.bytes.is_empty() && target <= last { bad = true }
             else {
                 append_gap(mut row.bytes, target - last)
+                row.degree += 1
                 last = target
             }
         }
@@ -166,6 +158,8 @@ pub struct ProjectionBudget {
     pub max_edits: u64 = std.u64.MAX,
     pub max_replay: u64 = std.u64.MAX,
     pub max_rebase_bytes: u64 = 0,
+    /// Expected reads of a modified row before the next refresh.
+    pub expected_walks: u64 = 1,
 }
 
 pub fn DynamicProjection.overlay_cost(p: DynamicProjection) -> u64 {
@@ -178,10 +172,14 @@ pub fn Database.refresh_bounded(mut db: Database, mut p: DynamicProjection, budg
     if p.overlay_cost() > budget.max_overlay_bytes || head - p.version > budget.max_replay {
         fail Error.TooLarge
     }
-    let remaining = budget.max_overlay_bytes - p.overlay_cost()
     let edits = budget.max_edits
-    if head == p.version { return }
-    let delta = ProjectionDelta {}
+    let used = p.overlay_cost()
+    let work = ProjectionRefresh { peak_overlay_bytes: used }
+    if head == p.version {
+        p.refresh = work
+        return
+    }
+    let delta = ProjectionDelta { used, work, cap: budget.max_overlay_bytes, reads: budget.expected_walks }
     let after = p.version
     while after < head {
         let events = db.changes(after, 1)?
@@ -192,37 +190,12 @@ pub fn Database.refresh_bounded(mut db: Database, mut p: DynamicProjection, budg
                 event.deleted_ids().len()
             if count > edits { fail Error.TooLarge }
             edits -= count
-            delta.add(p, event)
-            if delta.dirty.len() * 48 + 32 * (delta.membership.len() + delta.tombstones.len()) > remaining {
-                fail Error.TooLarge
-            }
+            stage_projection_event(mut delta, p, event)?
             after = event.revision
         }
     }
-    remaining -= delta.dirty.len() * 48 + 32 * (delta.membership.len() + delta.tombstones.len())
-    let rows: Vec<Adjacent> = []
-    for src in delta.dirty.items_view() {
-        let row = read_adjacency(db, p, src, head, remaining)?
-        remaining -= row.bytes.len()
-        rows.push(move row)
-    }
-    delta.membership.for_each { id, present => p.membership.insert(id, present) }
-    delta.tombstones.for_each { id, rev =>
-        p.removed_at.insert(id, rev)
-        if p.changed.get_view(id) is .Some(old) { p.payload -= old.bytes.len() }
-        let _ = p.changed.remove(id)
-    }
-    let i: u64 = 0
-    for row in move rows {
-        let src = delta.dirty.items_view()[i]
-        if p.changed.get_view(src) is .Some(old) { p.payload -= old.bytes.len() }
-        if p.has_vertex(src) && !matches_baseline(p, src, row) {
-            p.payload += row.bytes.len()
-            p.changed.insert(src, move row)
-        }
-        else { let _ = p.changed.remove(src) }
-        i += 1
-    }
+    finish_projection_rows(mut delta, db, p, head)?
+    publish_projection_rows(mut p, move delta)
     p.version = head
 }
 
@@ -233,52 +206,11 @@ priv fn enqueue_neighbor(mut result: Walk, mut seen: Set<u64>, id: u64, depth: u
 }
 
 /// Point-in-time query. The original projection remains valid until refresh.
-/// A property-only revision can keep using the dense, generation-stamped path.
+/// Both baseline and modified rows reuse the scratch generation marks.
 pub fn DynamicProjection.walk(p: DynamicProjection, mut scratch: Scratch,
     roots: [u64], depth: u64, limit: u64) -> Walk fails { Error } {
-    if projection_clean(p) {
-        return p.base.walk(mut scratch, roots, depth, limit)?
-    }
-    if limit == 0 { fail Error.InvalidLimit }
-    let result = Walk {}
-    let seen: Set<u64> = Set.new()
-    for id in roots {
-        if !seen.insert(id) { continue }
-        if !p.has_vertex(id) { fail Error.MissingVertex }
-        if result.rows.len() == limit { fail Error.InvalidLimit }
-        result.rows.push(Visit { id, depth: 0 })
-    }
-    let at: u64 = 0
-    while at < result.rows.len() {
-        let cur = result.rows[at]
-        if cur.depth == depth { break }
-        let next = cur.depth + 1
-        if p.changed.get_view(cur.id) is .Some(row) {
-            let offset: u64 = 0
-            let id: u64 = 0
-            while offset < row.bytes.len() {
-                id += next_gap(row.bytes, mut offset)
-                if p.visible(id, row.version) {
-                    enqueue_neighbor(mut result, mut seen, id, next, limit)
-                    if result.truncated { return result }
-                }
-            }
-        } else if !p.removed_at.contains(cur.id) {
-            if locate(p.base.ids, cur.id) is .Some(idx) {
-                let start = p.base.offsets[idx].to_u64()
-                let end = p.base.offsets[idx + 1].to_u64()
-                for i in start..end {
-                    let id = p.base.ids[p.base.targets[i].to_u64()]
-                    if !p.removed_at.contains(id) {
-                        enqueue_neighbor(mut result, mut seen, id, next, limit)
-                        if result.truncated { return result }
-                    }
-                }
-            }
-        }
-        at += 1
-    }
-    result
+    if projection_clean(p) { return p.base.walk(mut scratch, roots, depth, limit)? }
+    walk_overlay(p, mut scratch, roots, depth, limit)?
 }
 
 @derive(Copy, std.Eq)
@@ -324,6 +256,7 @@ pub fn Database.walk_bounded(mut db: Database, mut p: DynamicProjection, mut scr
         p.membership = Map.new()
         p.removed_at = Map.new()
         p.payload = 0
+        p.refresh = ProjectionRefresh {}
         p.version = revision
         path = .Rebased
     }

@@ -1,0 +1,197 @@
+namespace vein
+
+priv const PROJECTION_EDIT_BYTES: u64 = 24
+
+priv struct ProjectionDelta {
+    priv dirty: Map<u64, u64> = Map.new(),
+    priv rows: Vec<PendingAdjacency> = [],
+    priv membership: Map<u64, bool> = Map.new(),
+    priv tombstones: Map<u64, u64> = Map.new(),
+    priv used: u64,
+    priv cap: u64,
+    priv reads: u64,
+    priv work: ProjectionRefresh,
+}
+
+priv struct PendingAdjacency {
+    priv src: u64,
+    priv threshold: u64 = 0,
+    priv row: Adjacent = Adjacent {},
+}
+
+priv fn adjacent_bytes(row: Adjacent) -> u64 {
+    row.bytes.len() + row.edits.len() * PROJECTION_EDIT_BYTES
+}
+
+priv fn ProjectionDelta.charge(mut delta: ProjectionDelta, cost: u64) fails { Error } {
+    if cost > delta.cap - delta.used { fail Error.TooLarge }
+    delta.used += cost
+    if delta.used > delta.work.peak_overlay_bytes { delta.work.peak_overlay_bytes = delta.used }
+}
+
+// Bound insertion shifts even on very large hubs. For frequently read rows
+// favor a shorter merge or one packed replacement. A single hub edit always
+// fits the threshold. Small rows can usually be encoded in fewer bytes.
+priv fn edit_threshold(degree: u64, reads: u64) -> u64 {
+    if degree < 32 { return 0 }
+    let weight = 1 + std.num.min(reads / 8, 7)
+    std.num.min(64, std.num.max(1, degree / (24 * weight)))
+}
+
+priv fn ProjectionDelta.start(mut delta: ProjectionDelta, p: DynamicProjection, src: u64)
+    -> u64 fails { Error } {
+    if delta.dirty.lookup(src) is .Some(i) { return i }
+    delta.charge(48)?
+    let item = PendingAdjacency { src }
+    if !delta.tombstones.contains(src) {
+        if !p.removed_at.contains(src) && locate(p.base.ids, src) is .Some(idx) {
+            let degree = p.base.offsets[idx + 1].to_u64() - p.base.offsets[idx].to_u64()
+            item.threshold = edit_threshold(degree, delta.reads)
+        }
+        if p.changed.get_view(src) is .Some(old) {
+            // Borrow the prior packed row until publication. Only its bounded
+            // list of edits is copied while staging the replacement.
+            if old.version != 0 {
+                item.threshold = edit_threshold(old.degree, delta.reads)
+                item.row.version = old.version
+            }
+            if old.edits.len() > item.threshold {
+                item.threshold = 0
+                delta.work.compacted_rows += 1
+            } else {
+                delta.charge(old.edits.len() * PROJECTION_EDIT_BYTES)?
+                item.row.edits = old.edits.clone()
+            }
+        }
+    }
+    let i = delta.rows.len()
+    delta.dirty.insert(src, i)
+    delta.rows.push(move item)
+    i
+}
+
+// The sorted CSR target ordinals preserve external ID order. Undoing an
+// earlier edit, a missing unlink and a property update all need no patch.
+priv fn csr_contains(base: Projection, src: u64, id: u64) -> bool {
+    let .Some(idx) = locate(base.ids, src) else { return false }
+    let lo = base.offsets[idx].to_u64()
+    let end = base.offsets[idx + 1].to_u64()
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if base.ids[base.targets[mid].to_u64()] < id { lo = mid + 1 }
+        else { hi = mid }
+    }
+    lo < end && base.ids[base.targets[lo].to_u64()] == id
+}
+
+priv fn ProjectionDelta.compact(mut delta: ProjectionDelta, i: u64) {
+    if delta.rows[i].threshold == 0 { return }
+    delta.work.compacted_rows += 1
+    delta.used -= delta.rows[i].row.edits.len() * PROJECTION_EDIT_BYTES
+    delta.rows[i].threshold = 0
+    delta.rows[i].row.edits = []
+}
+
+priv fn ProjectionDelta.track(mut delta: ProjectionDelta, p: DynamicProjection, link: Edge,
+    version: u64, present: bool) fails { Error } {
+    if link.label != p.label { return }
+    let src = if p.dir == .Out { link.src } else { link.dst }
+    let id = if p.dir == .Out { link.dst } else { link.src }
+    let i = delta.start(p, src)?
+    if delta.rows[i].threshold == 0 { return }
+    let size = delta.rows[i].row.edits.len()
+    let pos: u64 = 0
+    while pos < size && delta.rows[i].row.edits[pos].id < id { pos += 1 }
+    let found = pos < size && delta.rows[i].row.edits[pos].id == id
+    // Checking a packed row would require decoding all preceding targets.
+    // Keep an explicit override in that case, including on an absent unlink.
+    if delta.rows[i].row.version == 0 {
+        let baseline = !delta.tombstones.contains(id) && !p.removed_at.contains(id) &&
+            csr_contains(p.base, src, id)
+        if present == baseline {
+            if found {
+                for j in pos..size - 1 {
+                    delta.rows[i].row.edits[j] = delta.rows[i].row.edits[j + 1]
+                }
+                delta.rows[i].row.edits.truncate(size - 1)
+                delta.used -= PROJECTION_EDIT_BYTES
+            }
+            return
+        }
+    }
+    let edit = ProjectionEdit { id, version, present }
+    if !found {
+        if size == delta.rows[i].threshold {
+            delta.compact(i)
+            return
+        }
+        delta.charge(PROJECTION_EDIT_BYTES)?
+        delta.rows[i].row.edits.push(edit)
+        let j = size
+        while j > pos {
+            delta.rows[i].row.edits[j] = delta.rows[i].row.edits[j - 1]
+            j -= 1
+        }
+    }
+    delta.rows[i].row.edits[pos] = edit
+}
+
+priv fn stage_projection_event(mut delta: ProjectionDelta, p: DynamicProjection, event: Change)
+    fails { Error } {
+    for id in event.deleted_ids() {
+        if !delta.membership.contains(id) { delta.charge(32)? }
+        if !delta.tombstones.contains(id) { delta.charge(32)? }
+        delta.membership.insert(id, false)
+        delta.tombstones.insert(id, event.revision)
+        if delta.dirty.lookup(id) is .Some(i) { delta.compact(i) }
+    }
+    for v in event.batch.vertices {
+        if delta.tombstones.contains(v.id) || !projection_has_vertex(p, v.id) {
+            if !delta.membership.contains(v.id) { delta.charge(32)? }
+            delta.membership.insert(v.id, true)
+        }
+    }
+    for link in event.batch.edges { delta.track(p, link, event.revision, true)? }
+    for link in event.batch.unlinks { delta.track(p, link, event.revision, false)? }
+}
+
+// Do all fallible work while the previous projection is still intact.
+priv fn finish_projection_rows(mut delta: ProjectionDelta, db: Database,
+    p: DynamicProjection, head: u64) needs { std.sys.Fs } fails { Error, kv.Error } {
+    delta.work.dirty_rows = delta.rows.len()
+    for i in 0..delta.rows.len() {
+        if delta.rows[i].threshold > 0 {
+            delta.work.delta_rows += 1
+            continue
+        }
+        let row = read_adjacency(db, p, delta.rows[i].src, head, delta.cap - delta.used)?
+        delta.charge(row.bytes.len())?
+        delta.work.reread_rows += 1
+        delta.work.reread_edges += row.degree
+        delta.rows[i].row = move row
+    }
+}
+
+priv fn publish_projection_rows(mut p: DynamicProjection, move delta: ProjectionDelta) {
+    delta.membership.for_each { id, present => p.membership.insert(id, present) }
+    delta.tombstones.for_each { id, rev =>
+        p.removed_at.insert(id, rev)
+        if p.changed.remove(id) is .Some(old) { p.payload -= adjacent_bytes(old) }
+    }
+    p.refresh = delta.work
+    for item in move delta.rows {
+        let src = item.src
+        let old = p.changed.remove(src) ?? Adjacent {}
+        p.payload -= adjacent_bytes(old)
+        if item.threshold > 0 {
+            old.edits = move item.row.edits
+            if old.version == 0 && old.edits.is_empty() { continue }
+            p.payload += adjacent_bytes(old)
+            p.changed.insert(src, move old)
+        } else if projection_has_vertex(p, src) && !matches_baseline(p, src, item.row) {
+            p.payload += adjacent_bytes(item.row)
+            p.changed.insert(src, move item.row)
+        }
+    }
+}
