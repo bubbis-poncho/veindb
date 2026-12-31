@@ -77,7 +77,7 @@ priv fn pair_times(mut db: vein.Database, incoming: bool, a: u64, b: u64, expect
         if !w.bound_pair() || w.count() != expected { fail Failure.WrongResult }
         t.watch = [w.count(),w.examined(),w.retained_rows(),w.logical_bytes()]
         let e = vein.Edge { src: 0, label: "Imports", dst: 1 }
-        db.commit(vein.Batch { unlinks: [e] })?
+        db.commit(vein.Batch { unlinks: [e.clone()] })?
         let after = db.revision()?
         db.commit(vein.Batch { edges: [e] })?
         if db.poll_trails(mut w,1)? != 0 || w.revision() != after { fail Failure.WrongResult }
