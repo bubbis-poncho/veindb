@@ -33,7 +33,7 @@ or [two-hop trail counts](docs/TRAIL_COUNTS.md) without building the
 matching pairs. Follow either count through changes, [poll grouped readers
 together](docs/WATCH.md#coordinated-grouped-polls), or opt into
 [bounded exact cosine search](docs/PACKED_BOUNDS.md).
-See the [assessment and qualification plan](docs/WAVES-12-14.md).
+See the [assessment, roadmap and measured results](docs/WAVES-12-14.md).
 
 **VeinDB 0.5.0.** [Incremental grouped joins](docs/JOIN_WATCH.md) and
 [resumable row watches](docs/RESUME.md) are available. With 1M synthetic

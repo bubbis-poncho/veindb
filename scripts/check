@@ -5,5 +5,6 @@ blood --frozen test --show-output
 blood --frozen check
 blood --frozen lint
 scripts/lexical-check
+scripts/exact-bench-test
 blood --frozen build pilot.main --release -o ./vein-pilot
 scripts/smoke ./vein-pilot

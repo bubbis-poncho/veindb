@@ -2,6 +2,8 @@
 
 Research assessment • 31 December 2026 • VeinDB `6889aa7` • OpenAI Math `0364b3e0`
 
+This is the original assessment of 0.5.0. The [native follow-up](../../docs/WAVES-12-14.md) records the implementation, roadmap, acceptance criteria and measurements.
+
 **Recommendation.** Prototype a native scalar count over duplicate-key joins, then test one fixed two-hop graph count. Use the same exact semantics for a snapshot and for changes through a named revision. Offer a way to inspect logical matches, rows actually buffered, and distinct keys. A separate client improvement to subscription scheduling is available today. All experiments here used synthetic data. The VeinDB repository was left unchanged.
 
 ## What transfers from the release
@@ -90,10 +92,16 @@ The script uses Python sumprod and a heuristic numerical margin. Before advertis
 
 ## Reproduction
 
-Run from the root of VeinDB at `6889aa7ab23d192cece822a75bf6a47de1c05fcf`. The scripts expect the two original 0.5.0 Linux x86-64 artifacts under `dist` or the directory named by `VEIN_DIST`. The probes validate both SHA-256 hashes, the archive revision, wheel library parity and Python binding parity. Each run creates and closes disposable stores. No installation or build is required. Leave Python assertions enabled. Use Python 3.12+ for the vector model.
+Start at the root of a checkout containing this document. The commands run the probes against the archived source of 0.5.0. Supply both original 0.5.0 Linux x86-64 artifacts under `dist` or set `VEIN_DIST` to their absolute directory. The probes validate both SHA-256 hashes, the archive revision, wheel library parity and Python binding parity. Each run creates and closes disposable stores. No installation or build is required. Leave Python assertions enabled. Use Python 3.12+ for the vector model.
 
 ```bash
+set -euo pipefail
 assessment="$PWD/experiments/exact-counts"
+export VEIN_DIST="${VEIN_DIST:-$PWD/dist}"
+base=$(mktemp -d)
+trap 'rm -r -- "$base"' EXIT
+git archive 6889aa7ab23d192cece822a75bf6a47de1c05fcf | tar -xf - -C "$base"
+cd "$base"
 for probe in probe count_cost live graph_live watches vectors
 do
     PYTHONPATH="$PWD" python3 -B "$assessment/$probe.py" || exit 1

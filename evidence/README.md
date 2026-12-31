@@ -1,5 +1,9 @@
 # VeinDB Benchmark & Verification Evidence
 
+The [Waves 12–14 report](../docs/WAVES-12-14.md) explains the
+[paired measurements](wave-12-14/paired.jsonl) for join counts, grouped
+subscriptions, trail counts and exact cosine search with packed bounds.
+
 The [Blood 0.0.28 upgrade report](../docs/BLOOD-0.0.28.md) covers the [current gate results](blood-0.0.28/). It has no new performance figures.
 
 The [Blood 0.0.27 upgrade report](../docs/BLOOD-0.0.27.md) covers the [new qualification results](blood-0.0.27/) and paired comparison with Blood 0.0.25.
