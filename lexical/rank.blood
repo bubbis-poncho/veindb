@@ -1,0 +1,137 @@
+namespace lexical
+
+@derive(Copy)
+priv struct Winner { id: u64, score: f64 }
+
+priv fn precedes(a: Winner, b: Winner) -> bool {
+    a.score > b.score || (a.score == b.score && a.id < b.id)
+}
+
+// Root is the worst retained row, including the larger ID for tied scores.
+impl std.Ord for Winner {
+    fn cmp(a: Winner, b: Winner) -> Ordering {
+        if precedes(a, b) { .Less } else if precedes(b, a) { .Greater } else { .Equal }
+    }
+    fn unordered(_n: Winner) -> bool { false }
+}
+
+priv struct Collector {
+    heap: std.BinaryHeap<Winner> = std.BinaryHeap.new(),
+    candidates: u64,
+    left: u64,
+}
+
+priv fn consider(index: Index, row: IndexedDoc, plan: RankPlan, query: Query,
+    mut result: Collector) fails { Error } {
+    charge(mut result.candidates, 1)?
+    for term in plan.negative {
+        for part in row.values { if part.terms.contains(term) { return } }
+    }
+    let score = 0.0
+    let bare_hit = plan.bare == 0
+    for i in 0..plan.words.len() {
+        let found = false
+        for part in row.values {
+            let .Some(item) = part.terms.lookup(plan.terms[i]) else { continue }
+            found = true
+            let field = plan.words[i].fields[part.field]
+            let normalized = 0.25 + 0.75 * part.length.to_f64() / field.average
+            let tf = item.count.to_f64()
+            let add = field.idf * tf * 2.2 / (tf + 1.2 * normalized)
+            score += index.options.fields[part.field].weight * add
+        }
+        if !found && plan.words[i].required { return }
+        if found && i < plan.bare { bare_hit = true }
+    }
+    if !bare_hit { return }
+    if !score.is_finite() { fail .Invalid }
+    let hit = Winner { id: row.id, score }
+    // Phrases filter without boosting. Once a row cannot beat the current
+    // worst winner it cannot enter the heap even if all phrases match.
+    if result.heap.len() == query.limit {
+        if result.heap.peek_view() is .Some(worst) {
+            if !precedes(hit, worst) { return }
+        }
+    }
+    for phrase in plan.phrases {
+        let matched = for part in row.values {
+            if matches_phrase(part, phrase, plan.terms, index.options) { break true }
+        } else { false }
+        if !matched { return }
+    }
+    if result.heap.len() == query.limit { let _ = result.heap.replace_top(hit) }
+    else {
+        charge(mut result.left, 96)?
+        result.heap.push(hit)
+    }
+}
+
+priv fn collect(index: Index, query: Query, plan: RankPlan, mut result: Collector) fails { Error } {
+    if plan.visits == 0 { return }
+    let allowed: Set<u64> = Set.new()
+    if query.ids is .Some(ids) {
+        for id in ids {
+            if allowed.insert(id) { charge(mut result.left, 32)? }
+        }
+        // Direct probes still score against global document frequencies.
+        if allowed.len() <= plan.visits {
+            if allowed.len() > query.max_postings { fail .TooLarge }
+            for id in allowed.items_view() {
+                if index.docs.get_view(id) is .Some(row) { consider(index, row, plan, query, mut result)? }
+            }
+            return
+        }
+    }
+    if plan.visits > query.max_postings { fail .TooLarge }
+    let seen: Set<u64> = Set.new()
+    for i in 0..plan.words.len() {
+        if plan.pivot is .Some(pivot) { if pivot != i { continue } }
+        for f in 0..index.dictionaries.len() {
+            let slot = plan.words[i].fields[f].slot
+            if slot == std.u64.MAX { continue }
+            let ids = index.dictionaries[f].lists[slot].items_view()
+            let unique = ids.len() == plan.visits
+            for id in ids {
+                if !allowed.is_empty() && !allowed.contains(id) { continue }
+                if !unique {
+                    if !seen.insert(id) { continue }
+                    charge(mut result.left, 32)?
+                }
+                let .Some(row) = index.docs.get_view(id) else { fail .Invalid }
+                consider(index, row, plan, query, mut result)?
+            }
+        }
+    }
+}
+
+priv fn add_snippets(index: Index, terms: Vec<str>, max_bytes: u64, mut hit: Hit,
+    mut left: u64) fails { Error } {
+    let .Some(row) = index.docs.get_view(hit.id) else { fail .Invalid }
+    for part in row.values {
+        let present = for term in terms {
+            if part.terms.contains(term) { break true }
+        } else { false }
+        if !present { continue }
+        if std.num.min(max_bytes, part.text.len()) > left { fail .TooLarge }
+        let excerpt = snippet(index.options.fields[part.field].name, part.text, index.options.analyzer, terms, max_bytes)
+        if excerpt.matches.is_empty() { continue }
+        charge(mut left, 96 + excerpt.field.len() + excerpt.text.len() + 16 * excerpt.matches.len())?
+        hit.snippets.push(move excerpt)
+    }
+}
+
+/// Exact per-field BM25. Bare terms use Any or All across fields, exclusions
+/// apply to the entire document and each phrase must fit within one field.
+pub fn Index.search(index: Index, query: Query) -> Vec<Hit> fails { Error } {
+    let result = Collector { candidates: query.max_candidates, left: query.max_bytes }
+    let plan = rank_plan(index, query, mut result.left)?
+    collect(index, query, plan, mut result)?
+    let out: Vec<Hit> = []
+    let left = result.left
+    for winner in result.heap.into_sorted_vec() {
+        let hit = Hit { id: winner.id, score: winner.score }
+        if query.snippet_bytes > 0 { add_snippets(index, plan.terms, query.snippet_bytes, mut hit, mut left)? }
+        out.push(move hit)
+    }
+    out
+}

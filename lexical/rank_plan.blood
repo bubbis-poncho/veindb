@@ -1,0 +1,142 @@
+namespace lexical
+
+@derive(Copy)
+priv struct FieldScore { slot: u64, average: f64, idf: f64 }
+
+priv struct WordPlan { required: bool, fields: Vec<FieldScore> = [], cost: u64 = 0 }
+
+// A phrase keeps every occurrence, even though a word scores only once.
+// Prefix lengths allow a linear scan including overlapping matches.
+priv struct Phrase { words: Vec<u64> = [], fallback: Vec<u64> = [] }
+
+priv struct RankPlan {
+    terms: Vec<str> = [],
+    words: Vec<WordPlan> = [],
+    bare: u64 = 0,
+    negative: Vec<str> = [],
+    phrases: Vec<Phrase> = [],
+    pivot: Option<u64> = .None,
+    visits: u64 = 0,
+}
+
+priv fn plan_term(index: Index, term: str, required: bool, mut plan: RankPlan,
+    mut known: Map<str, u64>, mut left: u64) -> u64 fails { Error } {
+    if known.lookup(term) is .Some(i) {
+        if required { plan.words[i].required = true }
+        return i
+    }
+    charge(mut left, 160 + 2 * term.len() + 32 * index.dictionaries.len())?
+    let word = WordPlan { required }
+    for dict in index.dictionaries {
+        let slot = dict.slots.lookup(term) ?? std.u64.MAX
+        let average = 0.0
+        let idf = 0.0
+        if slot != std.u64.MAX {
+            let count = dict.lists[slot].len()
+            word.cost += count
+            let df = count.to_f64()
+            idf = std.f64.ln(1.0 + (dict.docs.to_f64() - df + 0.5) / (df + 0.5))
+            average = dict.tokens.to_f64() / dict.docs.to_f64()
+        }
+        word.fields.push(FieldScore { slot, average, idf })
+    }
+    let i = plan.terms.len()
+    known.insert(term.clone(), i)
+    plan.terms.push(term.clone())
+    plan.words.push(move word)
+    i
+}
+
+priv fn rank_plan(index: Index, query: Query, mut left: u64) -> RankPlan fails { Error } {
+    if query.limit == 0 || (query.text.is_empty() && query.phrases.is_empty()) { fail .Invalid }
+    let analyzer = index.options.analyzer
+    let plan = RankPlan {}
+    let known: Map<str, u64> = Map.new()
+    charge(mut left, 256 + query.text.len() + query.exclude.len())?
+    let at: u64 = 0
+    while at < query.text.len() {
+        let .Some(token) = next_token(query.text, analyzer, at) else { break }
+        at = token.end
+        let _ = plan_term(index, token.term, query.mode == .All, mut plan, mut known, mut left)?
+    }
+    plan.bare = plan.terms.len()
+    for raw in query.phrases {
+        charge(mut left, 64 + raw.len())?
+        let phrase = Phrase {}
+        at = 0
+        while at < raw.len() {
+            let .Some(token) = next_token(raw, analyzer, at) else { break }
+            at = token.end
+            charge(mut left, 24)?
+            let i = plan_term(index, token.term, true, mut plan, mut known, mut left)?
+            let n = phrase.words.len()
+            let prefix: u64 = 0
+            if n > 0 {
+                prefix = phrase.fallback[n - 1]
+                while prefix > 0 && phrase.words[prefix] != i { prefix = phrase.fallback[prefix - 1] }
+                if phrase.words[prefix] == i { prefix += 1 }
+            }
+            phrase.words.push(i)
+            phrase.fallback.push(prefix)
+        }
+        if phrase.words.is_empty() { fail .Invalid }
+        plan.phrases.push(move phrase)
+    }
+    at = 0
+    while at < query.exclude.len() {
+        let .Some(token) = next_token(query.exclude, analyzer, at) else { break }
+        at = token.end
+        charge(mut left, 32 + token.term.len())?
+        plan.negative.push(move token.term)
+    }
+    // A required term is a complete candidate source. Otherwise the union
+    // of all distinct terms is needed. Compare against direct ID probes later.
+    let rare = std.u64.MAX
+    for i in 0..plan.words.len() {
+        let cost = plan.words[i].cost
+        if plan.words[i].required && cost < rare {
+            rare = cost
+            plan.pivot = .Some(i)
+        }
+        plan.visits += cost
+    }
+    if plan.pivot.is_some() { plan.visits = rare }
+    plan
+}
+
+priv fn decode_ordinal(bytes: Vec<u8>, mut offset: u64) -> u64 {
+    let n: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let b = bytes[offset].to_u64()
+        offset += 1
+        n = n | ((b & 127) << shift)
+        if b < 128 { return n }
+        shift += 7
+    }
+}
+
+priv fn matches_phrase(part: IndexedValue, phrase: Phrase, terms: Vec<str>, options: Options) -> bool {
+    if part.length < phrase.words.len() { return false }
+    let ordinals: Vec<u64> = []
+    for i in phrase.words {
+        let .Some(item) = part.terms.lookup(terms[i]) else { return false }
+        ordinals.push(item.ordinal)
+    }
+    if ordinals.len() == 1 { return true }
+    let position: u64 = 0
+    let prefix: u64 = 0
+    for _ in 0..part.length {
+        let ordinal = if options.positions { decode_ordinal(part.order, mut position) }
+        else {
+            let .Some(token) = next_token(part.text, options.analyzer, position) else { return false }
+            position = token.end
+            let .Some(item) = part.terms.lookup(token.term) else { return false }
+            item.ordinal
+        }
+        while prefix > 0 && ordinals[prefix] != ordinal { prefix = phrase.fallback[prefix - 1] }
+        if ordinals[prefix] == ordinal { prefix += 1 }
+        if prefix == ordinals.len() { return true }
+    }
+    false
+}

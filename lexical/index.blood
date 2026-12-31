@@ -1,0 +1,190 @@
+namespace lexical
+
+// Posting sets supply the candidate IDs and exact document frequencies.
+// Per-document term maps supply frequencies, deletions and sparse ID probes.
+@derive(Copy)
+priv struct Occurrence { count: u64, ordinal: u64 }
+
+priv struct IndexedValue {
+    field: u64,
+    text: str,
+    terms: Map<str, Occurrence> = Map.new(),
+    order: Vec<u8> = [],
+    length: u64 = 0,
+}
+
+priv struct IndexedDoc {
+    id: u64,
+    values: Vec<IndexedValue> = [],
+    bytes: u64 = 96,
+}
+
+priv struct Dictionary {
+    slots: Map<str, u64> = Map.new(),
+    lists: Vec<Set<u64>> = [],
+    free: Vec<u64> = [],
+    docs: u64 = 0,
+    tokens: u64 = 0,
+}
+
+/// Detached, mutable lexical projection. A missing field contributes nothing
+/// to the field's corpus. An empty string contributes a zero-length document.
+pub struct Index {
+    priv options: Options,
+    priv dictionaries: Vec<Dictionary> = [],
+    priv docs: Map<u64, IndexedDoc> = Map.new(),
+    priv bytes: u64 = 128,
+}
+
+priv fn charge(mut left: u64, amount: u64) fails { Error } {
+    if amount > left { fail .TooLarge }
+    left -= amount
+}
+
+pub fn Index.new(options: Options) -> Index fails { Error } {
+    if options.fields.is_empty() { fail .Invalid }
+    let names: Set<str> = Set.new()
+    let left = options.max_bytes
+    charge(mut left, 128)?
+    for field in options.fields {
+        if field.name.is_empty() || !names.insert(field.name.clone()) ||
+           !field.weight.is_finite() || field.weight <= 0.0 { fail .Invalid }
+        charge(mut left, 192 + field.name.len())?
+    }
+    let index = Index { options: options.clone(), bytes: options.max_bytes - left }
+    for _ in options.fields { index.dictionaries.push(Dictionary {}) }
+    index
+}
+
+pub fn Index.len(index: Index) -> u64 { index.docs.len() }
+
+/// Estimated live data including the source text, term maps and posting
+/// memberships. Excludes allocator slack and temporary staging space.
+pub fn Index.estimated_bytes(index: Index) -> u64 { index.bytes }
+
+// Each token position names its field-local term ordinal. Small vocabularies
+// take one byte per token. This forward stream preserves repeated tokens.
+priv fn encode_ordinal(mut bytes: Vec<u8>, ordinal: u64) {
+    let n = ordinal
+    while n >= 128 {
+        bytes.push(((n & 127) | 128).to_u8())
+        n = n >> 7
+    }
+    bytes.push(n.to_u8())
+}
+
+priv fn prepare_doc(options: Options, doc: Document, mut left: u64) -> IndexedDoc fails { Error } {
+    let start = left
+    let row = IndexedDoc { id: doc.id }
+    if doc.values.is_empty() { return row }
+    charge(mut left, row.bytes)?
+    let seen: Set<u64> = Set.new()
+    for value in doc.values {
+        let field: u64 = 0
+        while field < options.fields.len() && options.fields[field].name != value.name { field += 1 }
+        if field == options.fields.len() || !seen.insert(field) { fail .Invalid }
+        charge(mut left, 192 + value.text.len())?
+        let part = IndexedValue { field, text: value.text.clone() }
+        let at: u64 = 0
+        while at < value.text.len() {
+            let .Some(token) = next_token(value.text, options.analyzer, at) else { break }
+            at = token.end
+            let item = part.terms.lookup(token.term) ?? Occurrence { count: 0, ordinal: part.terms.len() }
+            if item.count == 0 { charge(mut left, 192 + 2 * token.term.len())? }
+            item.count += 1
+            if options.positions {
+                let prior = part.order.len()
+                encode_ordinal(mut part.order, item.ordinal)
+                charge(mut left, part.order.len() - prior)?
+            }
+            part.terms.insert(move token.term, item)
+            part.length += 1
+        }
+        row.values.push(move part)
+    }
+    // Field order controls floating point summation and snippet order.
+    row.values.sort_by { a, b =>
+        if a.field < b.field { .Less } else if a.field > b.field { .Greater } else { .Equal }
+    }
+    row.bytes = start - left
+    row
+}
+
+priv fn add_value(mut dict: Dictionary, id: u64, part: IndexedValue) {
+    dict.docs += 1
+    dict.tokens += part.length
+    for term in part.terms.keys_view() {
+        let slot = dict.slots.lookup(term) ?? dict.lists.len()
+        if slot == dict.lists.len() {
+            if (try dict.free.pop()) is .Ok(reused) { slot = reused }
+            else { dict.lists.push(Set.new()) }
+            dict.slots.insert(term.clone(), slot)
+        }
+        let _ = dict.lists[slot].insert(id)
+    }
+}
+
+priv fn add_doc(mut index: Index, move row: IndexedDoc) {
+    if row.values.is_empty() { return }
+    for part in row.values { add_value(mut index.dictionaries[part.field], row.id, part) }
+    index.bytes += row.bytes
+    index.docs.insert(row.id, move row)
+}
+
+pub fn Index.remove(mut index: Index, id: u64) {
+    let .Some(row) = index.docs.remove(id) else { return }
+    index.bytes -= row.bytes
+    for part in row.values {
+        let field = part.field
+        index.dictionaries[field].docs -= 1
+        index.dictionaries[field].tokens -= part.length
+        for term in part.terms.keys_view() {
+            let .Some(slot) = index.dictionaries[field].slots.lookup(term) else { continue }
+            let _ = index.dictionaries[field].lists[slot].remove(id)
+            if index.dictionaries[field].lists[slot].is_empty() {
+                let _ = index.dictionaries[field].slots.remove(term)
+                index.dictionaries[field].lists[slot] = Set.new()
+                index.dictionaries[field].free.push(slot)
+            }
+        }
+    }
+}
+
+/// Validate the replacement against the final live size before touching the
+/// existing document. An empty list of values removes a sparse document.
+pub fn Index.put(mut index: Index, doc: Document) fails { Error } {
+    let left = index.options.max_bytes - index.bytes
+    if index.docs.get_view(doc.id) is .Some(old) { left += old.bytes }
+    else if !doc.values.is_empty() && index.docs.len() >= index.options.max_docs { fail .TooLarge }
+    let row = prepare_doc(index.options, doc, mut left)?
+    index.remove(doc.id)
+    add_doc(mut index, move row)
+}
+
+/// Apply a coalesced refresh atomically. IDs must be unique across both lists.
+/// On failure all documents and field statistics remain at the old version.
+pub fn Index.apply(mut index: Index, docs: Vec<Document>, removed: Vec<u64>) fails { Error } {
+    let seen: Set<u64> = Set.new()
+    let left = index.options.max_bytes - index.bytes
+    let count = index.docs.len()
+    for id in removed {
+        if !seen.insert(id) { fail .Invalid }
+        if index.docs.get_view(id) is .Some(old) {
+            left += old.bytes
+            count -= 1
+        }
+    }
+    for doc in docs {
+        if !seen.insert(doc.id) { fail .Invalid }
+        if index.docs.get_view(doc.id) is .Some(old) {
+            left += old.bytes
+            count -= 1
+        }
+        if !doc.values.is_empty() { count += 1 }
+    }
+    if count > index.options.max_docs { fail .TooLarge }
+    let pending: Vec<IndexedDoc> = []
+    for doc in docs { pending.push(prepare_doc(index.options, doc, mut left)?) }
+    for id in seen.items_view() { index.remove(id) }
+    while (try pending.pop()) is .Ok(row) { add_doc(mut index, move row) }
+}
