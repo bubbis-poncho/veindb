@@ -1,0 +1,210 @@
+namespace vein
+
+// A bridge is a file shared by the two endpoint neighborhoods. For a
+// single relation with alternating directions and disjoint endpoint/hub
+// kinds, a trail must have x != a, x != b and left != right.
+priv fn bridge_shape(plan: MatchPlan) -> Option<PairShape> {
+    let .Some(pair) = middle_shape(plan, 4) else { return .None }
+    let kind = plan.root.kind
+    let hub = plan.segments[0].end_kind
+    let label = plan.segments[0].label
+    if hub == kind { return .None }
+    for i in 0..4 {
+        let arm = plan.segments[i]
+        if arm.label != label || (arm.direction == pair.left) != (i%2 == 0) { return .None }
+        if i%2 == 0 {
+            if arm.end_kind != hub { return .None }
+        } else if arm.end_kind != kind { return .None }
+    }
+    .Some(pair)
+}
+
+@derive(Copy)
+priv struct BridgeWitness { hub: u64, slot: u64 }
+
+priv struct BridgeGroup {
+    id: u64,
+    hubs: Vec<u64> = [],
+    eligible: bool = false,
+}
+
+priv struct BridgeState {
+    stats: QueryStats = QueryStats { plan: .Primary },
+    observation: QueryObservation = QueryObservation { operator: .BridgeEmpty },
+    budget: QueryBudget,
+    bytes: u64 = 0,
+    slots: u64 = 0,
+    index: Map<u64,u64> = Map.new(),
+    groups: Vec<BridgeGroup> = [],
+    witnesses: Vec<BridgeWitness> = [],
+}
+
+priv fn BridgeState.reserve(mut s: BridgeState, n: u64, size: u64) fails { Error } {
+    if n > s.budget.max_buffered_rows - s.slots || size > s.budget.max_bytes - s.bytes {
+        fail Error.TooLarge
+    }
+    s.bytes += size
+    s.slots += n
+    s.observation.peak_bytes = std.num.max(s.observation.peak_bytes, s.bytes)
+}
+
+priv fn BridgeState.release_page(mut s: BridgeState, n: u64) {
+    s.bytes -= n*8
+    s.slots -= n
+}
+
+priv fn BridgeState.left(mut s: BridgeState, x: u64, hub: u64) fails { Error } {
+    let slot = s.groups.len()
+    if s.index.lookup(x) is .Some(i) { slot = i }
+    else {
+        // Map key and slot, group ID, vector descriptor and status.
+        s.reserve(1,56)?
+        s.index.insert(x, slot)
+        s.groups.push(BridgeGroup { id: x })
+    }
+    s.reserve(1,16)?
+    s.witnesses.push(BridgeWitness { hub, slot })
+    s.observation.witnesses += 1
+}
+
+priv fn BridgeState.right(mut s: BridgeState, slot: u64, hub: u64) fails { Error } {
+    s.reserve(1,8)?
+    s.groups[slot].hubs.push(hub)
+    s.observation.witnesses += 1
+}
+
+// Poll after the vertex read and each scanned input. An empty
+// adjacency can cost a seek but adds no scanned records.
+priv fn bridge_kind(mut db: Database, mut s: BridgeState, id: u64, kind: str,
+    cancel: (QueryStats) -> bool) -> bool needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let ok = pair_kind(mut db, id, kind, s.budget, mut s.stats)?
+    relation_poll(s.stats, cancel)?
+    ok
+}
+
+priv fn bridge_page(raw: StorageEngine, mut s: BridgeState, mut c: PairCursor,
+    cancel: (QueryStats) -> bool) needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let available = std.num.min(s.budget.max_buffered_rows-s.slots, (s.budget.max_bytes-s.bytes)/8)
+    let cap = std.num.min(256,available)
+    pair_page_checked(raw,mut c,cap,s.budget,mut s.stats,true,cancel)?
+    s.reserve(c.ids.len(),c.ids.len()*8)?
+}
+
+priv fn bridge_members(mut db: Database, mut s: BridgeState, plan: MatchPlan, pair: PairShape,
+    left: bool, hub: u64, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let label = plan.segments[0].label
+    if !left && s.observation.operator == .BridgeProbe {
+        for i in 0..s.groups.len() {
+            pair_charge(s.budget, mut s.stats)?
+            let key = relation(label, pair.left)?
+            key.push_u64_be(s.groups[i].id)
+            key.push_u64_be(hub)
+            if db.raw.contains(key)? { s.right(i,hub)? }
+            relation_poll(s.stats, cancel)?
+        }
+        return
+    }
+    let members = pair_cursor(label,plan.segments[1].direction,hub)?
+    while !members.done {
+        bridge_page(db.raw,mut s,mut members,cancel)?
+        for x in members.ids {
+            if left {
+                if x != pair.a && x != pair.b { s.left(x,hub)? }
+            } else if s.index.lookup(x) is .Some(i) {
+                s.right(i,hub)?
+            }
+        }
+        s.release_page(members.ids.len())
+    }
+}
+
+priv fn bridge_arm(mut db: Database, mut s: BridgeState, plan: MatchPlan, pair: PairShape,
+    left: bool, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let anchor = if left { pair.a } else { pair.b }
+    let hubs = pair_cursor(plan.segments[0].label,pair.left,anchor)?
+    while !hubs.done {
+        bridge_page(db.raw,mut s,mut hubs,cancel)?
+        for hub in hubs.ids {
+            if bridge_kind(mut db, mut s, hub, plan.segments[0].end_kind, cancel)? {
+                bridge_members(mut db, mut s, plan, pair, left, hub, cancel)?
+            }
+        }
+        s.release_page(hubs.ids.len())
+    }
+}
+
+// Validate each surviving bridge kind once, then replay the left witnesses
+// in original order. Each retained list of right hubs is already sorted.
+priv fn bridge_emit(mut db: Database, mut s: BridgeState, kind: str, cancel: (QueryStats) -> bool)
+    -> Vec<Vec<SqlValue>> needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let rows: Vec<Vec<SqlValue>> = []
+    for i in 0..s.groups.len() {
+        if !s.groups[i].hubs.is_empty() {
+            let id = s.groups[i].id
+            let eligible = bridge_kind(mut db, mut s, id, kind, cancel)?
+            s.groups[i].eligible = eligible
+        }
+    }
+    for j in 0..s.witnesses.len() {
+        relation_poll(s.stats, cancel)?
+        let w = s.witnesses[j]
+        if !s.groups[w.slot].eligible { continue }
+        let x = s.groups[w.slot].id
+        for k in 0..s.groups[w.slot].hubs.len() {
+            if s.groups[w.slot].hubs[k] == w.hub { continue }
+            s.reserve(1,32)?
+            rows.push([.UInt(x)])
+            s.stats.matched += 1
+            relation_poll(s.stats, cancel)?
+        }
+    }
+    rows
+}
+
+priv fn bridge_rows(mut db: Database, p: Pattern, plan: MatchPlan, pair: PairShape, budget: QueryBudget,
+    cancel: (QueryStats) -> bool) -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let s = BridgeState { budget }
+    relation_poll(s.stats,cancel)?
+    let rows: Vec<Vec<SqlValue>> = []
+    if bridge_kind(mut db, mut s, pair.a, plan.root.kind, cancel)? {
+        bridge_arm(mut db,mut s,plan,pair,true,cancel)?
+        if !s.groups.is_empty() && bridge_kind(mut db, mut s, pair.b, plan.root.kind, cancel)? {
+            if s.groups.len() <= 8 { s.observation.operator = .BridgeProbe }
+            else { s.observation.operator = .BridgeIndex }
+            bridge_arm(mut db,mut s,plan,pair,false,cancel)?
+            rows = bridge_emit(mut db,mut s,plan.root.kind,cancel)?
+        }
+    }
+    s.observation.distinct_keys = s.groups.len()
+    s.observation.examined = s.stats.examined
+    s.stats.returned = rows.len()
+    QueryResult { columns: p.columns.clone(), rows, stats: s.stats, observation: s.observation }
+}
+
+/// Opt in to a fixed four-hop bridge plan. Unsupported shapes use the
+/// ordinary executor. Insufficient space or work fails without partial rows.
+pub fn Database.pattern_adaptive(mut db: Database, p: Pattern, budget: QueryBudget)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.pattern_adaptive_until(p, budget, { _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+}
+
+/// Cooperative cancellation through input records, probes and output.
+/// No fallback occurs after the first input has been examined.
+pub fn Database.pattern_adaptive_until(mut db: Database, p: Pattern, budget: QueryBudget,
+    cancel: (QueryStats) -> bool) -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let plan = match_plan(p)?
+    let reason: PlanFallback = .Shape
+    if !p.order_by.is_empty() || p.descending || p.limit != std.u64.MAX { reason = .Ordering }
+    else if bridge_shape(plan) is .Some(pair) {
+        if budget.max_buffered_rows > 0 && budget.max_bytes >= 32 {
+            return bridge_rows(mut db,p,plan,pair,budget,cancel)?
+        }
+        reason = .Budget
+    }
+    general_pattern(mut db,p,plan,budget,reason,cancel)?
+}

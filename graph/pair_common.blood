@@ -26,7 +26,17 @@ priv fn pair_charge(budget: QueryBudget, mut stats: QueryStats) fails { Error } 
 
 priv fn pair_page(raw: StorageEngine, mut c: PairCursor, cap: u64,
     budget: QueryBudget, mut stats: QueryStats) needs { std.sys.Fs } fails { Error, kv.Error } {
+    pair_page_checked(raw,mut c,cap,budget,mut stats,false,{ _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+}
+
+priv fn pair_page_checked(raw: StorageEngine, mut c: PairCursor, cap: u64,
+    budget: QueryBudget, mut stats: QueryStats, poll: bool, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     let width = c.width
+    let stopped = false
     let ids = std.mem.replace(mut c.ids, [])
     ids.clear()
     let next = std.bytes.Bytes.new()
@@ -36,18 +46,23 @@ priv fn pair_page(raw: StorageEngine, mut c: PairCursor, cap: u64,
         else if k.len() != width + 8 { fault = .Some(.Corrupt) }
         else {
             stats.examined += 1
-            ids.push(std.bytes.load_u64_be(k, width))
-            if ids.len() == cap {
-                next.push_bytes(k)
-                next.push_byte(0)
+            if poll && cancel(stats) { stopped = true }
+            else if cap == 0 { fault = .Some(.TooLarge) }
+            else {
+                ids.push(std.bytes.load_u64_be(k, width))
+                if ids.len() == cap {
+                    next.push_bytes(k)
+                    next.push_byte(0)
+                }
             }
         }
-        fault.is_none() && ids.len() < cap
+        !stopped && fault.is_none() && ids.len() < cap
     })?
+    if stopped { fail QueryCancelled { stats } }
     if fault is .Some(e) { fail e }
     c.start = move next
     c.at = 0
-    c.done = ids.len() < cap
+    c.done = cap == 0 || ids.len() < cap
     c.ids = move ids
 }
 
