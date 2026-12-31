@@ -126,12 +126,12 @@ priv fn ready(mut db: vein.Database, mut cache: Cache, config: Config)
     cache.stats.bytes = cache.indexes[0].estimated_bytes()
 }
 
-priv fn accepts(row: vein.Vertex, filters: Vec<Equals>) -> bool {
+priv fn accepts(row: vein.Vertex, filters: Vec<Equals>) -> bool fails { vein.Error } {
     let root = std.json.Cursor.new(row.props)
     for filter in filters {
-        let opt = root.get_field(filter.field) catch { _ => return false }
+        let opt = root.get_field(filter.field) catch { _ => fail vein.Error.Corrupt }
         let .Some(c) = opt else { return false }
-        let s = c.as_str() catch { _ => return false }
+        let .Ok(s) = try c.as_str() else { return false }
         if s != filter.value { return false }
     }
     true
@@ -144,21 +144,28 @@ priv fn eligible(mut db: vein.Database, request: Request) -> Vec<u64>
     if request.query.ids is .Some(source) {
         if source.len() > request.config.max_examined { fail vein.Error.TooLarge }
         for id in source {
-            if db.vertex(id)? is .Some(row) && row.kind == request.config.kind && accepts(row, request.filters) {
+            if db.vertex(id)? is .Some(row) && row.kind == request.config.kind && accepts(row, request.filters)? {
                 if ids.len() >= cap { fail vein.Error.TooLarge }
                 ids.push(id)
             }
         }
     } else {
-        let full = false
+        let fault: Option<vein.Error> = .None
         db.visit_vertices(request.config.max_examined, { row =>
-            if row.kind == request.config.kind && accepts(row, request.filters) {
-                if ids.len() >= cap { full = true }
-                else { ids.push(row.id) }
+            if row.kind == request.config.kind {
+                match try accepts(row, request.filters) {
+                    .Err(e) => { fault = .Some(e) }
+                    .Ok(ok) => {
+                        if ok {
+                            if ids.len() >= cap { fault = .Some(.TooLarge) }
+                            else { ids.push(row.id) }
+                        }
+                    }
+                }
             }
-            !full
+            fault.is_none()
         })?
-        if full { fail vein.Error.TooLarge }
+        if fault is .Some(e) { fail e }
     }
     ids
 }

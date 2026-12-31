@@ -1,0 +1,126 @@
+namespace vein_text
+
+priv fn article(id: u64, body: str, org: str) -> vein.Vertex {
+    vein.Vertex { id, kind: "Doc", props: "{\"body\":\"$body\",\"org\":\"$org\"}" }
+}
+
+priv fn request_for(body: str) -> Request {
+    Request {
+        config: Config { kind: "Doc", options: lexical.Options {
+            fields: [lexical.Field { name: "body" }],
+        } },
+        query: lexical.Query { text: body.clone() },
+    }
+}
+
+test "metadata and ID restrictions precede top k and preserve global scores" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("eligibility")?
+        defer tmp.close_quiet()
+        let db = vein.Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.migrate(vein.Catalog { version: 1, indexes: [
+            vein.Index { name: "terms", kind: "Doc", fields: ["body"], full_text: true },
+        ] })?
+        db.commit(vein.Batch { vertices: [
+            article(1, "red red red", "a"), article(2, "red fox", "b"),
+            article(3, "red fox with friends", "b"), article(4, "", "a"),
+            vein.Vertex { id: 5, kind: "Doc", props: r#"{"body":null}"# },
+            vein.Vertex { id: 6, kind: "Doc", props: r#"{"body":"red","org":2}"# },
+        ] })?
+        let cache = Cache.new()
+        let request = request_for("red")
+        let all = search(mut db, mut cache, request)?
+        let old = db.search_postings("terms", vein.SearchQuery { text: "red" })?
+        assert old.len() == 4 && all.len() == old.len()
+        for i in 0..all.len() {
+            assert all[i].id == old[i].id && all[i].score == old[i].score
+        }
+        request.query.limit = 1
+        request.filters = [Equals { field: "org", value: "b" }]
+        let filtered = search(mut db, mut cache, request)?
+        assert filtered.len() == 1 && filtered[0].id == 2 && filtered[0].score == all[2].score
+        request.query.ids = .Some([6, 3, 3, 1, 999])
+        assert search(mut db, mut cache, request)?[0].id == 3
+        request.query.ids = .Some([])
+        assert search(mut db, mut cache, request)?.is_empty()
+        assert cache.stats().hits == 3 && cache.stats().builds == 1
+        request.query.ids = .None
+        request.config.options.fields[0].weight = 2.0
+        assert search(mut db, mut cache, request)?[0].score == 2.0 * filtered[0].score
+        assert cache.stats().builds == 2
+        request.config.max_examined = 5
+        let limited: Option<Vec<lexical.Hit>> = try search(mut db, mut cache, request)
+        assert limited.is_none()
+        assert cache.stats().bytes == 0
+    }
+}
+
+test "cache tracks committed changes only, coalesces edits and rebuilds on history gaps or owner changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("head")?
+        defer tmp.close_quiet()
+        let cache = Cache.new()
+        let req = request_for("fox")
+        let path = tmp.join("source")?
+        let db = vein.Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            db.commit(vein.Batch { vertices: [article(1, "fox", "a"), article(2, "cat", "a")] })?
+            assert search(mut db, mut cache, req)?[0].id == 1
+            db.name_snapshot("pin")?
+            db.branch("proposal", "pin")?
+            db.edit_branch("proposal", vein.Batch { vertices: [
+                article(1, "cat", "a"), article(2, "fox", "a"),
+            ] })?
+            assert search(mut db, mut cache, req)?[0].id == 1
+            db.merge("proposal")?
+            assert search(mut db, mut cache, req)?[0].id == 2
+            db.drop_reference("pin")?
+            db.remove(2, .Restrict)?
+            db.commit(vein.Batch { vertices: [article(1, "fox", "b")] })?
+            db.commit(vein.Batch { vertices: [vein.Vertex { id: 1, kind: "Doc", props: r#"{"body":null}"# }] })?
+            assert search(mut db, mut cache, req)?.is_empty()
+            assert cache.stats().refreshes == 2
+            db.commit(vein.Batch { vertices: [article(3, "fox", "a")] })?
+            let head = db.revision()?
+            db.retain_from(head)?
+            assert search(mut db, mut cache, req)?[0].id == 3 && cache.stats().builds == 2
+            let _ = db.verify()?
+        }
+        db.close()?
+        let reopened = vein.Database.open(path)?
+        defer reopened.close_quiet()
+        assert search(mut reopened, mut cache, req)?[0].id == 3 && cache.stats().builds == 3
+        let restored = vein.Database.restore(tmp.join("copy")?, reopened.backup()?)?
+        defer restored.close_quiet()
+        assert search(mut restored, mut cache, req)?[0].id == 3 && cache.stats().builds == 4
+        cache.clear()
+        assert cache.stats().bytes == 0 && cache.stats().builds == 0
+    }
+}
+
+test "failed refresh never serves a stale result and can recover by coalescing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("retry")?
+        defer tmp.close_quiet()
+        let db = vein.Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let cache = Cache.new()
+        let req = request_for("fox")
+        req.config.options.max_docs = 1
+        db.commit(vein.Batch { vertices: [article(1, "fox", "a")] })?
+        assert search(mut db, mut cache, req)?[0].id == 1
+        let before = cache.stats().revision
+        db.commit(vein.Batch { vertices: [article(2, "fox", "a")] })?
+        let bad: Option<Vec<lexical.Hit>> = try search(mut db, mut cache, req)
+        assert bad.is_none() && cache.stats().revision == before
+        db.remove(1, .Restrict)?
+        assert search(mut db, mut cache, req)?[0].id == 2
+        let other = vein.Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        for _ in 0..3 { other.commit(vein.Batch { vertices: [article(4, "fox", "b")] })? }
+        assert other.revision()? == db.revision()?
+        assert search(mut other, mut cache, req)?[0].id == 4 && cache.stats().builds == 2
+    }
+}
