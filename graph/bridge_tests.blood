@@ -1,0 +1,186 @@
+namespace vein
+
+priv fn bridge_edge(x: u64, h: u64, incoming: bool) -> Edge {
+    if incoming { return Edge { src: h, label: "Uses", dst: x } }
+    Edge { src: x, label: "Uses", dst: h }
+}
+
+priv fn bridge_fixture(incoming: bool) -> Batch {
+    let batch = Batch {}
+    for i in 1..7 {
+        batch.vertices.push(Vertex { id: i, kind: if i == 5 { "Other" } else { "File" } })
+    }
+    for i in 11..15 {
+        batch.vertices.push(Vertex { id: i, kind: if i == 14 { "Other" } else { "Commit" } })
+    }
+    for x in 1..6 {
+        for h in 11..15 {
+            if x == 1 && h == 13 || x == 2 && h == 12 || x == 5 && h == 11 { continue }
+            batch.edges.push(bridge_edge(x,h,incoming))
+        }
+    }
+    batch
+}
+
+priv fn bridge_pattern(incoming: bool, a: u64, b: u64) -> Pattern fails { Error } {
+    let route = if incoming {
+        "MATCH (a:File)<-[:Uses]-(l:Commit)-[:Uses]->(x:File)<-[:Uses]-(r:Commit)-[:Uses]->(b:File)"
+    } else {
+        "MATCH (a:File)-[:Uses]->(l:Commit)<-[:Uses]-(x:File)-[:Uses]->(r:Commit)<-[:Uses]-(b:File)"
+    }
+    Pattern.prepare("$route WHERE b.id=$b AND a.id=$a RETURN x.id AS shared")?
+}
+
+test "bridge preserves ordered multiplicity, endpoint identity and kind filters in either direction" {
+    provide { std.sys.Host } {
+        for incoming in [true,false] {
+            let tmp = std.r#test.TempDir.with_prefix("bridge-order")?
+            defer tmp.close_quiet()
+            let db = Database.create(tmp.join("source")?)?
+            defer db.close_quiet()
+            db.commit(bridge_fixture(incoming))?
+            let budget = QueryBudget {}
+            for a in 1..8 {
+                for b in 1..8 {
+                    let p = bridge_pattern(incoming,a,b)?
+                    let direct = db.pattern(p,budget)?
+                    let selected = db.pattern_adaptive(p,budget)?
+                    assert direct.observation.operator == .General
+                    assert direct.rows == selected.rows && selected.columns == ["shared"]
+                    assert selected.stats.returned == direct.stats.returned && selected.stats.matched == direct.stats.matched
+                    assert selected.observation.examined == selected.stats.examined
+                    if a == 1 && b == 2 {
+                        assert selected.observation.operator == .BridgeProbe
+                        assert selected.observation.distinct_keys == 3 && selected.observation.witnesses == 10
+                        assert selected.rows == [[.UInt(3)],[.UInt(4)],[.UInt(3)],[.UInt(3)],[.UInt(4)],[.UInt(4)]]
+                    }
+                    if a == 1 && b == 1 {
+                        assert selected.rows == [[.UInt(3)],[.UInt(4)],[.UInt(3)],[.UInt(4)]]
+                    }
+                    if a == 6 { assert selected.observation.operator == .BridgeEmpty && selected.stats.examined == 1 }
+                }
+            }
+        }
+    }
+}
+
+test "bridge caps include simultaneous groups, witnesses, pages and every output row" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-budget")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(bridge_fixture(false))?
+        let p = bridge_pattern(false,1,2)?
+        let full = db.pattern_adaptive(p,QueryBudget {})?
+        // Three groups, five left and five right witnesses, six cells.
+        let exact = QueryBudget { max_buffered_rows: 19, max_bytes: 480,
+            max_examined: full.stats.examined }
+        let rows = db.pattern_adaptive(p,exact)?
+        assert rows.rows == full.rows && rows.observation.peak_bytes == 480
+        for small in [QueryBudget { max_bytes: 479 },QueryBudget { max_buffered_rows: 18 },
+            QueryBudget { max_examined: full.stats.examined-1 },QueryBudget { max_bytes: 56 }] {
+            let refused = try { let _ = db.pattern_adaptive(p,small)?; false }
+                catch { Error.TooLarge => true, e => fail e }
+            assert refused
+        }
+        for work in 0..full.stats.examined+1 {
+            let cancelled = try {
+                let _ = db.pattern_adaptive_until(p,exact,{ stats => stats.examined >= work })?
+                false
+            } catch {
+                QueryCancelled { stats } => stats.examined == work && stats.returned == 0
+                _ => fail Error.Conflict
+            }
+            assert cancelled
+        }
+        let cancelled = try {
+            let _ = db.pattern_adaptive_until(p,exact,{ stats => stats.matched == 3 })?
+            false
+        } catch {
+            QueryCancelled { stats } => stats.matched == 3 && stats.returned == 0
+            _ => fail Error.Conflict
+        }
+        assert cancelled && db.pattern_adaptive(p,exact)?.rows == rows.rows
+    }
+}
+
+test "bridge index pages outer and inner keys, including the final unsigned ID, and follows commits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-paging")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let high = std.u64.MAX
+        let batch = Batch { vertices: [
+            Vertex { id: 1, kind: "File" }, Vertex { id: 2, kind: "File" },
+            Vertex { id: 10, kind: "Commit" }, Vertex { id: high, kind: "Commit" },
+        ], edges: [bridge_edge(1,10,false),bridge_edge(2,high,false)] }
+        for i in 0..256 {
+            batch.vertices.push(Vertex { id: i+20, kind: "Commit" })
+            batch.vertices.push(Vertex { id: i+300, kind: "Commit" })
+            batch.edges.push(bridge_edge(1,i+20,false))
+            batch.edges.push(bridge_edge(2,i+300,false))
+        }
+        for i in 0..257 {
+            let id = if i == 256 { high-1 } else { i+1000 }
+            batch.vertices.push(Vertex { id, kind: "File" })
+            batch.edges.push(bridge_edge(id,10,false))
+            batch.edges.push(bridge_edge(id,high,false))
+        }
+        db.commit(batch)?
+        db.flush()?
+        let p = bridge_pattern(false,1,2)?
+        let budget = QueryBudget {}
+        let rows = db.pattern_adaptive(p,budget)?
+        assert rows.observation.operator == .BridgeIndex
+        assert rows.observation.distinct_keys == 257 && rows.observation.witnesses == 514
+        assert rows.rows.len() == 257 && rows.rows[256][0] == .UInt(high-1)
+        assert rows.rows == db.pattern(p,budget)?.rows
+        let cancelled = try {
+            let _ = db.pattern_adaptive_until(p,budget,{ stats => stats.examined == 269 })?
+            false
+        } catch {
+            QueryCancelled { stats } => stats.examined == 269 && stats.matched == 0
+            _ => fail Error.Conflict
+        }
+        assert cancelled
+        db.remove(high-1,.Cascade)?
+        db.commit(Batch { vertices: [Vertex { id: high-1, kind: "File" }] })?
+        let after = db.pattern_adaptive(p,budget)?
+        assert after.rows.len() == 256 && after.rows == db.pattern(p,budget)?.rows
+        db.commit(Batch { edges: [bridge_edge(high-1,10,false),bridge_edge(high-1,high,false)] })?
+        assert db.pattern_adaptive(p,budget)?.rows == rows.rows
+    }
+}
+
+test "adaptive pattern rejects unsupported bridge shortcuts before touching data" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bridge-shapes")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(bridge_fixture(false))?
+        let budget = QueryBudget {}
+        let query = "MATCH (a:File)-[:Uses]->(l:Commit)<-[:Uses]-(x:File)-[:Uses]->(r:Commit)<-[:Uses]-(b:File) WHERE a.id=1 AND b.id=2 RETURN x.id AS shared"
+        for text in [query.replace("x.id","l.id"), query.replace("x:File","x:Other"),
+            query.replace("r:Commit","r:Other"),query.replace("b:File","b:Other"),
+            query.replace("a:File","a:Other"),query.replace(":Commit",":File"),
+            query.replace("<-[:Uses]-(b:File)","-[:Uses]->(b:File)"),
+            query.replace("[:Uses]->(r","[:Other]->(r"),
+            query.replace("[:Uses]->(r","[e:Uses]->(r"),
+            query.replace("[:Uses]->(r","[:Uses*0..1]->(r"),
+            query.replace("RETURN","AND x.id=3 RETURN"),query.replace("AND b.id=2 ",""),
+            query.replace("b.id=2","b.id>1")] {
+            let p = Pattern.prepare(text)?
+            let result = db.pattern_adaptive(p,budget)?
+            assert result.observation.operator == .General && result.observation.fallback == .Shape
+            assert result.rows == db.pattern(p,budget)?.rows
+        }
+        for text in ["$query ORDER BY shared DESC","$query LIMIT 1"] {
+            let p = Pattern.prepare(text)?
+            let res = db.pattern_adaptive(p,budget)?
+            assert res.observation.fallback == .Ordering && res.rows == db.pattern(p,budget)?.rows
+        }
+    }
+}
