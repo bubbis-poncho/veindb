@@ -3,7 +3,7 @@ namespace vein
 /// Distinct opposite vertices (A,C) with A->B<-C->D<-A. This query has
 /// set semantics. A variable can share its vertex or edge with another.
 @derive(Copy, std.Eq, std.Show)
-pub enum CyclePlan { Auto, Expand, Intersect, Group, ProbeB, ProbeD }
+pub enum CyclePlan { Auto, Expand, Intersect, Group, ProbeB, ProbeD, Packed }
 
 pub struct CycleQuery {
     pub ab: str,
@@ -41,6 +41,23 @@ pub struct CycleStats {
     pub score_b: u64 = 0,
     pub score_d: u64 = 0,
     pub score_group: u64 = 0,
+    // Packed only. Input, scratch and result payloads are disjoint.
+    pub ranked_c: u64 = 0,
+    pub posting_words: u64 = 0,
+    pub output_words: u64 = 0,
+    pub source_bytes: u64 = 0,
+    pub rank_bytes: u64 = 0,
+    pub posting_bytes: u64 = 0,
+    pub scratch_bytes: u64 = 0,
+    pub result_bytes: u64 = 0,
+    pub starts_b: u64 = 0,
+    pub starts_d: u64 = 0,
+    pub empty_rows: u64 = 0,
+    pub lists_read: u64 = 0,
+    pub words_read: u64 = 0,
+    pub score_reads: u64 = 0,
+    pub sort_comparisons: u64 = 0,
+    pub binary_probes: u64 = 0,
 }
 
 @derive(Copy, std.Eq, std.Hash)
@@ -105,9 +122,17 @@ priv fn cycle_append(mut groups: Map<u64, Vec<u64>>, key: u64, id: u64, mut w: C
 // therefore sorted, and each target sees its sources in increasing order.
 priv fn cycle_arm(raw: StorageEngine, label: str, mut w: CycleWork, cancel: (QueryStats) -> bool)
     -> CycleArm needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let arm = CycleArm {}
+    cycle_read_arm(raw, label, true, mut arm.forward, mut arm.reverse, mut w, cancel)?
+    arm
+}
+
+priv fn cycle_read_arm(raw: StorageEngine, label: str, both: bool,
+    mut forward: Map<u64, Vec<u64>>, mut reverse: Map<u64, Vec<u64>>,
+    mut w: CycleWork, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     let prefix = relation(label, .Out)?
     let n = prefix.len()
-    let arm = CycleArm {}
     let fault: Option<Error> = .None
     let stopped: Option<QueryCancelled> = .None
     let _ = raw.scan_prefix_each_while(prefix, { key, _ =>
@@ -117,8 +142,8 @@ priv fn cycle_arm(raw: StorageEngine, label: str, mut w: CycleWork, cancel: (Que
             w.stats.inputs += 1
             let src = std.bytes.load_u64_be(key, n)
             let dst = std.bytes.load_u64_be(key, n+8)
-            cycle_append(mut arm.forward, src, dst, mut w)?
-            cycle_append(mut arm.reverse, dst, src, mut w)?
+            cycle_append(mut forward, src, dst, mut w)?
+            if both { cycle_append(mut reverse, dst, src, mut w)? }
         } catch {
             QueryCancelled { stats } => { stopped = .Some(QueryCancelled { stats }) }
             e => { fault = .Some(e) }
@@ -127,7 +152,6 @@ priv fn cycle_arm(raw: StorageEngine, label: str, mut w: CycleWork, cancel: (Que
     })?
     if fault is .Some(e) { fail e }
     if stopped is .Some(e) { fail e }
-    arm
 }
 
 // Score only the first expansion. No degree estimate can exclude an
@@ -177,6 +201,7 @@ priv fn cycle_results(raw: StorageEngine, q: CycleQuery, mut w: CycleWork, cance
         .ProbeB => cycle_probe(ab, cb, cd, ad, mut out, mut w, cancel)?
         .ProbeD => cycle_probe(ad, cd, cb, ab, mut out, mut w, cancel)?
         .Auto => fail Error.Corrupt
+        .Packed => fail Error.Corrupt
     }
     out
 }
@@ -203,6 +228,7 @@ priv fn cycle_sorted(move pairs: Set<CyclePair>, mut w: CycleWork, cancel: (Quer
 pub fn Database.cycle_each(db: Database, q: CycleQuery, budget: CycleBudget,
     cancel: (QueryStats) -> bool, each: (u64, u64) -> bool)
     -> CycleStats needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    if q.plan == .Packed { return db.cycle_packed(q, .Standard, budget, cancel, each) }
     let w = CycleWork { budget, stats: CycleStats { plan: q.plan } }
     cycle_poll(w.stats, cancel)?
     let pairs = cycle_results(db.raw, q, mut w, cancel)?

@@ -1,0 +1,228 @@
+namespace vein
+
+// Standard is the only public execution policy. The other modes isolate
+// the cost of ordering, orientation and membership in the comparison suite.
+@derive(Copy, std.Eq)
+priv enum PackedMode { Standard, FullB, FullD, TouchedB, TouchedD, Local, Binary }
+
+@derive(Copy)
+priv struct CyclePackedHit { root: u64, index: u64, bits: u64 }
+
+priv struct CyclePackedResults {
+    ids: Vec<u64>,
+    hits: Vec<CyclePackedHit>,
+}
+
+priv struct CyclePackedRow {
+    seen: Vec<u64>,
+    hit: Vec<u64>,
+    touched: Vec<u64>,
+    sparse: bool,
+}
+
+priv fn cycle_packed_sort(mut ids: Vec<u64>, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    fails { Error, QueryCancelled } {
+    let bytes = ids.len().checked_mul(8) catch { _ => fail Error.TooLarge }
+    w.stats.sort_bytes = std.num.max(w.stats.sort_bytes, bytes)
+    ids.sort_unstable_by { x, y =>
+        cycle_tick(mut w, cancel)?
+        w.stats.sort_comparisons += 1
+        number_order(x, y)
+    }?
+}
+
+// Initialization, checking and clearing a slot each operate on a pair
+// of words. Reserve the entire touched vector before appending any keys.
+priv fn cycle_packed_row(width: u64, sparse: bool, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> CyclePackedRow fails { Error, QueryCancelled } {
+    let bytes = width.checked_mul(if sparse { 24 } else { 16 }) catch { _ => fail Error.TooLarge }
+    cycle_reserve(mut w, bytes, 0, 0)?
+    w.stats.scratch_bytes += bytes
+    let row = CyclePackedRow {
+        seen: Vec.with_capacity(width), hit: Vec.with_capacity(width),
+        touched: Vec.with_capacity(if sparse { width } else { 0 }), sparse,
+    }
+    for _ in 0..width {
+        cycle_tick(mut w, cancel)?
+        row.seen.push(0)
+        row.hit.push(0)
+    }
+    row
+}
+
+// Sum posting lengths only up to the competing cost. Positive terms
+// beyond that cutoff cannot change the choice of the driving side.
+priv fn cycle_packed_score(xs: [u64], cols: Map<u64, Vec<CyclePackedWord>>, limit: u64,
+    mut w: CycleWork, cancel: (QueryStats) -> bool) -> u64 fails { Error, QueryCancelled } {
+    let total: u64 = 0
+    for x in xs {
+        cycle_tick(mut w, cancel)?
+        w.stats.score_reads += 1
+        if cols.get_view(x) is .Some(blocks) {
+            if blocks.len() >= limit-total { return limit }
+            total += blocks.len()
+        }
+    }
+    total
+}
+
+// As with cycle_contains, one logical probe covers a binary search.
+priv fn cycle_packed_find(blocks: [CyclePackedWord], i: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        if blocks[mid].index < i { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < blocks.len() && blocks[lo].index == i { blocks[lo].bits } else { 0 }
+}
+
+// Take the union of the first side's postings, then mask every second
+// posting with that union. A touched index is inserted exactly once,
+// when its seen word changes from zero. Hits are a subset of seen.
+priv fn cycle_packed_intersect(xs: [u64], ys: [u64], first: Map<u64, Vec<CyclePackedWord>>,
+    second: Map<u64, Vec<CyclePackedWord>>, binary: bool, mut row: CyclePackedRow,
+    mut w: CycleWork, cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    for x in xs {
+        cycle_tick(mut w, cancel)?
+        w.stats.lists_read += 1
+        let .Some(blocks) = first.get_view(x) else { continue }
+        for word in blocks {
+            cycle_candidate(mut w, cancel)?
+            w.stats.words_read += 1
+            let i = word.index
+            if row.sparse && row.seen[i] == 0 { row.touched.push(i) }
+            row.seen[i] = row.seen[i] | word.bits
+        }
+    }
+    if row.sparse && row.touched.is_empty() { return }
+    for y in ys {
+        cycle_tick(mut w, cancel)?
+        w.stats.lists_read += 1
+        let .Some(blocks) = second.get_view(y) else { continue }
+        if binary && row.touched.len() <= blocks.len()/8 {
+            for i in row.touched {
+                cycle_lookup(mut w, cancel)?
+                w.stats.words_read += 1
+                w.stats.binary_probes += 1
+                row.hit[i] = row.hit[i] | (row.seen[i] & cycle_packed_find(blocks.view_of(), i))
+            }
+        } else {
+            for word in blocks {
+                cycle_lookup(mut w, cancel)?
+                w.stats.words_read += 1
+                let i = word.index
+                row.hit[i] = row.hit[i] | (row.seen[i] & word.bits)
+            }
+        }
+    }
+}
+
+priv fn cycle_packed_stage(a: u64, mut row: CyclePackedRow, mut hits: Vec<CyclePackedHit>,
+    mut w: CycleWork, cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    if row.sparse { cycle_packed_sort(mut row.touched, mut w, cancel)? }
+    let count = if row.sparse { row.touched.len() } else { row.seen.len() }
+    for j in 0..count {
+        cycle_tick(mut w, cancel)?
+        let i = if row.sparse { row.touched[j] } else { j }
+        let bits = row.hit[i]
+        if bits != 0 {
+            cycle_tick(mut w, cancel)?
+            cycle_reserve(mut w, 24, 0, 0)?
+            w.stats.result_bytes += 24
+            w.stats.output_words += 1
+            let total = w.stats.distinct_pairs
+            w.stats.distinct_pairs = total.checked_add(bits.popcount()) catch { _ => fail Error.TooLarge }
+            hits.push(CyclePackedHit { root: a, index: i, bits })
+        }
+        row.seen[i] = 0
+        row.hit[i] = 0
+    }
+    row.touched.clear()
+}
+
+priv fn cycle_packed_collect(idx: CyclePackedIndex, width: u64, mode: PackedMode,
+    mut w: CycleWork, cancel: (QueryStats) -> bool) -> Vec<CyclePackedHit> fails { Error, QueryCancelled } {
+    let size = idx.ab.len().checked_mul(8) catch { _ => fail Error.TooLarge }
+    cycle_reserve(mut w, size, 0, 0)?
+    w.stats.scratch_bytes += size
+    let roots: Vec<u64> = Vec.with_capacity(idx.ab.len())
+    for a in idx.ab.keys_view() {
+        cycle_tick(mut w, cancel)?
+        roots.push(a)
+    }
+    cycle_packed_sort(mut roots, mut w, cancel)?
+    let sparse = if mode == .Standard { width > 8 } else { mode != .FullB && mode != .FullD }
+    let row = cycle_packed_row(width, sparse, mut w, cancel)?
+    let hits: Vec<CyclePackedHit> = []
+    for a in roots {
+        cycle_tick(mut w, cancel)?
+        let bs = idx.ab.get_view(a) ?? fail Error.Corrupt
+        let .Some(ds) = idx.ad.get_view(a) else { w.stats.empty_rows += 1; continue }
+        let flip = mode == .FullD || mode == .TouchedD
+        if mode == .Local || mode == .Binary {
+            let b = cycle_packed_score(bs.view_of(), idx.left, std.u64.MAX, mut w, cancel)?
+            if b == 0 { w.stats.empty_rows += 1; continue }
+            let d = cycle_packed_score(ds.view_of(), idx.right, b, mut w, cancel)?
+            if d == 0 { w.stats.empty_rows += 1; continue }
+            flip = d < b
+        }
+        if flip {
+            w.stats.starts_d += 1
+            cycle_packed_intersect(ds.view_of(), bs.view_of(), idx.right, idx.left, mode == .Binary,
+                mut row, mut w, cancel)?
+        } else {
+            w.stats.starts_b += 1
+            cycle_packed_intersect(bs.view_of(), ds.view_of(), idx.left, idx.right, mode == .Binary,
+                mut row, mut w, cancel)?
+        }
+        let before = hits.len()
+        cycle_packed_stage(a, mut row, mut hits, mut w, cancel)?
+        if hits.len() == before { w.stats.empty_rows += 1 }
+    }
+    hits
+}
+
+priv fn cycle_packed_results(raw: StorageEngine, q: CycleQuery, mode: PackedMode,
+    mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> CyclePackedResults needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let start = std.perf.now_ns()
+    let before = w.used
+    let idx = CyclePackedIndex {}
+    let rank = CyclePackedRanks {}
+    cycle_packed_source(raw, q.ab, mut idx.ab, mut w, cancel)?
+    cycle_packed_targets(raw, q.cb, true, mut rank, mut idx.left, mut w, cancel)?
+    cycle_packed_targets(raw, q.cd, false, mut rank, mut idx.right, mut w, cancel)?
+    cycle_packed_source(raw, q.ad, mut idx.ad, mut w, cancel)?
+    w.stats.build_ns = std.perf.now_ns() - start
+    w.stats.input_bytes = w.used - before
+    let n = rank.ids.len()
+    let width = n/64 + (if n%64 == 0 { 0 } else { 1 })
+    let hits = cycle_packed_collect(idx, width, mode, mut w, cancel)?
+    CyclePackedResults { ids: move rank.ids, hits: move hits }
+}
+
+// Work and payload failures precede delivery. Ranks increase with the
+// original C IDs, so lowest-bit-first replay needs no per-pair buffer.
+priv fn Database.cycle_packed(db: Database, q: CycleQuery, mode: PackedMode, budget: CycleBudget,
+    cancel: (QueryStats) -> bool, each: (u64, u64) -> bool)
+    -> CycleStats needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let w = CycleWork { budget, stats: CycleStats { plan: .Packed } }
+    cycle_poll(w.stats, cancel)?
+    let result = cycle_packed_results(db.raw, q, mode, mut w, cancel)?
+    if result.hits.is_empty() { cycle_poll(w.stats, cancel)? }
+    for word in result.hits {
+        let bits = word.bits
+        while bits != 0 {
+            cycle_poll(w.stats, cancel)?
+            let c = result.ids[word.index*64 + bits.trailing_zeros()]
+            w.stats.returned += 1
+            if !each(word.root, c) {
+                w.stats.stopped = true
+                return w.stats
+            }
+            bits = bits & (bits-1)
+        }
+    }
+    w.stats
+}

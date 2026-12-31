@@ -1,0 +1,88 @@
+namespace vein
+
+// Ranks are local to the committed C -> B scan. A rank never depends on
+// the numeric range of vertex IDs. Even u64.MAX needs just one position.
+priv struct CyclePackedRanks {
+    ids: Vec<u64> = [],
+    ranks: Map<u64, u64> = Map.new(),
+}
+
+@derive(Copy)
+priv struct CyclePackedWord { index: u64, bits: u64 }
+
+priv struct CyclePackedIndex {
+    ab: Map<u64, Vec<u64>> = Map.new(),
+    ad: Map<u64, Vec<u64>> = Map.new(),
+    left: Map<u64, Vec<CyclePackedWord>> = Map.new(),
+    right: Map<u64, Vec<CyclePackedWord>> = Map.new(),
+}
+
+priv fn cycle_packed_source(raw: StorageEngine, label: str, mut forward: Map<u64, Vec<u64>>,
+    mut w: CycleWork, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let before = w.used
+    let unused: Map<u64, Vec<u64>> = Map.new()
+    cycle_read_arm(raw, label, false, mut forward, mut unused, mut w, cancel)?
+    w.stats.source_bytes += w.used - before
+}
+
+// The storage scan is in unsigned (C, target) order. For any one target
+// we receive nondecreasing word indices, so only the tail can coalesce.
+priv fn cycle_packed_post(mut cols: Map<u64, Vec<CyclePackedWord>>, target: u64, rank: u64,
+    mut w: CycleWork) fails { Error } {
+    let list = cols.remove(target) ?? []
+    let index = rank >> 6
+    let bits = 1u64 << (rank & 63)
+    let n = list.len()
+    if n == 0 {
+        cycle_reserve(mut w, 16, 16, 0)?
+        w.stats.posting_bytes += 16
+    }
+    if n == 0 || list[n-1].index != index {
+        cycle_reserve(mut w, 16, 0, 0)?
+        w.stats.posting_bytes += 16
+        w.stats.posting_words += 1
+        list.push(CyclePackedWord { index, bits })
+    } else {
+        list[n-1].bits = list[n-1].bits | bits
+    }
+    cols.insert(target, move list)
+}
+
+// Assign ranks on the first scan. Any C absent there cannot satisfy both
+// witnesses. All scans still validate and charge each physical input key.
+priv fn cycle_packed_targets(raw: StorageEngine, label: str, first: bool, mut rank: CyclePackedRanks,
+    mut cols: Map<u64, Vec<CyclePackedWord>>, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let prefix = relation(label, .Out)?
+    let n = prefix.len()
+    let fault: Option<Error> = .None
+    let stopped: Option<QueryCancelled> = .None
+    let _ = raw.scan_prefix_each_while(prefix, { key, _ =>
+        let _ = try {
+            if key.len() != n + 16 { fail Error.Corrupt }
+            cycle_tick(mut w, cancel)?
+            w.stats.inputs += 1
+            let c = std.bytes.load_u64_be(key, n)
+            let target = std.bytes.load_u64_be(key, n+8)
+            if first {
+                if rank.ids.is_empty() || rank.ids[rank.ids.len()-1] != c {
+                    cycle_reserve(mut w, 24, 16, 0)?
+                    w.stats.rank_bytes += 24
+                    w.stats.ranked_c += 1
+                    rank.ranks.insert(c, rank.ids.len())
+                    rank.ids.push(c)
+                }
+                cycle_packed_post(mut cols, target, rank.ids.len()-1, mut w)?
+            } else if rank.ranks.get_view(c) is .Some(pos) {
+                cycle_packed_post(mut cols, target, pos, mut w)?
+            }
+        } catch {
+            QueryCancelled { stats } => { stopped = .Some(QueryCancelled { stats }) }
+            e => { fault = .Some(e) }
+        }
+        fault.is_none() && stopped.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    if stopped is .Some(e) { fail e }
+}
