@@ -189,8 +189,9 @@ test "repeated updates retire both packed and sparse overlays on exact restorati
                     let id = if round < 8 { odd } else { even }
                     db.commit(Batch { edges: [imports(1,id)] })?
                 }
-                db.refresh_bounded(mut p, ProjectionBudget { max_overlay_bytes: 65536 })?
-                if n == 1024 { assert p.last_refresh().reread_rows == 0 }
+                let reads: u64 = if n == 1024 || round%3 == 0 { 1 } else if round%3 == 1 { 8 } else { 128 }
+                db.refresh_bounded(mut p, ProjectionBudget { max_overlay_bytes: 65536, expected_walks: reads })?
+                if n == 3 || n == 1024 { assert p.last_refresh().reread_rows == 0 }
                 let fresh = db.project("Imports", .Out)?
                 let caps: Vec<u64> = [9, n + 4]
                 for cap in caps {

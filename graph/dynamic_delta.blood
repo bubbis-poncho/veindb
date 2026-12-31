@@ -17,6 +17,7 @@ priv struct ProjectionDelta {
 
 priv struct PendingAdjacency {
     priv src: u64,
+    priv small: bool = false,
     priv threshold: u64 = 0,
     priv row: Adjacent = Adjacent {},
 }
@@ -25,7 +26,14 @@ priv fn adjacent_bytes(row: Adjacent) -> u64 {
     row.bytes.len() + row.edits.len() * PROJECTION_EDIT_BYTES
 }
 
+// Single-source updates can avoid an index scan even for short rows.
+// Return that optional space before charging another source or membership.
+priv fn ProjectionDelta.pack_small(mut delta: ProjectionDelta) {
+    if delta.rows.len() == 1 && delta.rows[0].small { delta.compact(0) }
+}
+
 priv fn ProjectionDelta.charge(mut delta: ProjectionDelta, cost: u64) fails { Error } {
+    if cost > delta.cap - delta.used { delta.pack_small() }
     if cost > delta.cap - delta.used { fail Error.TooLarge }
     delta.used += cost
     if delta.used > delta.work.peak_overlay_bytes { delta.work.peak_overlay_bytes = delta.used }
@@ -43,25 +51,31 @@ priv fn edit_threshold(degree: u64, reads: u64) -> u64 {
 priv fn ProjectionDelta.start(mut delta: ProjectionDelta, p: DynamicProjection, src: u64)
     -> u64 fails { Error } {
     if delta.dirty.lookup(src) is .Some(i) { return i }
+    delta.pack_small()
     delta.charge(48)?
     let item = PendingAdjacency { src }
     if !delta.tombstones.contains(src) {
         if !p.removed_at.contains(src) && locate(p.base.ids, src) is .Some(idx) {
             let degree = p.base.offsets[idx + 1].to_u64() - p.base.offsets[idx].to_u64()
-            item.threshold = edit_threshold(degree, delta.reads)
+            if degree >= 2 && degree < 32 && delta.rows.is_empty() {
+                item.small = true
+                item.threshold = 8
+            } else { item.threshold = edit_threshold(degree, delta.reads) }
         }
         if p.changed.get_view(src) is .Some(old) {
             // Borrow the prior packed row until publication. Only its bounded
             // list of edits is copied while staging the replacement.
             if old.version != 0 {
+                item.small = false
                 item.threshold = edit_threshold(old.degree, delta.reads)
                 item.row.version = old.version
             }
-            if old.edits.len() > item.threshold {
+            let cost = old.edits.len() * PROJECTION_EDIT_BYTES
+            if old.edits.len() > item.threshold || (item.small && cost > delta.cap - delta.used) {
                 item.threshold = 0
                 delta.work.compacted_rows += 1
             } else {
-                delta.charge(old.edits.len() * PROJECTION_EDIT_BYTES)?
+                delta.charge(cost)?
                 item.row.edits = old.edits.clone()
             }
         }
@@ -124,7 +138,8 @@ priv fn ProjectionDelta.track(mut delta: ProjectionDelta, p: DynamicProjection, 
     }
     let edit = ProjectionEdit { id, version, present }
     if !found {
-        if size == delta.rows[i].threshold {
+        if size == delta.rows[i].threshold ||
+            (delta.rows[i].small && PROJECTION_EDIT_BYTES > delta.cap - delta.used) {
             delta.compact(i)
             return
         }
