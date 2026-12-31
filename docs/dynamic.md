@@ -1,23 +1,123 @@
 # Incremental adjacency
 
-Use `db.dynamic_project("Imports", .In)` to materialize compressed adjacency at the latest committed revision. The projection is local to this open database instance. Reading it with `p.walk(mut scratch, roots, depth, limit)` uses its recorded revision even as new commits arrive. Read that revision with `p.revision()`.
+Use `db.dynamic_project("Imports", .In)` to materialize the latest committed
+revision for one label and direction. The projection belongs to the open
+database instance. `p.walk(mut scratch, roots, depth, limit)` reads
+`p.revision()` even as new commits arrive. It does no database I/O.
 
-Call `db.refresh_projection(mut p)` to advance to the latest revision. This consumes the committed journal one event at a time. For each distinct source touched by link edits for this direction and label, it reads that row once from the live ordered index. The latest sorted list replaces previous edits to the same row. After all input reads succeed, refresh discards a replacement if the effective baseline row already yields exactly those targets. Deletion markers participate in this comparison. The projection then publishes the new revision. A journal gap fails and preserves the old projection. Deletion tombstones suppress edges from older versions even when an ID is reused. Property-only changes require no adjacency reads.
+Use `db.refresh_projection(mut p)` to advance to the latest revision. For
+example, a service expecting eight walks between updates can set a replay
+limit and a logical memory limit alongside its read hint.
 
-For a current read with a replay budget, call `db.auto_walk(mut p, mut scratch, roots, depth, limit, max_replay)`. The return value includes `revision`, `result`, and `path`.
+```blood
+let p = db.dynamic_project("Imports", .Out)?
+let scratch = Scratch.new()
+let budget = ProjectionBudget {
+    max_replay: 32, max_edits: 4096,
+    max_overlay_bytes: 65536, expected_walks: 8,
+}
+let walk = db.walk_bounded(mut p, mut scratch, [1], 3, 100, budget)?
+```
 
-| Path | Condition |
+The returned `PlannedWalk` includes `revision`, `result`, and `path`.
+`db.auto_walk(mut p, mut scratch, roots, depth, limit, max_replay)` is
+the convenience form with a replay limit alone.
+
+| Path | When used |
 |---|---|
-| Projected | Projection is current |
-| Refreshed | Outstanding commits fit the replay budget |
-| Direct | The pending commits exceed the replay budget or the log expired. Walk the live disk-backed index and leave the projection untouched. |
+| Projected | The existing projection is current and fits the budget. |
+| Refreshed | The retained journal advances the projection within budget. |
+| Rebased | Replay is unavailable or over budget, and a fresh CSR fits a separate positive `max_rebase_bytes` allowance. |
+| Direct | Replay is unavailable or over budget and no rebuild fits or was requested. Walk live keys and leave the projection unchanged. |
 
-Use `db.walk_at(pin, roots, label, direction, depth, limit)` for a historical traversal by process-local MVCC snapshot. This does not require the in-memory projection. The underlying snapshot scan materializes the matching edges from one source at a time. Live direct walks can stop partway through a source.
+`db.refresh_bounded(mut p, budget)` applies the same replay and overlay
+limits without choosing a fallback. It returns `Error.TooLarge` for budget
+exhaustion. A journal gap fails the refresh. Errors preserve the previous
+projection, cursor and last successful refresh report. For historical
+traversal by process-local MVCC snapshot use
+`db.walk_at(pin, roots, label, direction, depth, limit)`. This separate
+path materializes one source at a time. Live direct walks can stop partway
+through a row.
 
-The replay budget limits journal revisions. A single transaction may affect many rows. `p.changed_rows()` counts replacement rows. Replacement targets are sorted 64-bit IDs stored as unsigned base-128 gaps, starting at zero. Walks decode them on demand. The baseline uses dense 32-bit ordinals. A query after topology edits uses a visited set. The overlay_bytes method counts only the encoded target bytes, excluding keys, row metadata and allocator slack. Overlays and deletion timestamps grow with distinct sources and IDs touched. Use walk_bounded to allow a budgeted rebuild after broad churn. This implementation keeps the immutable baseline and changed rows in memory. The disk-backed paths read the persistent ordered edge indexes.
+## Updating and reading rows
 
-## Bounding churn
+Refresh reads contiguous journal events in revision order and groups edge
+edits by source in the projected direction. For `.In` the source of a row
+is the stored destination. Each source uses one of two representations.
 
-`db.walk_bounded(mut p, mut scratch, roots, depth, limit, budget)` accepts a ProjectionBudget. Set max_replay for outstanding revisions, max_edits for changed records and max_overlay_bytes for logical resident and staged changes. The cost includes gap bytes and fixed charges for replacement rows, membership entries and tombstones. An individual decoded event, baseline CSR, traversal scratch, allocation slack and map overhead are separate. The default limits are unlimited and rebuilding is disabled.
+* A sparse change to a hub keeps sorted entries containing the target ID,
+  the last edit revision and its presence flag. Repeated edits to a target
+  replace one entry. A change back to the effective compressed sparse row
+  (CSR) baseline removes that entry. A single unlink on a clean hub needs
+  no adjacency index reread.
+* A small or heavily edited row uses one ordered index prefix scan after
+  journal replay. The targets are stored as unsigned base-128 gaps between
+  sorted 64-bit IDs, starting at zero. Subsequent sparse changes can reuse
+  this packed row and stage only its edits. A differing target lets refresh
+  skip a full comparison while that difference still holds. When the
+  difference can disappear, refresh checks the merged sequence exactly
+  and discards a replacement that matches the effective CSR row.
 
-A failed budget check preserves the old generation. With max_rebase_bytes set, the planner can construct a fresh CSR within that separate payload allowance and report Rebased. Otherwise it walks live keys and reports Direct. During consolidation both generations coexist. The [churn test](../graph/dynamic_tests.blood) exercises exact budget boundaries and 32 deletion and reuse cycles.
+Rows with fewer than 32 entries in the underlying CSR or packed row use
+the packed path. For a larger row, the edit limit is the degree divided by
+`24 * weight`, rounded down and clamped to 1 through 64. The weight is
+`1 + min(7, expected_walks / 8)` using integer division. This bounds the
+cost of sorted insertion and favors shorter edit lists for read-heavy
+workloads. `expected_walks` is a caller estimate, defaulting to one.
+Crossing the limit switches the source to a single prefix scan for that
+refresh. A deleted source cannot reuse its former row.
+
+A cascade can delete edges without listing individual unlinks in the
+journal. Tombstones suppress the prior CSR row of a deleted source and
+targets from earlier versions. Recreating the ID restores its membership.
+Only links written after the deletion are visible. All fallible journal
+reads, budget checks and prefix scans finish before publication.
+
+Walks merge targets and edits in ascending ID order, preserving breadth-first
+depths, root order and truncation. Existing IDs use generation-stamped
+marks and 32-bit queue ordinals in `Scratch`. Only IDs outside the baseline
+need a per-walk visited set. Reuse scratch across walks and projections.
+A clean projection delegates to its original CSR walker.
+
+## Accounting and cancellation
+
+`max_replay` limits the number of journal revisions. `max_edits` counts all
+decoded vertex writes, links, unlinks and deletions, including changes to
+other labels. `max_overlay_bytes` limits logical peak staging and resident
+cost together. These three limits default to unlimited. A rebuild is disabled
+by default. During a rebuild both generations coexist.
+
+| Method | Logical units |
+|---|---|
+| `p.changed_rows()` | Rows with retained edits or packed replacements |
+| `p.overlay_bytes()` | Gap bytes plus 24 bytes per retained edit |
+| `p.overlay_cost()` | Payload plus 40 bytes per changed row and 16 bytes per membership entry or tombstone |
+| `p.last_refresh().peak_overlay_bytes` | Previous cost plus peak staged payload, 48 bytes per staged source and 32 bytes per staged membership entry or tombstone |
+
+For example, the first unlink on a clean 128-target hub stages 72 logical
+bytes and retains 64. A later update charges the previous generation and
+the copied edit list while staging. These are logical charges. They exclude
+the CSR, one decoded event, scratch, allocation slack and map overhead.
+Membership and deletion timestamps grow with distinct IDs touched.
+
+`p.last_refresh()` reports work for the last successful refresh. Each
+`dirty_rows` source contributes to either `delta_rows` or `reread_rows`.
+`compacted_rows` counts sources switched from sparse to packed processing.
+`reread_edges` counts targets scanned in the adjacency index. A successful
+no-op refresh reports zero work and the existing overlay cost as its peak.
+A rebase clears the report.
+
+For cooperative cancellation use
+`db.refresh_until(mut p, budget, { stats => stats.examined >= 10000 })`.
+The callback is polled before staging, on each decoded event, on each
+changed record, during prefix scans and after each prepared source. It
+receives `QueryStats` with the scan plan. `examined` counts events, changed
+records and reread targets. `matched` counts prepared sources. Returning
+true raises `QueryCancelled` with progress and preserves the previous
+generation. The final in-memory publication runs without callbacks.
+
+The [original churn tests](../graph/dynamic_tests.blood) cover exact
+budget boundaries and 32 delete/reuse cycles. The
+[delta tests](../graph/dynamic_delta_tests.blood) compare both directions
+with live and rebuilt walks across limits, sparse and packed changes,
+merges, cancellation and repeated 24-revision edit sequences.
