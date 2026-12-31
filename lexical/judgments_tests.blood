@@ -1,0 +1,77 @@
+// Synthetic cases frozen before measuring. No tuning on this set.
+// Relevant IDs are binary judgments for the described task within the allowed
+// subset. Rows outside the subset are ineligible under every policy.
+namespace lexical
+
+priv struct Notice {
+    id: u64,
+    title: str,
+    body: str,
+}
+
+priv fn notice(id: u64, title: str, body: str) -> Notice {
+    Notice { id, title: title.clone(), body: body.clone() }
+}
+
+priv fn held_out_notices() -> Vec<Notice> {
+    [
+        notice(1, "Night cycling", "Bicycle street safety after sunset. Loan lights available.")
+        notice(2, "Bike repair", "Bring a bike to repair a chain in the evening.")
+        notice(3, "Repair cafe", "Volunteers fix lamps and toasters. No bicycles.")
+        notice(4, "Bike map", "Safe routes to the repair cafe for a bike ride.")
+        notice(5, "Plant clinic", "Bring a sick indoor plant for a free diagnosis.")
+        notice(6, "Plant swap", "Exchange indoor cuttings and seeds at the library.")
+        notice(7, "Local history", "Tour the old indoor power plant by the river.")
+        notice(8, "Ceramics for beginners", "Pottery wheel class for adults. All tools provided.")
+        notice(9, "Ceramics for kids", "Children shape clay with hand tools. Adults may watch.")
+        notice(10, "Tools for beginners", "Learn to build a pottery wheel stand with wood.")
+        notice(11, "River walk", "Join a guided walk beside the river at dawn.")
+        notice(12, "River cleanup", "Join a litter pickup along the river on Saturday.")
+        notice(13, "Walk to school", "Families plan safer walking routes near the river.")
+        notice(14, "Seed library", "Borrow vegetable seeds to grow in a school garden.")
+        notice(15, "Seed saving", "A practical workshop at the library on saving bean seeds.")
+        notice(16, "Library orientation", "A short talk on how the library runs its seed exchange.")
+        notice(17, "Wood carving", "Learn safe use of a knife in the evening class.")
+        notice(18, "Evening classes", "A showcase of finished wood carving projects.")
+        notice(19, "First aid", "An outdoor first aid course for hiking leaders.")
+        notice(20, "Outdoor cooking", "First we test stoves, then discuss aid and safety.")
+        notice(21, "Bird watching", "Observe swifts from the roof at sunset.")
+        notice(22, "Wildlife survey", "Count nesting birds in the park at dawn.")
+    ]
+}
+
+priv struct Judgment {
+    plain: str,
+    explicit: str,
+    relevant: Vec<u64>,
+    eligible: Option<Vec<u64>> = .None,
+}
+
+priv fn held_out_tasks() -> Vec<Judgment> {
+    [
+        // Get hands-on help fixing a bicycle.
+        Judgment { plain: "bike repair", explicit: "ALL bike repair", relevant: [2] }
+        // Find an activity for houseplant owners in the local listings.
+        Judgment { plain: "indoor plant", explicit: "ALL indoor plant", relevant: [5, 6], eligible: .Some([5, 6, 7, 14]) }
+        // Find a ceramics class intended for adults.
+        Judgment { plain: "ceramics", explicit: "ceramics -kids", relevant: [8] }
+        // Join the named walking tour.
+        Judgment { plain: "river walk", explicit: "\"river walk\"", relevant: [11] }
+        // Learn how the seed borrowing program operates.
+        Judgment { plain: "seed library", explicit: "\"seed library\"", relevant: [14, 16] }
+        // Attend a lesson rather than viewing the finished objects.
+        Judgment { plain: "wood carving", explicit: "\"wood carving\" -showcase", relevant: [17] }
+        // Learn first aid for time outdoors.
+        Judgment { plain: "outdoor first aid", explicit: "outdoor \"first aid\"", relevant: [19] }
+        // Take seeds home or work with seeds in a practical activity.
+        Judgment { plain: "library seeds", explicit: "ALL library seeds", relevant: [6, 14, 15], eligible: .Some([6, 14, 15, 16]) }
+        // Find either sunset activity.
+        Judgment { plain: "sunset", explicit: "sunset", relevant: [1, 21] }
+        // Find classes marked for beginners in a restricted list.
+        Judgment { plain: "beginners", explicit: "beginners", relevant: [10], eligible: .Some([9, 10, 11]) }
+        // Attend an evening skill session.
+        Judgment { plain: "evening class", explicit: "ALL evening class", relevant: [2, 17] }
+        // Learn bicycle maintenance, even when the notice uses different vocabulary.
+        Judgment { plain: "cycling maintenance", explicit: "ALL cycling maintenance", relevant: [2] }
+    ]
+}
