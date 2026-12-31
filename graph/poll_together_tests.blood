@@ -1,0 +1,92 @@
+namespace vein
+
+test "one shared page spans the cache and preserves the exact independent deltas" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("together")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let sql = "SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE price>=? GROUP BY sku"
+        let cohort: Vec<Subscription> = []
+        let separate: Vec<Subscription> = []
+        for i in 0..8 {
+            cohort.push(db.subscribe_bound(sql,[.UInt(i)])?)
+            separate.push(db.subscribe_bound(sql,[.UInt(i)])?)
+        }
+        for i in 0..140 {
+            db.commit(Batch { vertices: [product(i%13,if i%2 == 0 { "x" } else { "y" },(i%10).to_i64(),true)] })?
+        }
+        let sizes: Vec<u64> = [130,10,1]
+        for size in sizes {
+            let pages = db.poll_together(mut cohort,size)?
+            assert pages.len() == 8
+            for i in 0..8 {
+                assert db.poll(mut separate[i],size)? == pages[i]
+                assert cohort[i].revision() == separate[i].revision()
+                assert cohort[i].logical_bytes() == separate[i].logical_bytes()
+                for key in ["x","y"] { assert cohort[i].total(key) == separate[i].total(key) }
+            }
+        }
+        assert cohort[0].revision() == db.revision()?
+    }
+}
+
+test "cohort validates all budgets before publication and rejects mixed cursors and owners" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("together")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("first")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("second")?)?
+        defer other.close_quiet()
+        let sql = "SUBSCRIBE SELECT sku, SUM(price) FROM Product GROUP BY sku"
+        let cohort: Vec<Subscription> = []
+        let refused0: Option<Vec<Vec<Difference>>> = try db.poll_together(mut cohort,1)
+        assert refused0.is_none()
+        cohort.push(db.subscribe(sql)?)
+        cohort.push(db.subscribe_budget(sql,[],QueryBudget { max_examined: 1 })?)
+        let start = db.revision()?
+        db.commit(Batch { vertices: [product(1,"a",7,true)] })?
+        db.commit(Batch { vertices: [product(1,"b",8,true)] })?
+        let refused1: Option<Vec<Vec<Difference>>> = try db.poll_together(mut cohort,0)
+        assert refused1.is_none()
+        let refused2: Option<Vec<Vec<Difference>>> = try db.poll_together(mut cohort,2)
+        assert refused2.is_none()
+        for s in cohort { assert s.revision() == start && s.logical_bytes() == 0 }
+        let first = db.poll_together(mut cohort,1)?
+        assert first[0] == first[1] && first[0].len() == 1
+        let _ = db.poll(mut cohort[0],1)?
+        let refused3: Option<Vec<Vec<Difference>>> = try db.poll_together(mut cohort,1)
+        assert refused3.is_none()
+        assert cohort[1].revision() == start+1 && cohort[1].total("a").is_some()
+        let _ = db.poll(mut cohort[1],1)?
+        cohort.push(other.subscribe(sql)?)
+        let refused4: Option<Vec<Vec<Difference>>> = try db.poll_together(mut cohort,1)
+        assert refused4.is_none()
+    }
+}
+
+test "cohort rolls back on late arithmetic failure and honors retention" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("together")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let sql = "SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE price<=? GROUP BY sku"
+        let cohort: Vec<Subscription> = [db.subscribe_bound(sql,[.Int(1)])?,db.subscribe_bound(sql,[.Int(std.i64.MAX)])?]
+        let start = db.revision()?
+        db.commit(Batch { vertices: [product(1,"x",1,true),product(2,"x",std.i64.MAX,true)] })?
+        let refused5: Option<Vec<Vec<Difference>>> = try db.poll_together(mut cohort,1)
+        assert refused5.is_none()
+        for s in cohort { assert s.revision() == start && s.keys().is_empty() }
+        db.remove(2,.Restrict)?
+        let fixed = db.poll_together(mut cohort,2)?
+        assert fixed[0] == fixed[1] && fixed[0].len() == 1
+        db.remove(1,.Restrict)?
+        let floor = db.revision()?
+        db.retain_from(floor)?
+        let refused6: Option<Vec<Vec<Difference>>> = try db.poll_together(mut cohort,1)
+        assert refused6.is_none()
+        for s in cohort { assert s.revision() == floor-1 && s.total("x").is_some() }
+    }
+}

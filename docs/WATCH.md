@@ -125,3 +125,30 @@ Each qualifying score and ID costs 16 logical bytes. Every distinct ID in a fixe
 Group watches leave the total untouched when the final grouping key and amount match the earlier contribution. Ranked consumers can use `row_at(rank)` to read a visible row by zero-based rank.
 
 All watches and subscriptions are handle-bound. Each successful page advances its revision, including pages that change nothing visible. On error the cursor and materialized state remain intact. Use `db.changes(after, limit)` with a saved revision for a durable change feed across reopens. If retention overtakes the cursor, reseed from current state.
+
+## Coordinated grouped polls
+
+For grouped subscribers at the same revision on one handle, use a single
+coalesced page for all readers. A backlog can be longer than the 64-entry
+cache. Keep the original page size when the application observes deltas
+at specific page boundaries.
+
+```blood
+let sql = "SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE price >= ? GROUP BY sku"
+let readers: Vec<vein.Subscription> = [db.subscribe_bound(sql,[.UInt(5)])?, db.subscribe_bound(sql,[.UInt(50)])?]
+let pages = db.poll_together(mut readers, 128)?
+```
+
+The outer vector follows reader order. Each inner vector matches a single
+independent poll through the same revision. Each revision is read once
+and each subscription validates its own filters, work budget and state
+limits. Publication waits for every reader to succeed. A bad input,
+overflow, exceeded limit or expired cursor leaves all subscriptions
+unchanged. Zero commits and empty cohorts return InvalidLimit. Foreign
+or misaligned readers return Conflict. Poll lagging readers separately
+before joining them. A failing reader can be removed and retried alone.
+
+Allow space for all retained states, staged edits and output pages at
+once, plus one shared set of touched IDs and one decoded revision.
+A single slow reader can delay the whole group. Use independent polls for
+unrelated delivery schedules and the change feed for every transition.

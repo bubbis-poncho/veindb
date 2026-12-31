@@ -182,97 +182,177 @@ priv fn projected_value(s: Subscription, v: Vertex, input: Option<Contribution>)
 
 priv struct GroupEdit { id: u64, value: Option<Contribution> }
 
-pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec<Difference>
-    needs { std.sys.Fs } fails { Error, kv.Error } {
-    let end = watch_end(mut db, s.owner, s.revision, commits)?
-    let pos = end
-    let left = s.budget.max_examined
-    let staged_rows: u64 = 0
-    let staged_bytes: u64 = 0
-    let seen: Set<u64> = Set.new()
-    let final_rows: Vec<GroupEdit> = []
-    let share = can_project(s)
-    // Work backwards to keep only the final contribution per edited ID.
-    // Validate earlier versions too, as in the original subscription API.
-    while pos > s.revision {
-        pos -= 1
-        let cached = watch_change(mut db,pos + 1)?
-        let change: view Change = cached.event
-        for id in change.deleted_ids() {
-            if left == 0 { fail Error.TooLarge }
-            left -= 1
-            if seen.insert(id) && s.rows.contains(id) { final_rows.push(GroupEdit { id, value: .None }) }
-        }
-        let n = change.batch.vertices.len()
-        let reuse = share && n > 0 && cached.projected.values.len() == n &&
-            cached.projected.kind == s.kind && cached.projected.amount == s.amount && cached.projected.group == s.group
-        let build = share && cached.reused && n > 0 && cached.projected.values.is_empty() &&
-            change.batch.vertices[0].kind == s.kind && cached.bytes <= WATCH_BYTES / 2
-        let extra = s.kind.len() + s.amount.len() + s.group.len() + 40*n + 96
-        let projected: Vec<Option<Contribution>> = []
-        if build { projected.reserve(n) }
-        for i in 0..n {
-            if left == 0 { fail Error.TooLarge }
-            left -= 1
-            let v: view Vertex = change.batch.vertices[i]
-            let value = if reuse { projected_value(s,v,cached.projected.values[i])? } else { contribution(s,v)? }
-            if build {
-                if value is .Some(entry) { extra += entry.key.len() }
-                projected.push(value.clone())
-            }
-            // The final contribution already matches the materialized row
-            // when only unrelated fields changed. In particular removing a
-            // negative contribution from a maximum sum can overflow.
-            if !seen.insert(v.id) || s.rows.lookup(v.id) == value { continue }
-            if value is .Some(entry) {
-                if staged_rows == s.budget.max_buffered_rows { fail Error.TooLarge }
-                staged_rows += 1
-                charge_group(mut staged_bytes, entry.key, s.budget.max_bytes)?
-            }
-            final_rows.push(GroupEdit { id: v.id, value })
-        }
-        if build && extra <= WATCH_BYTES - cached.bytes {
-            cached.bytes += extra
-            cached.projected = GroupInputs { kind: s.kind.clone(), group: s.group.clone(),
-                amount: s.amount.clone(), values: projected }
-        }
-        keep_change(mut db.watch_log,move cached)
+// Keep edits separate from the published state. One page can be prepared
+// per reader without cloning any reader's retained rows.
+priv struct GroupPage {
+    left: u64,
+    share: bool,
+    staged_rows: u64 = 0,
+    staged_bytes: u64 = 0,
+    final_rows: Vec<GroupEdit> = [],
+    bytes: u64 = 0,
+}
+
+priv fn group_page(s: Subscription) -> GroupPage {
+    GroupPage { left: s.budget.max_examined, share: can_project(s) }
+}
+
+// Last-write positions depend only on the common journal span. Share one
+// set of touched IDs across all plans, plus one bit-value per edit in the
+// current revision. Each reader still validates even the overwritten rows.
+priv struct GroupVisits {
+    seen: Set<u64> = Set.new(),
+    latest: Vec<bool> = [],
+    shared: bool = false,
+    replay: bool = false,
+    pos: u64 = 0,
+}
+
+priv fn GroupVisits.first(mut visits: GroupVisits, id: u64) -> bool {
+    if visits.replay {
+        visits.pos += 1
+        return visits.latest[visits.pos-1]
     }
+    let fresh = visits.seen.insert(id)
+    if visits.shared { visits.latest.push(fresh) }
+    fresh
+}
+
+// Visit newest revisions first. Keep only the last edit per ID, but
+// validate every version even when it has since been superseded.
+priv fn stage_group(s: Subscription, mut page: GroupPage, mut cached: WatchEntry, mut visits: GroupVisits) fails { Error } {
+    let change: view Change = cached.event
+    for id in change.deleted_ids() {
+        if page.left == 0 { fail Error.TooLarge }
+        page.left -= 1
+        if visits.first(id) && s.rows.contains(id) { page.final_rows.push(GroupEdit { id, value: .None }) }
+    }
+    let n = change.batch.vertices.len()
+    let reuse = page.share && n > 0 && cached.projected.values.len() == n &&
+        cached.projected.kind == s.kind && cached.projected.amount == s.amount && cached.projected.group == s.group
+    let build = page.share && cached.reused && n > 0 && cached.projected.values.is_empty() &&
+        change.batch.vertices[0].kind == s.kind && cached.bytes <= WATCH_BYTES / 2
+    let extra = s.kind.len() + s.amount.len() + s.group.len() + 40*n + 96
+    let projected: Vec<Option<Contribution>> = []
+    if build { projected.reserve(n) }
+    for i in 0..n {
+        if page.left == 0 { fail Error.TooLarge }
+        page.left -= 1
+        let v: view Vertex = change.batch.vertices[i]
+        let value = if reuse { projected_value(s,v,cached.projected.values[i])? } else { contribution(s,v)? }
+        if build {
+            if value is .Some(entry) { extra += entry.key.len() }
+            projected.push(value.clone())
+        }
+        // The final contribution already matches the materialized row
+        // when only unrelated fields changed. In particular removing a
+        // negative contribution from a maximum sum can overflow.
+        if !visits.first(v.id) || s.rows.lookup(v.id) == value { continue }
+        if value is .Some(entry) {
+            if page.staged_rows == s.budget.max_buffered_rows { fail Error.TooLarge }
+            page.staged_rows += 1
+            charge_group(mut page.staged_bytes, entry.key, s.budget.max_bytes)?
+        }
+        page.final_rows.push(GroupEdit { id: v.id, value })
+    }
+    if build && extra <= WATCH_BYTES - cached.bytes {
+        cached.bytes += extra
+        cached.projected = GroupInputs { kind: s.kind.clone(), group: s.group.clone(),
+            amount: s.amount.clone(), values: projected }
+    }
+}
+
+priv fn finish_page(s: Subscription, mut page: GroupPage) -> Vec<Difference> fails { Error } {
     // Compute before publication so a decode or arithmetic error cannot
     // partially advance the subscription.
     let pending: Map<str, GroupUpdate> = Map.new()
     let untouched_rows = s.rows.len()
     let untouched_bytes = s.bytes
-    for edit in final_rows {
+    for edit in page.final_rows {
         if s.rows.lookup(edit.id) is .Some(old) {
             untouched_rows -= 1
             untouched_bytes -= group_bytes(old.key)
             update_group(s, mut pending, old, false)?
         }
     }
-    for edit in final_rows {
+    for edit in page.final_rows {
         if edit.value is .Some(entry) { update_group(s, mut pending, entry, true)? }
     }
     let out: Vec<Difference> = []
     for key in pending.keys_view() {
         if s.totals.contains(key) { untouched_bytes -= group_bytes(key) }
         let total = finish_group(pending.lookup(key) ?? GroupUpdate {})?
-        if total.count > 0 { charge_group(mut staged_bytes, key, s.budget.max_bytes)? }
+        if total.count > 0 { charge_group(mut page.staged_bytes, key, s.budget.max_bytes)? }
         let prior = s.totals.lookup(key)
         let after: Option<Aggregate> = if total.count == 0 { .None } else { .Some(total) }
         if prior != after { out.push(Difference { key: key.clone(), before: prior, after }) }
     }
-    if untouched_rows > s.budget.max_buffered_rows - staged_rows ||
-        untouched_bytes > s.budget.max_bytes - staged_bytes { fail Error.TooLarge }
+    if untouched_rows > s.budget.max_buffered_rows - page.staged_rows ||
+        untouched_bytes > s.budget.max_bytes - page.staged_bytes { fail Error.TooLarge }
+    page.bytes = untouched_bytes + page.staged_bytes
+    out
+}
+
+priv fn publish_group(mut s: Subscription, page: GroupPage, out: Vec<Difference>, end: u64) {
     for diff in out {
         if diff.after is .Some(value) { s.totals.insert(diff.key.clone(), value) }
         else { let _ = s.totals.remove(diff.key) }
     }
-    for edit in final_rows {
+    for edit in page.final_rows {
         if edit.value is .Some(entry) { s.rows.insert(edit.id, entry.clone()) }
         else { let _ = s.rows.remove(edit.id) }
     }
-    s.bytes = untouched_bytes + staged_bytes
+    s.bytes = page.bytes
     s.revision = end
+}
+
+pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec<Difference>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let end = watch_end(mut db, s.owner, s.revision, commits)?
+    let page = group_page(s)
+    let visits = GroupVisits {}
+    let pos = end
+    while pos > s.revision {
+        let cached = watch_change(mut db, pos)?
+        stage_group(s, mut page, mut cached, mut visits)?
+        keep_change(mut db.watch_log, move cached)
+        pos -= 1
+    }
+    let out = finish_page(s, mut page)?
+    publish_group(mut s, page, out, end)
+    out
+}
+
+/// Advance aligned grouped subscriptions atomically by one coalesced page.
+/// A journal entry is fetched at most once, even when it cannot be cached.
+/// Each reader has its own budget. Output order follows the input readers.
+pub fn Database.poll_together(mut db: Database, mut readers: Vec<Subscription>, commits: u64)
+    -> Vec<Vec<Difference>> needs { std.sys.Fs } fails { Error, kv.Error } {
+    if readers.is_empty() { fail Error.InvalidLimit }
+    let start = readers[0].revision
+    let end = watch_end(mut db, readers[0].owner, start, commits)?
+    let pages: Vec<GroupPage> = []
+    for s in readers {
+        if s.owner != db.instance || s.revision != start { fail Error.Conflict }
+        pages.push(group_page(s))
+    }
+    let visits = GroupVisits { shared: true }
+    let pos = end
+    while pos > start {
+        let cached = watch_change(mut db, pos)?
+        visits.latest.clear()
+        for i in 0..readers.len() {
+            visits.replay = i != 0
+            visits.pos = 0
+            if i != 0 { cached.reused = true }
+            stage_group(readers[i], mut pages[i], mut cached, mut visits)?
+        }
+        keep_change(mut db.watch_log, move cached)
+        pos -= 1
+    }
+    let out: Vec<Vec<Difference>> = []
+    for i in 0..readers.len() { out.push(finish_page(readers[i], mut pages[i])?) }
+    // No failure points remain after the first cursor is published.
+    for i in 0..readers.len() { publish_group(mut readers[i], pages[i], out[i], end) }
     out
 }
