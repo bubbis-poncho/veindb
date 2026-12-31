@@ -50,7 +50,7 @@ is the stored destination. Each source uses one of two representations.
   replace one entry. A change back to the effective compressed sparse row
   (CSR) baseline removes that entry. A single unlink on a clean hub needs
   no adjacency index reread.
-* A small or heavily edited row uses one ordered index prefix scan after
+* A row selected for packing uses one ordered index prefix scan after
   journal replay. The targets are stored as unsigned base-128 gaps between
   sorted 64-bit IDs, starting at zero. Subsequent sparse changes can reuse
   this packed row and stage only its edits. A differing target lets refresh
@@ -58,8 +58,14 @@ is the stored destination. Each source uses one of two representations.
   difference can disappear, refresh checks the merged sequence exactly
   and discards a replacement that matches the effective CSR row.
 
-Rows with fewer than 32 entries in the underlying CSR or packed row use
-the packed path. For a larger row, the edit limit is the degree divided by
+A single edited source with a CSR degree of 2 through 31 can keep up to
+eight edits. This trades up to 192 logical payload bytes for avoiding an
+index scan on a short row. If a second source changes, or the staging
+budget cannot fit the edits, refresh releases the temporary list and
+packs the row. Degrees zero and one and previously packed short rows
+always use a prefix scan.
+
+For a CSR or packed row of degree 32 or higher, the edit limit is the degree divided by
 `24 * weight`, rounded down and clamped to 1 through 64. The weight is
 `1 + min(7, expected_walks / 8)` using integer division. This bounds the
 cost of sorted insertion and favors shorter edit lists for read-heavy
@@ -120,4 +126,6 @@ The [original churn tests](../graph/dynamic_tests.blood) cover exact
 budget boundaries and 32 delete/reuse cycles. The
 [delta tests](../graph/dynamic_delta_tests.blood) compare both directions
 with live and rebuilt walks across limits, sparse and packed changes,
-merges, cancellation and repeated 24-revision edit sequences.
+merges, cancellation and repeated 24-revision edit sequences. The
+[broad churn tests](../graph/dynamic_churn_tests.blood) exercise cold and
+warm walks, untouched roots, peak staging and the short-row fallback.
