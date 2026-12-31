@@ -162,6 +162,12 @@ func TestWorkflows(t *testing.T) {
 	check(joined, `"initial":[{"key":"west","total":{"count":1,"sum":1}}]`)
 	var join struct{ Token uint64 }
 	must(json.Unmarshal(joined, &join))
+	var counts, trails struct{ Token, Initial uint64 }
+	must(json.Unmarshal(read(s.Watch(input("count_join"), []byte("[1]"))), &counts))
+	must(json.Unmarshal(read(s.Watch(input("trails"), []byte("[92]"))), &trails))
+	if counts.Initial != 1 || trails.Initial != 0 {
+		t.Fatal("wrong scalar count seed")
+	}
 	if string(read(s.Merge("draft"))) != "3" {
 		t.Fatal("wrong merge revision")
 	}
@@ -169,6 +175,12 @@ func TestWorkflows(t *testing.T) {
 		t.Fatalf("bad join delta %s", page)
 	}
 	read(s.Unwatch(join.Token))
+	for token, name := range map[uint64]string{counts.Token: "count_page", trails.Token: "trail_page"} {
+		if page := read(s.Poll(token, 1)); string(page) != string(input(name)) {
+			t.Fatalf("bad %s: %s", name, page)
+		}
+		read(s.Unwatch(token))
+	}
 	if _, err := s.LexicalSearch(input("limited_text")); err != Error(-12) {
 		t.Fatalf("lexical query budget: %v", err)
 	}

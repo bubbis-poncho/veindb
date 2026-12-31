@@ -20,7 +20,7 @@ fixtures = {
                            dict(id=90, name="root", kind="Topic", props="{}"),
                            dict(id=91, name="east", kind="Author", props="{}"),
                            dict(id=92, name="west", kind="Author", props="{}")],
-                 edges=[link(91)], unlinks=[]),
+                 edges=[link(91), dict(link(91), label="Advisor")], unlinks=[]),
     "edit": dict(batch=dict(vertices=[vertex(102, "corrected", 2, [1, 0], 92)],
                             edges=[link(92)], unlinks=[link(91)]),
                  deleted=[], schema=None),
@@ -36,6 +36,12 @@ fixtures = {
     "join": dict(mode="join", sql="SELECT Author.name, COUNT(*), SUM(Note.stamp) "
                  "FROM Note JOIN Author ON Note.author = Author.id "
                  "WHERE Note.stamp >= ? GROUP BY Author.name"),
+    "count_join": dict(mode="count_join", sql="SELECT COUNT(*) FROM Note JOIN Author "
+                       "ON Note.author = Author.id WHERE Note.stamp >= ?"),
+    "trails": dict(mode="trails", sql="MATCH (a:Author)-[:PartOf]->(t:Topic)<-[:Advisor]-(b:Author) "
+                   "WHERE a.id = $target RETURN COUNT(*)"),
+    "count_page": dict(revision=3, count=2),
+    "trail_page": dict(revision=3, count=1),
     "join_page": dict(delta=[dict(key="west", before=dict(count=1, sum=1),
                                   after=dict(count=2, sum=3))], revision=3),
     "reject": dict(batch=dict(vertices=[vertex(102, "rival", 3, [0, 1], 92)], edges=[], unlinks=[]),

@@ -240,6 +240,11 @@ def exercise(store, other):
             db.watch(**f["small_watch"])
         with status(-12):
             db.watch(**f["small_join"], args=[1])
+        counts = stack.enter_context(db.watch(**f["count_join"], args=[1]))
+        trails = stack.enter_context(db.watch(**f["trails"], args=[92]))
+        assert counts.initial == 1 and trails.initial == 0
+        with status(-1):
+            db.watch(**f["trails"])
         joined = stack.enter_context(db.watch(**f["join"], args=[1]))
         assert joined.initial == [{"key": "west", "total": {"count": 1, "sum": 1}}]
         vectors = stack.enter_context(db.watch("vectors", kind="Note", field="vec",
@@ -253,6 +258,10 @@ def exercise(store, other):
         assert vectors.initial[0]["id"] == 101
         assert db.lexical_search(**f["lexical"]) == []
         assert db.merge("draft") == 3
+        for watch, name in [(counts, "count_page"), (trails, "trail_page")]:
+            assert watch.poll(1) == f[name]
+            assert watch.poll(1) == f[name]
+        assert db.query(f["trails"]["sql"], [92])["rows"] == [[1]]
         assert joined.poll(1) == f["join_page"]
         assert joined.poll(1) == {"revision": 3, "delta": []}
         assert [h["id"] for h in db.lexical_search(**f["lexical"])] == [102]

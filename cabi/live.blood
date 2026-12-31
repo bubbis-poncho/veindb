@@ -10,6 +10,8 @@ priv struct Live {
     vectors: Vec<vein.VectorWatch> = [],
     groups: Vec<vein.Subscription> = [],
     joins: Vec<vein.JoinWatch> = [],
+    counts: Vec<vein.CountJoinWatch> = [],
+    trails: Vec<vein.TrailWatch> = [],
     pending: str = "",
     oversized: bool = false,
 }
@@ -60,7 +62,18 @@ priv fn seed_live(mut db: vein.Database, mut w: Live, data: [u8], bindings: [u8]
     let budget = vein.QueryBudget { max_buffered_rows: r.max_buffered_rows,
         max_examined: r.max_examined, max_bytes: r.max_bytes }
     let out = "{\"token\":${w.token},\"revision\":${db.revision()?},\"initial\":"
-    if r.mode == "neighbors" {
+    if r.mode == "count_join" || r.mode == "trails" {
+        let args = if bindings.is_empty() { [] } else { parameters(bindings)? }
+        if r.mode == "count_join" {
+            let wq = db.watch_count_join(vein.Select.prepare(r.sql)?.bind(args)?, budget)?
+            out.push(std.json.encode(wq.count()))
+            w.counts.push(move wq)
+        } else {
+            let wq = db.watch_trails(vein.Pattern.prepare(r.sql)?.bind(args)?, budget)?
+            out.push(std.json.encode(wq.count()))
+            w.trails.push(move wq)
+        }
+    } else if r.mode == "neighbors" {
         let n = db.watch_neighbors(r.root, r.label, if r.incoming { .In } else { .Out }, budget)?
         let ids = n.ids().to_vec()
         ids.sort()
@@ -124,6 +137,14 @@ priv fn seed_live(mut db: vein.Database, mut w: Live, data: [u8], bindings: [u8]
 
 priv fn live_page(mut db: vein.Database, mut w: Live, count: u64) -> str
     needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    if !w.counts.is_empty() {
+        let total = db.poll_count_join(mut w.counts[0], count)?
+        return "{\"revision\":${w.counts[0].revision()},\"count\":$total}"
+    }
+    if !w.trails.is_empty() {
+        let total = db.poll_trails(mut w.trails[0], count)?
+        return "{\"revision\":${w.trails[0].revision()},\"count\":$total}"
+    }
     if !w.neighbors.is_empty() {
         let delta = db.poll_neighbors(mut w.neighbors[0], count)?
         return "{\"revision\":${w.neighbors[0].revision()},\"delta\":${std.json.encode(delta)}}"

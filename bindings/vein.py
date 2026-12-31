@@ -232,7 +232,7 @@ class Session:
         return self._call(29, after, _number(count))
 
     def watch(self, mode, *, args=(), **settings):
-        """Watch rows, ranked, groups, join, neighbors or vectors on this writer.
+        """Watch rows, ranked, groups, join, count_join, trails, neighbors or vectors.
 
         For join, pass sql with a grouped SELECT and positional args.
         Close the watch or use a with block.

@@ -103,6 +103,8 @@ with db.watch("ranked", sql="SELECT name FROM Note ORDER BY stamp DESC LIMIT 10"
 | ranked | sql with ORDER BY and LIMIT | Ordered pairs, then row changes with old and new zero-based ranks |
 | groups | SUBSCRIBE sql with GROUP BY and SUM | Group totals, then before and after sums and counts |
 | join | SELECT with one JOIN and GROUP BY | Per-key counts and optional sums, then changed groups |
+| count_join | SELECT COUNT(*) with an inner equality join | Unsigned count at seed and on every page |
+| trails | MATCH with two fixed one-hop segments and RETURN COUNT(*) | Unsigned count at seed and on every page |
 | neighbors | root, label, optional incoming | Sorted single-hop IDs, then added and removed IDs |
 | vectors | kind, field, vector, optional ids, limit and min_cosine | Exact cosine hits, then changed IDs, current hits and cosine count |
 
@@ -123,6 +125,23 @@ When retention overtakes a saved position the call returns `VEIN_CONFLICT`.
 Reseed from current state and save its revision. Watch tokens are process
 local and cannot be resumed after close. Retaining a newer floor can
 permanently remove older history and may conflict with pinned references.
+
+### Scalar count watches
+
+Use the existing WATCH, POLL and UNWATCH operations. The two scalar
+modes expose [join counts](../docs/COUNT_JOIN.md) and
+[trail counts](../docs/TRAIL_COUNTS.md). The WATCH response has a numeric
+`initial`. The POLL response contains `revision` and the absolute `count`
+even for an unchanged result. Decode both as unsigned 64-bit integers.
+Use positional arguments, in first-use order for named MATCH parameters.
+
+```python
+sql = "MATCH (a:Author)-[:PartOf]->(t:Topic)<-[:PartOf]-(b:Author) RETURN COUNT(*)"
+with db.watch("trails", sql=sql) as w:
+    print(w.revision, w.initial)
+    page = w.poll(16)
+    print(page["revision"], page["count"])
+```
 
 ### Grouped joins
 

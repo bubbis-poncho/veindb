@@ -65,7 +65,15 @@ fn workflows(path: &str, root: &std::path::Path) -> Result<(), Error> {
     let joined = s.watch(&input("join"), "[1]")?;
     assert!(joined.contains(r#""initial":[{"key":"west","total":{"count":1,"sum":1}}]"#));
     let join_token = watch_token(&joined);
+    let counts = s.watch(&input("count_join"), "[1]")?;
+    let trails = s.watch(&input("trails"), "[92]")?;
+    assert!(counts.contains(r#""initial":1}"#));
+    assert!(trails.contains(r#""initial":0}"#));
     assert_eq!(s.merge("draft")?, "3");
+    assert_eq!(s.poll(watch_token(&counts), 1)?, input("count_page"));
+    assert_eq!(s.poll(watch_token(&trails), 1)?, input("trail_page"));
+    s.unwatch(watch_token(&counts))?;
+    s.unwatch(watch_token(&trails))?;
     assert_eq!(s.poll(join_token, 1)?, input("join_page"));
     s.unwatch(join_token)?;
     assert_eq!(s.lexical_search(&input("limited_text")), Err(Error(-12)));

@@ -55,7 +55,17 @@ static void workflows(const std::string& path, const std::string& root) {
     assert(joined.find(key) == 0);
     assert(joined.find(R"("initial":[{"key":"west","total":{"count":1,"sum":1}}])") != std::string::npos);
     auto join_token = std::stoull(joined.substr(key.size()));
+    auto counts = s.watch(input("count_join"), "[1]");
+    auto trails = s.watch(input("trails"), "[92]");
+    assert(counts.find(R"("initial":1})") != std::string::npos);
+    assert(trails.find(R"("initial":0})") != std::string::npos);
+    auto count_token = std::stoull(counts.substr(key.size()));
+    auto trail_token = std::stoull(trails.substr(key.size()));
     assert(s.merge("draft") == "3");
+    assert(s.poll(count_token, 1) == input("count_page"));
+    assert(s.poll(trail_token, 1) == input("trail_page"));
+    s.unwatch(count_token);
+    s.unwatch(trail_token);
     assert(s.poll(join_token, 1) == input("join_page"));
     s.unwatch(join_token);
     try {
