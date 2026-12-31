@@ -9,6 +9,8 @@ priv const WATCH_BYTES: u64 = 4194304
 
 priv struct WatchEntry {
     event: Change = Change {},
+    projected: GroupInputs = GroupInputs {},
+    reused: bool = false,
     bytes: u64 = 0,
 }
 
@@ -38,6 +40,7 @@ priv fn watch_change(mut db: Database, revision: u64) -> WatchEntry
     if slot < db.watch_log.slots.len() && db.watch_log.slots[slot].event.revision == revision {
         let entry = std.mem.replace(mut db.watch_log.slots[slot], WatchEntry {})
         db.watch_log.bytes -= entry.bytes
+        entry.reused = true
         db.watch_log.hits += 1
         return entry
     }

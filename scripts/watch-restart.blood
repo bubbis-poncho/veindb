@@ -1,0 +1,64 @@
+namespace pilot
+
+@derive(std.Json)
+priv struct Recovery {
+    seed_ns: u64 = 0, ack_ns: u64 = 0, reopen_ns: u64 = 0, restore_ns: u64 = 0,
+    replay_ns: u64 = 0, reseed_ns: u64 = 0, logical_bytes: u64 = 0,
+}
+
+pub fn run_restart(path: str, n: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let result = Recovery {}
+    let cp = vein.RowCheckpoint { path: "$path.rows", incarnation: "fixture-v1", view: "sample" }
+    let q = vein.Query { kind: "Sample", columns: ["name"] }
+    let budget = vein.QueryBudget { max_buffered_rows: n, max_examined: n+1000, max_bytes: 134217728 }
+    let db = vein.Database.create(path)?
+    {
+        errdefer db.close_quiet()
+        let id: u64 = 0
+        while id < n {
+            let batch = vein.Batch {}
+            for _ in 0..500 {
+                let kind = if id%10 == 0 { "Sample" } else { "Other" }
+                batch.vertices.push(vein.Vertex { id, kind, name: "doc$id" })
+                id += 1
+            }
+            db.commit(batch)?
+        }
+        let start = std.perf.now_ns()
+        let w = db.watch(q,budget)?
+        result.seed_ns = std.perf.now_ns() - start
+        result.logical_bytes = w.logical_bytes()
+        if w.ids().len() != n/10 { fail Failure.WrongResult }
+        start = std.perf.now_ns()
+        db.ack_rows(w,cp,w.revision())?
+        result.ack_ns = std.perf.now_ns() - start
+        for i in 0..16 {
+            db.commit(vein.Batch { vertices: [vein.Vertex { id: i*10, kind: "Sample", name: "late$i" }] })?
+        }
+    }
+    db.close()?
+    let start = std.perf.now_ns()
+    let resumed = vein.Database.open(path)?
+    result.reopen_ns = std.perf.now_ns() - start
+    {
+        errdefer resumed.close_quiet()
+        start = std.perf.now_ns()
+        let w = resumed.resume_rows(cp,q,budget)?
+        result.restore_ns = std.perf.now_ns() - start
+        start = std.perf.now_ns()
+        for _ in 0..4 {
+            if resumed.poll_rows(mut w,4)?.len() != 4 { fail Failure.WrongResult }
+        }
+        result.replay_ns = std.perf.now_ns() - start
+        start = std.perf.now_ns()
+        let fresh = resumed.watch(q,budget)?
+        result.reseed_ns = std.perf.now_ns() - start
+        if w.revision() != fresh.revision() || w.ids().len() != fresh.ids().len() { fail Failure.WrongResult }
+        for key in w.ids() {
+            if w.row(key) != fresh.row(key) { fail Failure.WrongResult }
+        }
+    }
+    resumed.close()?
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+}

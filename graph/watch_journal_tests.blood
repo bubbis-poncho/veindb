@@ -39,3 +39,30 @@ test "watch journal charges replacements and bypasses oversized events" {
     assert log.bytes == WATCH_BYTES && log.slots[1].event.revision == 0
     assert watch_weight(Change { schema: .Some(Catalog { version: 1 }) }) > WATCH_BYTES
 }
+
+test "group inputs never reuse a filter decision or suppress missing field errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("watch-filter")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let sql = "SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE price >= ? GROUP BY sku"
+        let first = db.subscribe_bound(sql,[.Int(0)])?
+        let second = db.subscribe_bound(sql,[.Int(0)])?
+        let lo = db.subscribe_bound(sql,[.Int(-10)])?
+        let hi = db.subscribe_bound(sql,[.UInt(10)])?
+        let different = db.subscribe("SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE active = false GROUP BY sku")?
+        db.commit(Batch { vertices: [product(1,"a",7,true),product(2,"a",-5,false)] })?
+        assert db.poll(mut first,1)?.len() == 1
+        assert db.poll(mut second,1)?.len() == 1
+        assert db.poll(mut lo,1)?.len() == 1 && lo.total("a") == .Some(Aggregate { count: 2, sum: 2 })
+        assert db.poll(mut hi,1)?.is_empty()
+        assert db.poll(mut different,1)?.len() == 1 && different.total("a") == .Some(Aggregate { count: 1, sum: -5 })
+        db.commit(Batch { vertices: [Vertex { kind: "Product", id: 2, props: r#"{"price":-1}"# }] })?
+        let _ = db.poll(mut first,1)?
+        let _ = db.poll(mut second,1)?
+        let before = lo.revision()
+        let missing: Option<Vec<Difference>> = try db.poll(mut lo,1)
+        assert missing.is_none() && lo.revision() == before
+    }
+}

@@ -154,6 +154,34 @@ priv fn update_group(s: Subscription, mut pending: Map<str, GroupUpdate>, entry:
     pending.insert(entry.key.clone(), adjusted(value, entry.amount, add)?)
 }
 
+// Only retain successfully projected inputs, never a predicate decision.
+// A missing input still goes through contribution, including validation of
+// rows excluded by another plan. The signed and unsigned SQL integer cases
+// compare identically when the value fits in an i64.
+priv struct GroupInputs {
+    kind: str = "", group: str = "", amount: str = "",
+    values: Vec<Option<Contribution>> = [],
+}
+
+priv fn can_project(s: Subscription) -> bool {
+    for p in s.predicates {
+        if p.field != s.amount && p.field != s.group { return false }
+    }
+    true
+}
+
+priv fn projected_value(s: Subscription, v: Vertex, input: Option<Contribution>)
+    -> Option<Contribution> fails { Error } {
+    let .Some(entry) = input else { return contribution(s,v)? }
+    for p in s.predicates {
+        let value: SqlValue = if p.field == s.amount { .Int(entry.amount) } else { .Text(entry.key.clone()) }
+        if !satisfies(value,p) { return .None }
+    }
+    .Some(entry.clone())
+}
+
+priv struct GroupEdit { id: u64, value: Option<Contribution> }
+
 pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec<Difference>
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let end = watch_end(mut db, s.owner, s.revision, commits)?
@@ -162,7 +190,8 @@ pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec
     let staged_rows: u64 = 0
     let staged_bytes: u64 = 0
     let seen: Set<u64> = Set.new()
-    let final_rows: Map<u64, Option<Contribution>> = Map.new()
+    let final_rows: Vec<GroupEdit> = []
+    let share = can_project(s)
     // Work backwards to keep only the final contribution per edited ID.
     // Validate earlier versions too, as in the original subscription API.
     while pos > s.revision {
@@ -172,12 +201,25 @@ pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec
         for id in change.deleted_ids() {
             if left == 0 { fail Error.TooLarge }
             left -= 1
-            if seen.insert(id) && s.rows.contains(id) { final_rows.insert(id, .None) }
+            if seen.insert(id) && s.rows.contains(id) { final_rows.push(GroupEdit { id, value: .None }) }
         }
-        for v in change.batch.vertices {
+        let n = change.batch.vertices.len()
+        let reuse = share && n > 0 && cached.projected.values.len() == n &&
+            cached.projected.kind == s.kind && cached.projected.amount == s.amount && cached.projected.group == s.group
+        let build = share && cached.reused && n > 0 && cached.projected.values.is_empty() &&
+            change.batch.vertices[0].kind == s.kind && cached.bytes <= WATCH_BYTES / 2
+        let extra = s.kind.len() + s.amount.len() + s.group.len() + 40*n + 96
+        let projected: Vec<Option<Contribution>> = []
+        if build { projected.reserve(n) }
+        for i in 0..n {
             if left == 0 { fail Error.TooLarge }
             left -= 1
-            let value = contribution(s, v)?
+            let v: view Vertex = change.batch.vertices[i]
+            let value = if reuse { projected_value(s,v,cached.projected.values[i])? } else { contribution(s,v)? }
+            if build {
+                if value is .Some(entry) { extra += entry.key.len() }
+                projected.push(value.clone())
+            }
             // The final contribution already matches the materialized row
             // when only unrelated fields changed. In particular removing a
             // negative contribution from a maximum sum can overflow.
@@ -187,7 +229,12 @@ pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec
                 staged_rows += 1
                 charge_group(mut staged_bytes, entry.key, s.budget.max_bytes)?
             }
-            final_rows.insert(v.id, move value)
+            final_rows.push(GroupEdit { id: v.id, value })
+        }
+        if build && extra <= WATCH_BYTES - cached.bytes {
+            cached.bytes += extra
+            cached.projected = GroupInputs { kind: s.kind.clone(), group: s.group.clone(),
+                amount: s.amount.clone(), values: projected }
         }
         keep_change(mut db.watch_log,move cached)
     }
@@ -196,17 +243,15 @@ pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec
     let pending: Map<str, GroupUpdate> = Map.new()
     let untouched_rows = s.rows.len()
     let untouched_bytes = s.bytes
-    for id in final_rows.keys_view() {
-        if s.rows.lookup(id) is .Some(old) {
+    for edit in final_rows {
+        if s.rows.lookup(edit.id) is .Some(old) {
             untouched_rows -= 1
             untouched_bytes -= group_bytes(old.key)
             update_group(s, mut pending, old, false)?
         }
     }
-    for id in final_rows.keys_view() {
-        if final_rows.lookup(id) is .Some(next) {
-            if next is .Some(entry) { update_group(s, mut pending, entry, true)? }
-        }
+    for edit in final_rows {
+        if edit.value is .Some(entry) { update_group(s, mut pending, entry, true)? }
     }
     let out: Vec<Difference> = []
     for key in pending.keys_view() {
@@ -223,11 +268,9 @@ pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec
         if diff.after is .Some(value) { s.totals.insert(diff.key.clone(), value) }
         else { let _ = s.totals.remove(diff.key) }
     }
-    for id in final_rows.keys_view() {
-        let _ = s.rows.remove(id)
-        if final_rows.lookup(id) is .Some(val) {
-            if val is .Some(entry) { s.rows.insert(id, entry.clone()) }
-        }
+    for edit in final_rows {
+        if edit.value is .Some(entry) { s.rows.insert(edit.id, entry.clone()) }
+        else { let _ = s.rows.remove(edit.id) }
     }
     s.bytes = untouched_bytes + staged_bytes
     s.revision = end

@@ -1,0 +1,156 @@
+namespace pilot
+
+// Overlay this entry on both revisions. Seed followers before ingest to
+// measure identical writes, then explicitly time catching up a long backlog.
+@derive(std.Json)
+priv struct Trials {
+    write_ns: u64 = 0,
+    lag_ns: u64 = 0,
+    matching: Vec<u64> = [],
+    unrelated: Vec<u64> = [],
+    shared_history: Vec<u64> = [],
+    shared_memory: Vec<u64> = [],
+}
+
+priv fn followers(mut db: vein.Database, count: u64) -> Vec<vein.Subscription>
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let plans: Vec<vein.Subscription> = []
+    for i in 0..count {
+        plans.push(db.subscribe_bound("SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE price >= ? GROUP BY sku", [.UInt(i)])?)
+    }
+    plans
+}
+
+priv fn edits(mut db: vein.Database, round: u64, matching: bool)
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    for k in 0..16 {
+        let batch = vein.Batch {}
+        for j in 0..16 {
+            let id = k*16 + j
+            let price = id%64 + round
+            let kind = if matching { "Product" } else { "Other" }
+            let key = if matching { id } else { id + 256 }
+            batch.vertices.push(vein.Vertex { id: key, kind, props: "{\"sku\":\"a\",\"price\":$price}" })
+        }
+        db.commit(batch)?
+    }
+}
+
+priv fn advance(mut db: vein.Database, mut plans: Vec<vein.Subscription>, round: u64)
+    -> u64 needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let start = std.perf.now_ns()
+    for i in 0..plans.len() { let _ = db.poll(mut plans[i],std.u64.MAX)? }
+    let elapsed = std.perf.now_ns() - start
+    let rev = db.revision()?
+    for i in 0..plans.len() {
+        let first = std.num.max(i,round)
+        let count = (64 + round - first)*4
+        let sum = count*(first + 63 + round)/2
+        let expected = vein.Aggregate { count, sum: sum.to_i64() }
+        if plans[i].revision() != rev || plans[i].keys().len() != 1 ||
+            plans[i].total("a") != .Some(expected) { fail Failure.WrongResult }
+    }
+    elapsed
+}
+
+// A tenant hub reads the journal once. Compare per-ID historical reads
+// against a tiny resident before-image table on the same unique-ID edits.
+// Both produce identical signed transitions for each predicate.
+@derive(std.Json)
+priv struct Price { sku: str, price: i64 }
+
+priv fn distribute(mut db: vein.Database, cursor: u64, mut prior: Vec<vein.Vertex>,
+    count: u64, history: bool) -> (u64,Vec<i64>) needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let start = std.perf.now_ns()
+    let delta: Vec<i64> = Vec.filled<i64>(count,0)
+    for event in db.changes(cursor,16)? {
+        for v in event.batch.vertices {
+            let old = if history { db.vertex_as_of(v.id,event.revision-1)? ?? vein.Vertex { id: 0, kind: "" } }
+                else { prior[v.id].clone() }
+            if old != prior[v.id] { fail Failure.WrongResult }
+            let before = std.json.decode<Price>(old.props) catch { _ => fail Failure.WrongResult }
+            let after = std.json.decode<Price>(v.props) catch { _ => fail Failure.WrongResult }
+            if before.sku != after.sku { fail Failure.WrongResult }
+            for i in 0..count {
+                if before.price >= i.to_i64() { delta[i] -= before.price }
+                if after.price >= i.to_i64() { delta[i] += after.price }
+            }
+            if !history { prior[v.id] = v.clone() }
+        }
+    }
+    (std.perf.now_ns() - start,delta)
+}
+
+priv fn trials(path: str, n: u64, active: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.create(path)?
+    let result = Trials {}
+    {
+        errdefer db.close_quiet()
+        let plans = followers(mut db,if active { 32 } else { 0 })?
+        let one = followers(mut db,if active { 1 } else { 0 })?
+        let eight = followers(mut db,if active { 8 } else { 0 })?
+        let id: u64 = 512
+        while id < 512 + n {
+            let batch = vein.Batch {}
+            for _ in 0..500 {
+                batch.vertices.push(vein.Vertex { id, kind: "Document", name: "doc$id" })
+                id += 1
+            }
+            let start = std.perf.now_ns()
+            db.commit(batch)?
+            result.write_ns += std.perf.now_ns() - start
+        }
+        if active {
+            edits(mut db,0,true)?
+            result.lag_ns = advance(mut db,mut plans,0)?
+            let _ = advance(mut db,mut one,0)?
+            let _ = advance(mut db,mut eight,0)?
+            let prior: Vec<vein.Vertex> = []
+            for key in 0..256 {
+                let .Some(v) = db.vertex(key)? else { fail Failure.WrongResult }
+                prior.push(v)
+            }
+            for round in 1..=30 {
+                for matching in [false,true] {
+                    let cursor = db.revision()?
+                    edits(mut db,round,matching)?
+                    let current = if matching { round } else { round-1 }
+                    // Rotate the cold reader. All readers pay the cold decode
+                    // in separate rounds, with equal representation.
+                    let times: Vec<u64> = [0,0,0]
+                    for j in 0..3 {
+                        let slot = (j+round)%3
+                        if slot == 0 { times[0] = advance(mut db,mut one,current)? }
+                        if slot == 1 { times[1] = advance(mut db,mut eight,current)? }
+                        if slot == 2 { times[2] = advance(mut db,mut plans,current)? }
+                    }
+                    for t in times {
+                        if matching { result.matching.push(t) } else { result.unrelated.push(t) }
+                    }
+                    if matching {
+                        let (a,x) = distribute(mut db,cursor,mut prior,32,true)?
+                        let (b,y) = distribute(mut db,cursor,mut prior,32,false)?
+                        if x != y || x[0] != 256 { fail Failure.WrongResult }
+                        result.shared_history.push(a)
+                        result.shared_memory.push(b)
+                    }
+                }
+            }
+        }
+    }
+    db.close()?
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+}
+
+pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let n: u64 = if args[2] == "1000000" { 1000000 } else if args[2] == "100000" { 100000 } else { 1000 }
+        if args[0] == "join" { run_join(args[1],n)? }
+        else if args[0] == "restart" { run_restart(args[1],n)? }
+        else { trials(args[1],n,args[0] == "active")? }
+        let input = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut input)?
+    }
+}

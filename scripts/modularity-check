@@ -35,7 +35,7 @@ MODULES = {
     "history": ["history", "history_index", "branch_overlay", "branch_hybrid", "bitemporal", "branch", "history_spill", "relational_history"],
     "columnar": ["columnar", "column_numeric", "column_numeric_exec"],
     "reactive": ["live", "watch", "watch_rank", "watch_neighbors", "watch_vectors", "watch_journal",
-                 "join_watch", "join_watch_poll"],
+                 "join_watch", "join_watch_poll", "resume"],
 }
 EXTRA = {
     "full_text": {"Database.word_index", "Database.substring_ids"},
