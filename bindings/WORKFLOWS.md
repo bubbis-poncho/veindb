@@ -102,6 +102,7 @@ with db.watch("ranked", sql="SELECT name FROM Note ORDER BY stamp DESC LIMIT 10"
 | rows | sql | ID and row pairs, then before and after rows |
 | ranked | sql with ORDER BY and LIMIT | Ordered pairs, then row changes with old and new zero-based ranks |
 | groups | SUBSCRIBE sql with GROUP BY and SUM | Group totals, then before and after sums and counts |
+| join | SELECT with one JOIN and GROUP BY | Per-key counts and optional sums, then changed groups |
 | neighbors | root, label, optional incoming | Sorted single-hop IDs, then added and removed IDs |
 | vectors | kind, field, vector, optional ids, limit and min_cosine | Exact cosine hits, then changed IDs, current hits and cosine count |
 
@@ -122,6 +123,50 @@ When retention overtakes a saved position the call returns `VEIN_CONFLICT`.
 Reseed from current state and save its revision. Watch tokens are process
 local and cannot be resumed after close. Retaining a newer floor can
 permanently remove older history and may conflict with pinned references.
+
+### Grouped joins
+
+Use mode `join` with a plain `SELECT`. The first kind has a foreign key
+pointing to the second kind's `id`. Group by a scalar field of the second
+kind. Select that key, `COUNT(*)` and optionally `SUM` of a field from
+the first kind, in that order. Bind positional filters on either kind
+when opening the watch. An unsupported plan such as a self-join,
+`ORDER BY`, a finite `LIMIT` or a join on two properties returns `VEIN_INVALID`.
+
+```python
+sql = ("SELECT Author.name, COUNT(*), SUM(Note.stamp) "
+       "FROM Note JOIN Author ON Note.author = Author.id "
+       "WHERE Note.stamp >= ? GROUP BY Author.name")
+with db.watch("join", sql=sql, args=[1]) as joined:
+    print(joined.initial)
+    db.merge("draft")  # The draft adds one qualifying note.
+    print(joined.poll(1))
+```
+
+In the [shared fixture](workflow_fixtures.py), the initial result is
+`[{"key":"west","total":{"count":1,"sum":1}}]`. The merge produces this page.
+
+```json
+{"delta":[{"key":"west","before":{"count":1,"sum":1},"after":{"count":2,"sum":3}}],"revision":3}
+```
+
+Use the same request object `{"mode":"join","sql":"…"}` and arguments
+`[1]` with [C](workflows.c) `VEIN_WATCH`, [C++](smoke.cpp) and
+[Rust](rust/src/main.rs) `watch`, or [Go](go/vein_test.go) `Watch`.
+Group keys retain their scalar JSON types, including null. Preserve
+64-bit integers when decoding. A null endpoint means the group was
+absent. A present group always reports a count, including rows with a null
+amount. Its sum is null if omitted or if every contributing amount was
+null. Non-null amounts and published sums must fit signed 64-bit integers.
+
+Each poll reports only groups whose totals differ between the two
+revisions, sorted by group key. A missing parent contributes nothing
+until it appears. Budget for eligible rows on both sides, including
+unmatched parent IDs and foreign keys, plus per-key subtotals and groups.
+The seed visits every vertex. A poll charges every vertex write and
+removal on the page, including unrelated changes. On a work limit error,
+retry with fewer revisions. If a single revision or the retained state
+exceeds the budget, create a fresh watch with a larger allowance.
 
 ## Storage and retrieval
 

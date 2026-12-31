@@ -155,9 +155,20 @@ func TestWorkflows(t *testing.T) {
 	if len(seed.Initial) != 1 || seed.Initial[0].ID != 101 {
 		t.Fatalf("bad watch %v", seed)
 	}
+	if _, err := s.Watch(input("small_join"), []byte("[1]")); err != Error(-12) {
+		t.Fatalf("join row limit: %v", err)
+	}
+	joined := read(s.Watch(input("join"), []byte("[1]")))
+	check(joined, `"initial":[{"key":"west","total":{"count":1,"sum":1}}]`)
+	var join struct{ Token uint64 }
+	must(json.Unmarshal(joined, &join))
 	if string(read(s.Merge("draft"))) != "3" {
 		t.Fatal("wrong merge revision")
 	}
+	if page := read(s.Poll(join.Token, 1)); string(page) != string(input("join_page")) {
+		t.Fatalf("bad join delta %s", page)
+	}
+	read(s.Unwatch(join.Token))
 	if _, err := s.LexicalSearch(input("limited_text")); err != Error(-12) {
 		t.Fatalf("lexical query budget: %v", err)
 	}

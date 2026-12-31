@@ -55,6 +55,71 @@ def constrained_poll(db):
         assert watch.poll(1)["delta"] == []
 
 
+def join_api(store):
+    def parent(key):
+        return dict(id=7, kind="Parent", props=json.dumps({"bucket": key}))
+
+    def child(amount):
+        return dict(id=8, kind="Child", props=json.dumps({"parent": 7, "amount": amount}))
+
+    sql = ("SELECT Parent.bucket, COUNT(*), SUM(Child.amount) "
+           "FROM Child JOIN Parent ON Child.parent = Parent.id GROUP BY Parent.bucket")
+    count_sql = sql.replace(", SUM(Child.amount)", "")
+    store.create()
+    large = 2**64 - 1
+    store.batch(vertices=[parent(large), child(None)])
+    with store.connect() as db:
+        for invalid in ("SELECT name FROM Parent", sql + " LIMIT 1",
+                        sql.replace("Parent.id", "Parent.bucket")):
+            with status(-1):
+                db.watch("join", sql=invalid)
+        with status(-1):
+            db.watch(**f["join"])  # Unbound WHERE argument
+        with status(-12):
+            db.watch("join", sql=sql, max_bytes=1)
+        with db.snapshot() as snap, status(-13):
+            snap.watch("join", sql=sql)
+        with db.watch("join", sql=sql, max_examined=2) as joined:
+            empty_sum = {"count": 1, "sum": None}
+            assert joined.initial == [{"key": large, "total": empty_sum}]
+            db.begin()
+            db.stage(vertices=[parent(-1), child(-8)])
+            with status(-13):
+                joined.poll(1)
+            db.commit()
+            db.begin()
+            db.stage(vertices=[child(0)])
+            db.commit()
+            # Two revisions exceed the work budget. Retry the same cursor.
+            with status(-12):
+                joined.poll(2)
+            assert joined.revision == 2
+            negative = {"count": 1, "sum": -8}
+            page = joined.poll(1)
+            assert page["revision"] == 3
+            assert page["delta"] == [
+                {"key": -1, "before": None, "after": negative},
+                {"key": large, "before": empty_sum, "after": None},
+            ]
+            assert joined.poll(1) == {"revision": 4, "delta": [
+                {"key": -1, "before": negative, "after": {"count": 1, "sum": 0}},
+            ]}
+            with db.watch("join", sql=count_sql) as counts:
+                assert counts.initial == [{"key": -1, "total": empty_sum}]
+                db.begin()
+                db.stage(vertices=[parent(None)])
+                db.commit()
+                page = counts.poll(1)
+                assert {"key": None, "before": None, "after": empty_sum} in page["delta"]
+            db.retain_from(5)
+            with status(-13):
+                joined.poll(1)
+            assert joined.revision == 4
+        with db.watch("join", sql=sql) as fresh:
+            assert fresh.initial == [{"key": None, "total": {"count": 1, "sum": 0}}]
+            assert fresh.poll(1) == {"revision": 5, "delta": []}
+
+
 def lexical_api(store):
     store.create()
     store.batch(**f["seed"])
@@ -173,6 +238,10 @@ def exercise(store, other):
         db.rollback()
         with status(-12):
             db.watch(**f["small_watch"])
+        with status(-12):
+            db.watch(**f["small_join"], args=[1])
+        joined = stack.enter_context(db.watch(**f["join"], args=[1]))
+        assert joined.initial == [{"key": "west", "total": {"count": 1, "sum": 1}}]
         vectors = stack.enter_context(db.watch("vectors", kind="Note", field="vec",
                                                vector=[1, 0], limit=1))
         rows = stack.enter_context(db.watch("rows", sql="SELECT name FROM Note WHERE stamp >= ?", args=[2]))
@@ -184,6 +253,8 @@ def exercise(store, other):
         assert vectors.initial[0]["id"] == 101
         assert db.lexical_search(**f["lexical"]) == []
         assert db.merge("draft") == 3
+        assert joined.poll(1) == f["join_page"]
+        assert joined.poll(1) == {"revision": 3, "delta": []}
         assert [h["id"] for h in db.lexical_search(**f["lexical"])] == [102]
         assert math.isclose(search(db, branch="", text_weight=0.5)["rows"][0][2], score)
         assert db.as_of(101, 2)["name"] == "original"
@@ -302,6 +373,7 @@ if __name__ == "__main__":
             with status(-12):
                 db.vector_search(**args, max_examined=1)
             assert db.vector_search(**args, max_examined=2)["hits"][0]["id"] == 1
+        join_api(Store(sys.argv[1], Path(work) / "join"))
         lexical_api(Store(sys.argv[1], Path(work) / "lexical"))
         exercise(Store(sys.argv[1], Path(work) / "notes"), Store(sys.argv[1], Path(work) / "other"))
-    print("Lexical and branch search, conflict, retention, memory and five live modes passed")
+    print("Lexical and branch search, conflict, retention, memory and six live modes passed")

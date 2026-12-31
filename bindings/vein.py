@@ -232,7 +232,11 @@ class Session:
         return self._call(29, after, _number(count))
 
     def watch(self, mode, *, args=(), **settings):
-        """Seed a session-bound watch. Close it or use a with block."""
+        """Watch rows, ranked, groups, join, neighbors or vectors on this writer.
+
+        For join, pass sql with a grouped SELECT and positional args.
+        Close the watch or use a with block.
+        """
         seed = self._call(30, data=_json(dict(mode=mode, **settings)), params=_json(args))
         return Watch(self, seed)
 

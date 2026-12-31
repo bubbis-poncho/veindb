@@ -142,6 +142,7 @@ public:
     std::string changes(uint64_t after, uint64_t count) {
         return read(VEIN_CHANGES,after,std::to_string(count));
     }
+    // For mode "join", pass a grouped SELECT in request.sql and positional JSON args.
     std::string watch(std::string_view request, std::string_view args="[]") {
         return read(VEIN_WATCH,0,request,args);
     }

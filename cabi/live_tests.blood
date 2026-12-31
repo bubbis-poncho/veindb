@@ -1,0 +1,31 @@
+namespace vein_abi
+
+test "join JSON preserves scalar keys, nullable sums and page boundaries on a failed poll" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("join-abi")?
+        defer tmp.close_quiet()
+        let db = vein.Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(vein.Batch { vertices: [
+            vein.Vertex { id: 7, kind: "Parent", props: r#"{"bucket":true}"# },
+            vein.Vertex { id: 8, kind: "Child", props: r#"{"parent":7,"amount":null}"# },
+        ] })?
+        let request = WatchRequest { mode: "join", max_examined: 2,
+            sql: "SELECT Parent.bucket, COUNT(*), SUM(Child.amount) FROM Child JOIN Parent ON Child.parent = Parent.id WHERE Child.id >= ? GROUP BY Parent.bucket" }
+        let watch = Live { token: 17 }
+        let seed = seed_live(mut db, mut watch, std.json.encode(request), b"[8]")?
+        assert seed == r#"{"token":17,"revision":2,"initial":[{"key":true,"total":{"count":1,"sum":null}}]}"#
+        db.commit(vein.Batch { vertices: [
+            vein.Vertex { id: 7, kind: "Parent", props: r#"{"bucket":null}"# },
+            vein.Vertex { id: 8, kind: "Child", props: r#"{"parent":7,"amount":-8}"# },
+        ] })?
+        db.remove(7, .Restrict)?
+        let failed: Option<str> = try live_page(mut db, mut watch, 2)
+        assert failed.is_none() && watch.joins[0].revision() == 2
+        let first = live_page(mut db, mut watch, 1)?
+        assert first == r#"{"delta":[{"key":null,"before":null,"after":{"count":1,"sum":-8}},{"key":true,"before":{"count":1,"sum":null},"after":null}],"revision":3}"#
+        let second = live_page(mut db, mut watch, 1)?
+        assert second == r#"{"delta":[{"key":null,"before":{"count":1,"sum":-8},"after":null}],"revision":4}"#
+        assert live_page(mut db, mut watch, 1)? == r#"{"delta":[],"revision":4}"#
+    }
+}

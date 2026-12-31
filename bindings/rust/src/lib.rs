@@ -241,6 +241,7 @@ impl Session {
         self.read(29, after, &count.to_string(), "")
     }
     /// The returned token belongs to this writer. Release it with unwatch.
+    /// For mode "join", pass a grouped SELECT in request.sql and positional JSON args.
     pub fn watch(&mut self, request: &str, args: &str) -> Result<String, Error> {
         self.read(30, 0, request, args)
     }

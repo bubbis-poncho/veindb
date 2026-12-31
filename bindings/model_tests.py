@@ -102,6 +102,7 @@ def history(library):
 
 def watches(library):
     rng = Random(7919)
+    join_rng = Random(7927)
     with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
         store = Store(library, Path(work) / "db")
         store.create()
@@ -119,6 +120,14 @@ def watches(library):
             "groups",
             sql="SUBSCRIBE SELECT category, SUM(stamp) FROM Note GROUP BY category",
         )
+        j = start(
+            "join",
+            sql="SELECT Author.team, COUNT(*), SUM(Note.amount) "
+            "FROM Note JOIN Author ON Note.author = Author.id "
+            "WHERE Note.stamp >= ? AND Author.enabled = ? GROUP BY Author.team",
+            args=[30, True],
+        )
+        assert j.initial == []
         n = start("neighbors", root=100, label="Tag")
         v = start("vectors", kind="Note", field="vec", limit=5, vector=[1, 0])
         records = {}
@@ -126,6 +135,9 @@ def watches(library):
         ranked = {}
         visible = {}
         groups = {}
+        authors = {}
+        notes = {}
+        joined = {}
         links = set()
         commits = 0
         for step in range(120):
@@ -138,6 +150,16 @@ def watches(library):
                 name = f"key {i} version {commits}"
                 row = dict(stamp=stamp, category=category, vec=vec)
                 records[i] = name, stamp, category, vec
+                # Edit both sides atomically. References can be missing or
+                # unmatched, and several authors can belong to the same team.
+                parent = join_rng.randrange(200, 206)
+                authors[parent] = dict(
+                    team=join_rng.choice(["east", "west", 'Å "team"']),
+                    enabled=join_rng.randrange(4) != 0,
+                )
+                row["author"] = join_rng.choice([None, 200, 201, 202, 203, 204, 205, 206])
+                row["amount"] = join_rng.choice([None, -3, 0, 4])
+                notes[i] = row
                 e = dict(src=100, dst=i, label="Tag")
                 before = i in edges
                 if before:
@@ -147,7 +169,8 @@ def watches(library):
                 db.begin()
                 db.stage(
                     vertices=[
-                        dict(id=i, kind="Note", name=name, props=json.dumps(row))
+                        dict(id=i, kind="Note", name=name, props=json.dumps(row)),
+                        dict(id=parent, kind="Author", props=json.dumps(authors[parent])),
                     ],
                     edges=[] if before else [e],
                     unlinks=[e] if before else [],
@@ -179,6 +202,21 @@ def watches(library):
                 totals[c]["sum"] += t
                 totals[c]["count"] += 1
             assert groups == totals
+            buckets = defaultdict(list)
+            for note in notes.values():
+                author = authors.get(note["author"])
+                if author and author["enabled"] and note["stamp"] >= 30:
+                    buckets[author["team"]].append(note["amount"])
+            fresh = {}
+            for team, amounts in buckets.items():
+                values = [v for v in amounts if v is not None]
+                fresh[team] = dict(count=len(amounts), sum=sum(values) if values else None)
+            assert j.poll(count)["delta"] == [
+                dict(key=key, before=joined.get(key), after=fresh.get(key))
+                for key in sorted(joined.keys() | fresh.keys())
+                if joined.get(key) != fresh.get(key)
+            ], step
+            joined = fresh
             delta = n.poll(count)["delta"]
             links.update(delta["added"])
             links.difference_update(delta["removed"])
@@ -194,12 +232,13 @@ def watches(library):
                 w.revision
                 == r.revision
                 == g.revision
+                == j.revision
                 == n.revision
                 == v.revision
                 == db.head()["revision"]
             )
         print(
-            f"{commits} commits in 120 pages matched 5 independent Python models, seed=7919"
+            f"{commits} commits in 120 pages matched 6 independent Python models, seeds=7919,7927"
         )
 
 

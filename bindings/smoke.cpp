@@ -47,7 +47,17 @@ static void workflows(const std::string& path, const std::string& root) {
     const std::string key = R"({"token":)";
     assert(seed.find(key) == 0);
     auto token = std::stoull(seed.substr(key.size()));
+    try {
+        s.watch(input("small_join"), "[1]");
+        assert(false);
+    } catch (const vein::error& e) { assert(e.status == VEIN_LIMIT); }
+    auto joined = s.watch(input("join"), "[1]");
+    assert(joined.find(key) == 0);
+    assert(joined.find(R"("initial":[{"key":"west","total":{"count":1,"sum":1}}])") != std::string::npos);
+    auto join_token = std::stoull(joined.substr(key.size()));
     assert(s.merge("draft") == "3");
+    assert(s.poll(join_token, 1) == input("join_page"));
+    s.unwatch(join_token);
     try {
         s.lexical_search(input("limited_text"));
         assert(false);

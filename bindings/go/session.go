@@ -165,6 +165,9 @@ func (s *Session) Hybrid(request, values []byte) ([]byte, error) {
 func (s *Session) Changes(after, count uint64) ([]byte, error) {
 	return s.read(C.VEIN_CHANGES, after, strconv.AppendUint(nil, count, 10), nil)
 }
+
+// Watch opens a session-bound watch. For mode "join", set request.sql to a
+// grouped SELECT and supply positional arguments as a JSON array.
 func (s *Session) Watch(request, args []byte) ([]byte, error) {
 	return s.read(C.VEIN_WATCH, 0, request, args)
 }

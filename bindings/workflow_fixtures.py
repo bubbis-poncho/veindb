@@ -32,6 +32,12 @@ fixtures = {
                    label="PartOf", branch="draft", text_weight=0.0),
     "values": dict(q=[1, 0], root=90),
     "ranked": dict(mode="ranked", sql="SELECT name FROM Note ORDER BY stamp DESC LIMIT 1"),
+    # Bind [1] when opening the watch. The two notes share Author 92.
+    "join": dict(mode="join", sql="SELECT Author.name, COUNT(*), SUM(Note.stamp) "
+                 "FROM Note JOIN Author ON Note.author = Author.id "
+                 "WHERE Note.stamp >= ? GROUP BY Author.name"),
+    "join_page": dict(delta=[dict(key="west", before=dict(count=1, sum=1),
+                                  after=dict(count=2, sum=3))], revision=3),
     "reject": dict(batch=dict(vertices=[vertex(102, "rival", 3, [0, 1], 92)], edges=[], unlinks=[]),
                    deleted=[], schema=None),
     "groups": [[vertex(2001, "", 3, [0, 1], 92)], [vertex(2002, "", 4, [1, 1], 92)]],
@@ -45,6 +51,7 @@ fixtures = {
 }
 
 fixtures["small_watch"] = dict(fixtures["ranked"], max_bytes=1)
+fixtures["small_join"] = dict(fixtures["join"], max_buffered_rows=1)
 fixtures["limited_text"] = dict(fixtures["lexical"], query=dict(text="blue", max_bytes=1))
 fixtures["limited"] = dict(fixtures["vector"], max_bytes=1)
 

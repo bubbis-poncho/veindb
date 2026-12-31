@@ -9,6 +9,7 @@ priv struct Live {
     neighbors: Vec<vein.NeighborWatch> = [],
     vectors: Vec<vein.VectorWatch> = [],
     groups: Vec<vein.Subscription> = [],
+    joins: Vec<vein.JoinWatch> = [],
     pending: str = "",
     oversized: bool = false,
 }
@@ -42,8 +43,19 @@ priv fn row_json(row: Option<Vec<vein.SqlValue>>) -> str {
     out
 }
 
-priv fn seed_live(mut db: vein.Database, mut w: Live, data: [u8]) -> str
-    needs { Bridge, std.sys.Fs } fails { vein.Error, kv.Error } {
+// Keep the group key at the top level, as for a single-kind subscription.
+// A null sum is distinct from a missing group, which has no total at all.
+priv fn join_total(group: vein.JoinGroup) -> str {
+    "{\"count\":${group.count},\"sum\":${std.json.encode(group.sum)}}"
+}
+
+priv fn join_endpoint(group: Option<vein.JoinGroup>) -> str {
+    let .Some(g) = group else { return "null" }
+    join_total(g)
+}
+
+priv fn seed_live(mut db: vein.Database, mut w: Live, data: [u8], bindings: [u8]) -> str
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
     let r = std.json.decode<WatchRequest>(text(data)?) catch { _ => fail vein.Error.InvalidRecord }
     let budget = vein.QueryBudget { max_buffered_rows: r.max_buffered_rows,
         max_examined: r.max_examined, max_bytes: r.max_bytes }
@@ -62,9 +74,18 @@ priv fn seed_live(mut db: vein.Database, mut w: Live, data: [u8]) -> str
         out.push(std.json.encode(v.hits().to_vec()))
         w.vectors.push(move v)
     } else {
-        let args = if Bridge.size(1) == 0 { [] } else { parameters(incoming(1))? }
+        let args = if bindings.is_empty() { [] } else { parameters(bindings)? }
         out.push("[")
-        if r.mode == "groups" {
+        if r.mode == "join" {
+            let joined = db.watch_join(vein.Select.prepare(r.sql)?.bind(args)?, budget)?
+            let groups = joined.groups()
+            for i in 0..groups.len() {
+                if i > 0 { out.push(",") }
+                out.push("{\"key\":${cell_json(groups[i].key)},\"total\":${join_total(groups[i])}}")
+                if out.len() > 134217728 { fail vein.Error.TooLarge }
+            }
+            w.joins.push(move joined)
+        } else if r.mode == "groups" {
             let g = db.subscribe_budget(r.sql, args, budget)?
             let keys = g.keys().to_vec()
             keys.sort()
@@ -118,7 +139,17 @@ priv fn live_page(mut db: vein.Database, mut w: Live, count: u64) -> str
     }
     let out = "{\"delta\":["
     let revision: u64 = 0
-    if !w.ranked.is_empty() {
+    if !w.joins.is_empty() {
+        let delta = db.poll_join(mut w.joins[0], count)?
+        revision = w.joins[0].revision()
+        for i in 0..delta.len() {
+            if i > 0 { out.push(",") }
+            let d: view vein.JoinDifference = delta[i]
+            out.push("{\"key\":${cell_json(d.key)},\"before\":${join_endpoint(d.before)},\"after\":${join_endpoint(d.after)}}")
+            // live_call rejects an oversized page and requires a fresh seed.
+            if out.len() > 134217728 { break }
+        }
+    } else if !w.ranked.is_empty() {
         let delta = db.poll_ranked(mut w.ranked[0], count)?
         revision = w.ranked[0].revision()
         for i in 0..delta.len() {
@@ -145,7 +176,7 @@ priv fn live_call(mut db: vein.Database, mut state: WriterState, op: u64, token:
     if op == 30 {
         if state.watches.len() >= 64 { fail vein.Error.TooLarge }
         let live = Live { token: std.sync.next_unique_id() }
-        let answer = seed_live(mut db, mut live, data)?
+        let answer = seed_live(mut db, mut live, data, incoming(1))?
         if Bridge.reply(answer.len().to_i64(), answer) == 1 { state.watches.push(move live) }
         return 0
     }

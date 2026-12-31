@@ -62,7 +62,17 @@ int main(int argc, char **argv) {
     const char *seed = request(h, VEIN_WATCH, 0, a, "[]");
     uint64_t token;
     assert(strstr(seed, "original") && sscanf(seed, "{\"token\":%" SCNu64, &token) == 1);
+    fixture("small_join", a, sizeof a);
+    assert(vein_v2_call(h, VEIN_WATCH, 0, INPUT(a), INPUT("[1]"), NULL, 0) == VEIN_LIMIT);
+    fixture("join", a, sizeof a);
+    seed = request(h, VEIN_WATCH, 0, a, "[1]");
+    uint64_t joined;
+    assert(sscanf(seed, "{\"token\":%" SCNu64, &joined) == 1 && joined != token);
+    assert(strstr(seed, "\"initial\":[{\"key\":\"west\",\"total\":{\"count\":1,\"sum\":1}}]"));
     assert(!strcmp(request(h, VEIN_MERGE, 0, "draft", ""), "3"));
+    fixture("join_page", a, sizeof a);
+    assert(!strcmp(request(h, VEIN_POLL, joined, "1", ""), a));
+    assert(!strcmp(request(h, VEIN_UNWATCH, joined, "", ""), "true"));
     fixture("limited_text", a, sizeof a);
     assert(vein_v2_call(h, VEIN_LEXICAL_SEARCH, 0, INPUT(a), NULL, 0, NULL, 0) == VEIN_LIMIT);
     fixture("lexical", a, sizeof a);
