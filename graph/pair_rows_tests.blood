@@ -1,0 +1,82 @@
+namespace vein
+
+test "middle ID rows match ordered DFS for every direction, identity and kind check" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pair-rows")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..6 {
+            batch.vertices.push(Vertex { id: i, kind: if i == 5 { "Other" } else { "P" } })
+            for j in 0..6 {
+                if i == j || i == 0 || j == 1 || (i * 3 + j) % 4 == 2 {
+                    batch.edges.push(Edge { src: i, dst: j, label: "L" })
+                }
+                if i == j || j % 2 == 0 { batch.edges.push(Edge { src: i, dst: j, label: "K" }) }
+            }
+        }
+        db.commit(batch)?
+        let budget = QueryBudget {}
+        for first in ["-[:L]->","<-[:L]-"] {
+            for second in ["-[:L]->","<-[:L]-","-[:K]->","<-[:K]-"] {
+                let pattern = "MATCH route = (src:P)${first}(mid:P)${second}(dst:P)"
+                for b in [0u64,1,5,6] {
+                    let query = "$pattern WHERE dst.id = $b AND src.id = 0 RETURN mid.id AS shared"
+                    let rows = db.read(query, [], budget)?
+                    let scan = db.pattern_until(Pattern.prepare(query)?, budget, { _ => false })?
+                    assert rows.observation.operator == .PairRows && rows.observation.fallback == .None
+                    assert rows.observation.examined == rows.stats.examined
+                    assert rows.observation.distinct_keys == rows.rows.len()
+                    assert rows.observation.witnesses == rows.rows.len()
+                    assert rows.observation.peak_bytes >= 32 * rows.rows.len()
+                    assert rows.columns == ["shared"] && rows.columns == scan.columns && rows.rows == scan.rows
+                    assert scan.observation.fallback == .Cancellation
+                    assert rows.stats.matched == scan.stats.matched && rows.stats.returned == scan.stats.returned
+                }
+            }
+        }
+    }
+}
+
+test "middle ID rows preserve narrow successful budgets and report general plans" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pair-budget")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let base = "MATCH (a:P)-[:L]->(x:H)<-[:L]-(b:P) WHERE a.id = 1 AND b.id = 2"
+        let p = Pattern.prepare("$base RETURN x.id")?
+        let batch = Batch { vertices: [Vertex { id: 1, kind: "P" }, Vertex { id: 2, kind: "P" }] }
+        // The entire high-degree second arm sorts before the first match.
+        for i in 0..900 {
+            let id = i+10
+            batch.vertices.push(Vertex { id, kind: "H" })
+            batch.edges.push(Edge { src: 2, dst: id, label: "L" })
+            if i >= 830 { batch.edges.push(Edge { src: 1, dst: id, label: "L" }) }
+        }
+        db.commit(batch)?
+        let budget = QueryBudget { max_buffered_rows: 70, max_examined: 282, max_bytes: 8192 }
+        let scan = db.pattern_until(p,budget,{ _ => false })?
+        let res = db.pattern(p,budget)?
+        assert res.observation.operator == .PairRows
+        assert res.rows == scan.rows && res.rows.len() == 70 && res.rows[0][0] == .UInt(840)
+        assert res.observation.peak_bytes <= budget.max_bytes
+        // Every key examined by DFS fits, including rejected edge reuse.
+        let small = budget
+        small.max_examined = scan.stats.examined
+        let fallback = db.pattern(p,small)?
+        assert fallback.observation.operator == .General && fallback.observation.fallback == .Budget
+        assert fallback.rows == scan.rows && fallback.stats.examined == scan.stats.examined
+        small.max_examined -= 1
+        assert (try db.pattern(p,small)).is_err()
+        let limited = db.read("$base RETURN x.id LIMIT 1", [], budget)?
+        assert limited.observation.fallback == .Ordering && limited.rows == [[.UInt(840)]]
+        let ordered = db.read("$base RETURN x.id AS shared ORDER BY shared DESC", [], budget)?
+        assert ordered.observation.fallback == .Ordering && ordered.rows[0][0] == .UInt(909)
+        let extra = db.read("$base AND x.id = 840 RETURN x.id", [], budget)?
+        assert extra.observation.fallback == .Shape && extra.rows == [[.UInt(840)]]
+        let other = db.read("$base RETURN b.id", [], budget)?
+        assert other.observation.fallback == .Shape && other.rows.len() == 70
+    }
+}

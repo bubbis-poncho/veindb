@@ -6,11 +6,18 @@ namespace vein
 priv struct PairShape { a: u64, b: u64, left: Direction, right: Direction }
 
 priv fn pair_shape(plan: MatchPlan) -> Option<PairShape> {
-    if !plan.fields.is_empty() || plan.segments.len() != 2 ||
-        plan.root.predicates.len() != 1 || plan.filters.len() != 1 { return .None }
+    if !plan.fields.is_empty() { return .None }
+    bound_endpoints(plan, 2)
+}
+
+// Both row operators bind one primary ID on either side. Check every
+// predicate and every segment, including typed patterns built without SQL.
+priv fn bound_endpoints(plan: MatchPlan, hops: u64) -> Option<PairShape> {
+    if plan.segments.len() != hops || plan.root.predicates.len() != 1 ||
+        plan.filters.len() != 1 { return .None }
     let .Some(a) = primary_filter(plan.root) else { return .None }
     let end = plan.filters[0]
-    if end.field.owner != .End || end.field.segment != 1 ||
+    if end.field.owner != .End || end.field.segment != hops-1 ||
         end.field.key != "id" || end.predicate.op != .Eq { return .None }
     let b: u64 = 0
     if end.predicate.value is .UInt(n) { b = n }
@@ -19,11 +26,23 @@ priv fn pair_shape(plan: MatchPlan) -> Option<PairShape> {
         b = n.to_u64()
     } else { return .None }
     .Some(PairShape { a, b, left: plan.segments[0].direction,
-        right: if plan.segments[1].direction == .In { .Out } else { .In } })
+        right: if plan.segments[hops-1].direction == .In { .Out } else { .In } })
 }
 
 // Equal endpoint IDs alone do not rule out reciprocal edges or two labels.
 priv fn pair_reuses(plan: MatchPlan, pair: PairShape, hub: u64) -> bool {
     pair.a == pair.b && plan.segments[0].label == plan.segments[1].label &&
         (pair.left == pair.right || pair.a == hub)
+}
+
+
+// Only plain ID rows. Edge aliases imply payload hydration on the general path.
+priv fn middle_shape(plan: MatchPlan, hops: u64) -> Option<PairShape> {
+    if plan.fields.len() != 1 { return .None }
+    let field = plan.fields[0]
+    if field.owner != .End || field.segment != hops/2 - 1 || field.key != "id" { return .None }
+    for arm in plan.segments {
+        if arm.min_hops != 1 || arm.max_hops != 1 || !arm.edge_alias.is_empty() { return .None }
+    }
+    bound_endpoints(plan, hops)
 }

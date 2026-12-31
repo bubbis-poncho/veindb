@@ -85,12 +85,36 @@ priv fn pair_probe(mut db: Database, plan: MatchPlan, pair: PairShape, hub: u64,
 priv fn pair_common(mut db: Database, plan: MatchPlan, pair: PairShape, budget: QueryBudget,
     mut stats: QueryStats, onmatch: (u64, bool) -> bool)
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    let meter = PairMeter {}
+    pair_stream(mut db, plan, pair, budget, mut stats, mut meter, onmatch)?
+}
+
+// Record page overlap with already emitted rows. Scalar consumers have
+// their own state budgets and leave this meter disabled.
+@derive(Copy)
+priv struct PairMeter {
+    rows: bool = false,
+    right: u64 = std.u64.MAX,
+    page_bytes: u64 = 0,
+    peak: u64 = 0,
+}
+
+priv fn PairMeter.page(mut m: PairMeter, slots: u64, stats: QueryStats) {
+    if !m.rows { return }
+    m.peak = std.num.max(m.peak, std.num.max(m.page_bytes, slots*8) + stats.matched*32)
+    m.page_bytes = slots*8
+}
+
+priv fn pair_stream(mut db: Database, plan: MatchPlan, pair: PairShape, budget: QueryBudget,
+    mut stats: QueryStats, mut meter: PairMeter, onmatch: (u64, bool) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
     if budget.max_buffered_rows == 0 || budget.max_bytes < 8 { fail Error.TooLarge }
     if pair.left == pair.right && pair_reuses(plan, pair, pair.a) { return }
     let slots = std.num.min(budget.max_buffered_rows, budget.max_bytes / 8)
     let cap = if slots == 1 { 1 } else { std.num.min(65, slots / 2) }
     let a = pair_cursor(plan.segments[0].label, pair.left, pair.a)?
     pair_page(db.raw, mut a, cap, budget, mut stats)?
+    meter.page(a.ids.len(), stats)
     // One slot is sufficient for a point lookup join. A tiny first arm
     // also avoids opening a second range scan on a busy store.
     if slots == 1 || (a.done && a.ids.len() <= 8) {
@@ -98,10 +122,13 @@ priv fn pair_common(mut db: Database, plan: MatchPlan, pair: PairShape, budget: 
             for id in a.ids { pair_probe(mut db, plan, pair, id, true, budget, mut stats, onmatch)? }
             if a.done { return }
             pair_page(db.raw, mut a, cap, budget, mut stats)?
+            meter.page(a.ids.len(), stats)
         }
     }
     let b = pair_cursor(plan.segments[1].label, pair.right, pair.b)?
     pair_page(db.raw, mut b, cap, budget, mut stats)?
+    meter.right -= b.ids.len()
+    meter.page(a.ids.len()+b.ids.len(), stats)
     // Merge the already-paid prefixes. If only one arm fits the sample,
     // probe the long tail by ID. Otherwise continue the same merge in pages.
     let probe_tail = a.done != b.done
@@ -131,10 +158,27 @@ priv fn pair_common(mut db: Database, plan: MatchPlan, pair: PairShape, budget: 
         }
         if a.at == a.ids.len() {
             pair_page(db.raw, mut a, refill, budget, mut stats)?
+            meter.page(a.ids.len()+b.ids.len(), stats)
             if a.ids.is_empty() { return }
         }
         if b.at == b.ids.len() {
+            // The right prefix can be arbitrarily long even when DFS
+            // would need very few left keys. Finish by probing the still
+            // unconsumed left IDs before spending the reserved work.
+            if meter.right < refill {
+                loop {
+                    while a.at < a.ids.len() {
+                        pair_probe(mut db, plan, pair, a.ids[a.at], true, budget, mut stats, onmatch)?
+                        a.at += 1
+                    }
+                    if a.done { return }
+                    pair_page(db.raw, mut a, refill, budget, mut stats)?
+                    meter.page(a.ids.len()+b.ids.len(), stats)
+                }
+            }
             pair_page(db.raw, mut b, refill, budget, mut stats)?
+            meter.right -= b.ids.len()
+            meter.page(a.ids.len()+b.ids.len(), stats)
             if b.ids.is_empty() { return }
         }
     }
