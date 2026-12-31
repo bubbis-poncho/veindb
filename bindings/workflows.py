@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 from vein import Error, Store
-from workflow_fixtures import fixtures as f, vertex
+from workflow_fixtures import fixtures as f, queries, vertex
 
 
 @contextmanager
@@ -257,7 +257,13 @@ def exercise(store, other):
         assert groups.initial[0]["total"]["sum"] == 1
         assert vectors.initial[0]["id"] == 101
         assert db.lexical_search(**f["lexical"]) == []
+        assert db.query(queries["shared"], [92, 91]) == {"columns": ["topic"], "rows": []}
+        previous = db.query(queries["grouped"], [1])
+        assert previous == {"columns": ["category", "n"], "rows": [["city", 1]]}
         assert db.merge("draft") == 3
+        assert db.query(queries["shared"], [92, 91]) == f["shared_rows"]
+        assert db.query(queries["grouped"], [1]) == f["grouped_rows"]
+        assert db.query(queries["grouped"] + " AS OF REVISION ?", [1, 2]) == previous
         for watch, name in [(counts, "count_page"), (trails, "trail_page")]:
             assert watch.poll(1) == f[name]
             assert watch.poll(1) == f[name]

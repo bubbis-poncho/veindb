@@ -70,6 +70,9 @@ fn workflows(path: &str, root: &std::path::Path) -> Result<(), Error> {
     assert!(counts.contains(r#""initial":1}"#));
     assert!(trails.contains(r#""initial":0}"#));
     assert_eq!(s.merge("draft")?, "3");
+    let sql = |name| std::fs::read_to_string(root.join(format!("{name}.sql"))).unwrap();
+    assert_eq!(s.query(&sql("shared"), "[92,91]")?, input("shared_rows"));
+    assert_eq!(s.query(&sql("grouped"), "[1]")?, input("grouped_rows"));
     assert_eq!(s.poll(watch_token(&counts), 1)?, input("count_page"));
     assert_eq!(s.poll(watch_token(&trails), 1)?, input("trail_page"));
     s.unwatch(watch_token(&counts))?;

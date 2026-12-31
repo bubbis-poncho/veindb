@@ -8,8 +8,8 @@
 #include <iterator>
 
 static void workflows(const std::string& path, const std::string& root) {
-    auto input = [&](const std::string& name) {
-        std::ifstream in(root + "/" + name + ".json");
+    auto input = [&](const std::string& name, const std::string& suffix = ".json") {
+        std::ifstream in(root + "/" + name + suffix);
         assert(in);
         return std::string(std::istreambuf_iterator<char>(in), {});
     };
@@ -62,6 +62,8 @@ static void workflows(const std::string& path, const std::string& root) {
     auto count_token = std::stoull(counts.substr(key.size()));
     auto trail_token = std::stoull(trails.substr(key.size()));
     assert(s.merge("draft") == "3");
+    assert(s.query(input("shared", ".sql"), "[92,91]") == input("shared_rows"));
+    assert(s.query(input("grouped", ".sql"), "[1]") == input("grouped_rows"));
     assert(s.poll(count_token, 1) == input("count_page"));
     assert(s.poll(trail_token, 1) == input("trail_page"));
     s.unwatch(count_token);
