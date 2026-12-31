@@ -1,0 +1,56 @@
+namespace lexical
+
+@derive(std.Eq, Copy, std.Json)
+pub enum Analyzer { Legacy, Unicode }
+
+@derive(std.Eq, Copy, std.Json)
+pub enum Mode { Any, All }
+
+@derive(std.Eq, Copy)
+pub enum Error { Invalid, TooLarge }
+
+@derive(std.Json)
+pub struct Field { pub name: str, pub weight: f64 = 1.0 }
+
+@derive(std.Json)
+pub struct Value { pub name: str, pub text: str }
+
+@derive(std.Json)
+pub struct Document { pub id: u64, pub values: Vec<Value> }
+
+@derive(std.Json)
+pub struct Query {
+    pub text: str = "",
+    pub mode: Mode = .Any,
+    pub exclude: str = "",
+    pub phrases: Vec<str> = [],
+    pub ids: Option<Vec<u64>> = .None,
+    pub limit: u64 = 10,
+    pub snippet_bytes: u64 = 0,
+    pub max_postings: u64 = 10000000,
+    pub max_candidates: u64 = 1000000,
+    pub max_bytes: u64 = 67108864,
+}
+
+@derive(std.Json, std.Eq, Copy)
+pub struct Span { pub start: u64, pub end: u64 }
+
+@derive(std.Json)
+pub struct Snippet {
+    pub field: str,
+    pub text: str,
+    pub start: u64,
+    pub matches: Vec<Span>,
+}
+
+@derive(std.Json)
+pub struct Hit { pub id: u64, pub score: f64, pub snippets: Vec<Snippet> = [] }
+
+@derive(std.Json)
+pub struct Options {
+    pub fields: Vec<Field>,
+    pub analyzer: Analyzer = .Legacy,
+    pub positions: bool = false,
+    pub max_bytes: u64 = 268435456,
+    pub max_docs: u64 = 1000000,
+}

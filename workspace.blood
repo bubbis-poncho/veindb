@@ -1,6 +1,8 @@
 Workspace {
     members: [
         "graph",
+        "lexical",
+        "vein_text",
         "pilot",
         "cabi",
         "profiles",

@@ -1,0 +1,11 @@
+namespace vein_text
+
+@derive(std.Json)
+pub struct Config {
+    pub kind: str,
+    pub options: lexical.Options,
+    pub max_examined: u64 = 1000000,
+}
+
+@derive(std.Json)
+pub struct Request { pub config: Config, pub query: lexical.Query }

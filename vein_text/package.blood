@@ -1,0 +1,11 @@
+Package {
+    name: "vein_text"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "vein", caps: [.Fs] }
+        Dep { name: "lexical" }
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
+    ]
+}
