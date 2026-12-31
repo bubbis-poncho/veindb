@@ -1,5 +1,30 @@
 namespace vein
 
+// Enumerate ordered pairs of fixture edges directly. This checks both
+// graph executors without using a plan, an index or the query predicates.
+priv fn pair_fixture_count(batch: Batch, first: str, second: str, b: u64) -> u64 {
+    let count: u64 = 0
+    for target in batch.vertices {
+        if target.id != b || target.kind != "P" { continue }
+        for left in batch.edges {
+            if left.label != "L" { continue }
+            let start = if first.starts_with("<") { left.dst } else { left.src }
+            if start != 0 { continue }
+            let mid = if first.starts_with("<") { left.src } else { left.dst }
+            for hub in batch.vertices {
+                if hub.id != mid || hub.kind != "P" { continue }
+                for right in batch.edges {
+                    if right == left || right.label != (if second.contains(":K") { "K" } else { "L" }) { continue }
+                    let from = if second.starts_with("<") { right.dst } else { right.src }
+                    let to = if second.starts_with("<") { right.src } else { right.dst }
+                    if from == mid && to == b { count += 1 }
+                }
+            }
+        }
+    }
+    count
+}
+
 test "endpoint count agrees with both row enumeration and scan for all directions and edge identities" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("pair-shapes")?
@@ -28,6 +53,7 @@ test "endpoint count agrees with both row enumeration and scan for all direction
                     let direct = db.read(query, [], budget)?
                     let scan = db.pattern_until(Pattern.prepare(query)?, budget, { _ => false })?
                     assert direct.stats.plan == .Primary && scan.stats.plan == .Scan
+                    assert direct.stats.matched == pair_fixture_count(batch, first, second, b)
                     assert direct.stats.matched == rows.rows.len() && direct.stats.returned == 1
                     assert direct.columns == ["total"] && direct.rows == scan.rows
                     assert direct.rows[0][0] == .UInt(rows.rows.len())
@@ -49,6 +75,8 @@ test "pair cursors merge multiple pages, probe either tail and stop at sparse ma
         let batch = Batch { vertices: [
             Vertex { id: 0, kind: "P" }, Vertex { id: std.u64.MAX, kind: "P" },
             Vertex { id: 1, kind: "P" }, Vertex { id: 2, kind: "P" },
+            Vertex { id: 3, kind: "P" }, Vertex { id: std.u64.MAX - 1, kind: "P" },
+            Vertex { id: std.u64.MAX - 2, kind: "P" },
         ] }
         for i in 0..195 {
             let id = (i + 1) * 1000000007
@@ -61,9 +89,22 @@ test "pair cursors merge multiple pages, probe either tail and stop at sparse ma
         for id in [0u64,1,2,std.u64.MAX] {
             batch.edges.push(Edge { src: id, label: "L", dst: std.u64.MAX })
         }
+        for id in [std.u64.MAX - 2, std.u64.MAX - 1, std.u64.MAX] {
+            batch.edges.push(Edge { src: 3, label: "L", dst: id })
+        }
         db.commit(batch)?
         let q = r#"MATCH (a:P)-[:L]->(h:P)<-[:L]-(b:P) WHERE a.id = $a AND b.id = $b RETURN COUNT(*)"#
         let prepared = Pattern.prepare(q)?
+        // Three candidates beyond the sampled page, two misses and one hit.
+        let skew = prepared.bind([.UInt(0), .UInt(3)])?
+        let reverse = prepared.bind([.UInt(3), .UInt(0)])?
+        let wide = db.pattern(skew, QueryBudget { max_examined: 74 })?
+        let tiny = db.pattern(reverse, QueryBudget { max_examined: 9 })?
+        assert wide.rows[0][0] == .UInt(1) && wide.rows == tiny.rows
+        assert wide.stats.examined == 2 + 65 + 3 + 3 + 1
+        assert tiny.stats.examined == 2 + 3 + 3 + 1
+        let projection = db.dynamic_project("L", .Out)?
+        assert db.pattern_projected(skew, projection, QueryBudget {})?.rows == wide.rows
         for a in [0u64,1,2,std.u64.MAX] {
             for b in [0u64,1,2,std.u64.MAX] {
                 let p = prepared.bind([.UInt(a), .UInt(b)])?
@@ -122,5 +163,59 @@ test "pair work accounts for probes including misses, kinds, rejection and cance
             let fallback = db.read("$prefix$extra RETURN COUNT(*)", [], QueryBudget {})?
             assert fallback.stats.plan == .Scan
         }
+    }
+}
+
+test "projected count requires owner and revision and reads only compatible clean rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pair-projection")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let foreign = Database.create(tmp.join("foreign")?)?
+        defer foreign.close_quiet()
+        let batch = Batch {}
+        for i in 0..6 { batch.vertices.push(Vertex { id: i, kind: "P" }) }
+        for i in 2..6 {
+            batch.edges.push(Edge { src: 0, dst: i, label: "L" })
+            if i <= 3 { batch.edges.push(Edge { src: 1, dst: i, label: "L" }) }
+        }
+        db.commit(batch)?
+        foreign.commit(batch)?
+        let q = Pattern.prepare("MATCH (a:P)-[:L]->(m:P)<-[:L]-(b:P) WHERE a.id = 0 AND b.id = 1 RETURN COUNT(*)")?
+        let r = Pattern.prepare("MATCH (a:P)<-[:L]-(m:P)-[:L]->(b:P) WHERE a.id = 2 AND b.id = 3 RETURN COUNT(*)")?
+        let out = db.dynamic_project("L", .Out)?
+        let back = db.dynamic_project("L", .In)?
+        let other = db.dynamic_project("K", .Out)?
+        let tight = QueryBudget { max_buffered_rows: 1, max_bytes: 32, max_examined: 8 }
+        let csr = db.pattern_projected(q, out, tight)?
+        assert csr.stats == QueryStats { plan: .Primary, matched: 2, examined: 8, returned: 1 }
+        assert db.pattern_projected(r, back, tight)?.rows == csr.rows
+        let short = try {
+            let _ = db.pattern_projected(q, out, QueryBudget { max_examined: 7 })?
+            false
+        } catch { Error.TooLarge => true, e => fail e }
+        assert short
+        let direct = db.pattern(q, QueryBudget {})?
+        assert direct.stats.examined == 12 && direct.rows == csr.rows
+        assert db.pattern_projected(q, back, QueryBudget {})?.stats == direct.stats
+        assert db.pattern_projected(q, other, QueryBudget {})?.stats == direct.stats
+        let wrong = try {
+            let _ = foreign.pattern_projected(q, out, tight)?
+            false
+        } catch { Error.Conflict => true, e => fail e }
+        assert wrong
+        db.commit(Batch { vertices: [Vertex { id: 2, kind: "Other" }] })?
+        let stale = try {
+            let _ = db.pattern_projected(q, out, tight)?
+            false
+        } catch { Error.Conflict => true, e => fail e }
+        assert stale
+        db.refresh_projection(mut out)?
+        assert db.pattern_projected(q, out, tight)?.rows[0][0] == .UInt(1)
+        db.commit(Batch { unlinks: [Edge { src: 1, dst: 3, label: "L" }] })?
+        db.refresh_projection(mut out)?
+        let updated = db.pattern_projected(q, out, QueryBudget {})?
+        assert updated.rows[0][0] == .UInt(0) && updated.stats == db.pattern(q, QueryBudget {})?.stats
     }
 }

@@ -44,8 +44,11 @@ For the typed API, `Pattern` describes the first segment. Append a `PatternSegme
 ## Counting two-hop trails
 
 For two fixed one-hop segments, [RETURN COUNT(*)](TRAIL_COUNTS.md)
-computes an unsigned total without building trail rows. Its budgets
-measure source scans and summary state. Use `watch_trails` for updates.
+computes an unsigned total without building trail rows. With only two
+[bound outer IDs](PAIR.md), `pattern` and `read` intersect the two
+neighborhoods directly. Use `pattern_projected` to reuse a compatible
+projection. Other count shapes and `pattern_until` charge source scans
+and summary state. Use `watch_trails` for updates.
 
 ## Budgets
 

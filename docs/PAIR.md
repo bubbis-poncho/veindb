@@ -1,0 +1,83 @@
+# Counting trails between two known vertices
+
+To count the technologies that two projects share, bind both project IDs
+and ask for one [two-hop count](TRAIL_COUNTS.md).
+
+```blood
+let query = vein.Pattern.prepare(r#"MATCH (a:Project)-[:Uses]->(t:Tech)<-[:Uses]-(b:Project) WHERE a.id = $a AND b.id = $b RETURN COUNT(*) AS shared"#)?
+let bound = query.bind([.UInt(7), .UInt(19)])?
+let result = db.pattern(bound, vein.QueryBudget {})?
+```
+
+`Database.pattern` and `Database.read` choose a primary plan when the only
+two predicates are equalities binding the two outer IDs to unsigned or
+nonnegative signed integers. Both segments must each cover exactly one hop.
+The two labels can differ and either segment can run in either direction.
+Aliasing the paths, edges or result leaves the plan unchanged.
+
+The result is one unsigned integer. Absent endpoints, an endpoint of the
+wrong kind and an empty intersection all produce zero. Each common middle
+ID contributes one if its vertex has the requested kind and the two edges
+have distinct stored identities. With equal outer IDs and the same label,
+traversing a relationship out and back contributes zero. Going around a
+two-edge cycle is valid. Following a single self-loop twice is forbidden.
+
+Additional predicates, including filters on the middle vertex or either edge,
+use the general count scan. Row queries keep the ordinary trail matcher.
+`Database.pattern_until` always uses the scan for a count so callbacks retain
+per-input cancellation and progress. For counts that track changes as they
+commit, see [watch_trails](TRAIL_COUNTS.md#following-commits).
+
+## Reusing an existing projection
+
+When queries repeatedly count through the same relation, keep a
+`DynamicProjection` for the direction from **each outer vertex toward
+the middle**. Both `Uses` arms in the example are outgoing from the projects.
+
+```blood
+let uses = db.dynamic_project("Uses", .Out)?
+let answer = db.pattern_projected(bound, uses, vein.QueryBudget {})?
+// After another commit, refresh before querying again.
+db.refresh_projection(mut uses)?
+let current = db.pattern_projected(bound, uses, vein.QueryBudget {})?
+```
+
+The projection must belong to this open database and match its current
+revision. Otherwise the call fails with `Error.Conflict`. A compatible
+projection with a clean baseline lets the query merge two rows of the
+compressed sparse row index directly. Vertex kinds still come from the
+current store. A direction or label mismatch, a pending overlay or a
+different query shape selects ordinary `pattern` execution. This API never
+builds or refreshes a projection implicitly.
+
+## Work and memory limits
+
+The primary plan reports the following `QueryStats` values.
+
+- `examined` charges one unit against `max_examined` per vertex lookup,
+  adjacency entry read, point probe or projected target read. Misses,
+  mismatched kinds and sampled entries count. The revision check is
+  metadata outside that graph work count.
+- `matched` is the exact number of qualifying trails. `returned` is one.
+- `plan` is `Primary` for both direct and compatible projected counts.
+  The general scalar scan reports `Scan`.
+
+A scalar result needs at least one buffered row and 32 bytes. While
+processing direct adjacency the executor keeps up to 65 IDs per arm,
+limited in total by `max_buffered_rows` and `max_bytes / 8`. One slot
+suffices by probing the second arm after each first-arm ID. Each page is
+released before constructing the result. The logical payload excludes
+allocator slack, cursor keys, one decoded vertex and a caller-owned
+projection. Insufficient work or payload allowance returns `Error.TooLarge`
+without a partial count.
+
+A tiny first list uses point probes. For longer lists the executor merges
+two sorted prefixes. When only one arm fits the sample, it probes any
+remaining IDs from that short arm directly in the long arm. When both fill
+their pages it resumes the ordered merge, releasing consumed pages. Narrow
+page budgets and skew can change how much work a particular pair takes.
+
+[Tests](../graph/pair_tests.blood) compare each direction with direct
+enumeration of stored edge pairs, a row query and the general scalar scan.
+They cover loops, sparse IDs up to the maximum unsigned 64-bit value,
+skewed degrees, tight limits and projection freshness.
