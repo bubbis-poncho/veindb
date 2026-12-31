@@ -38,7 +38,7 @@ priv fn cert_budget(q: SearchQuery, nodes: u64, budget: QueryBudget) -> u64 fail
 }
 
 // The heap contains rank slots. Its root is the worst retained candidate.
-// A full heap only changes the root's key and repairs its position.
+// On replacement, recycle the old root slot after removing its key.
 priv fn cert_offer(mut heap: WatchHeap, mut ranks: Vec<CosineRank>, limit: u64, move key: CosineRank) {
     if ranks.len() < limit {
         let slot = ranks.len()
@@ -47,8 +47,9 @@ priv fn cert_offer(mut heap: WatchHeap, mut ranks: Vec<CosineRank>, limit: u64, 
     } else {
         let slot = heap.ids[0]
         if !cert_better(key,ranks[slot]) { return }
+        watch_heap_erase(mut heap,slot,{ a,b => cert_better(ranks[b],ranks[a]) })
         ranks[slot] = move key
-        heap.repair(0,{ a,b => cert_better(ranks[b],ranks[a]) })
+        watch_heap_insert(mut heap,slot,{ a,b => cert_better(ranks[b],ranks[a]) })
     }
 }
 
