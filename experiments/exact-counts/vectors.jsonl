@@ -1,0 +1,10 @@
+{"seed": 200003, "shape": "uniform", "n": 4096, "dimensions": 384, "k": 5, "queries": 16, "mean_modeled_fetches": 43.375, "modeled_fetches": [54, 51, 40, 47, 31, 39, 36, 44, 43, 50, 51, 39, 51, 30, 50, 38]}
+{"seed": 200003, "shape": "near", "n": 4096, "dimensions": 384, "k": 5, "queries": 16, "mean_modeled_fetches": 40.75, "modeled_fetches": [40, 47, 41, 41, 40, 37, 40, 38, 38, 43, 36, 42, 39, 47, 38, 45]}
+{"seed": 200003, "shape": "skew", "n": 4096, "dimensions": 384, "k": 5, "queries": 16, "mean_modeled_fetches": 50.0625, "modeled_fetches": [51, 46, 41, 57, 46, 53, 55, 47, 47, 47, 48, 49, 54, 52, 58, 50]}
+{"seed": 200003, "shape": "overlap", "n": 4096, "dimensions": 384, "k": 5, "queries": 16, "mean_modeled_fetches": 35.625, "modeled_fetches": [37, 31, 39, 34, 36, 33, 30, 33, 37, 45, 36, 45, 39, 28, 33, 34]}
+{"seed": 200003, "shape": "identical", "n": 4096, "dimensions": 384, "k": 5, "queries": 16, "mean_modeled_fetches": 4096, "modeled_fetches": [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]}
+{"seed": 400009, "shape": "uniform", "n": 4096, "dimensions": 384, "k": 5, "queries": 16, "mean_modeled_fetches": 42.375, "modeled_fetches": [58, 44, 48, 48, 43, 31, 44, 39, 41, 43, 38, 39, 48, 47, 35, 32]}
+{"seed": 400009, "shape": "near", "n": 4096, "dimensions": 384, "k": 5, "queries": 16, "mean_modeled_fetches": 38.0625, "modeled_fetches": [36, 31, 38, 37, 42, 39, 37, 34, 37, 43, 34, 40, 43, 40, 35, 43]}
+{"seed": 400009, "shape": "skew", "n": 4096, "dimensions": 384, "k": 5, "queries": 16, "mean_modeled_fetches": 47.375, "modeled_fetches": [50, 41, 48, 54, 41, 44, 41, 45, 53, 34, 47, 57, 61, 46, 49, 47]}
+{"seed": 400009, "shape": "overlap", "n": 4096, "dimensions": 384, "k": 5, "queries": 16, "mean_modeled_fetches": 35.5, "modeled_fetches": [39, 32, 32, 31, 45, 33, 39, 35, 37, 33, 38, 36, 33, 37, 39, 29]}
+{"seed": 400009, "shape": "identical", "n": 4096, "dimensions": 384, "k": 5, "queries": 16, "mean_modeled_fetches": 4096, "modeled_fetches": [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]}

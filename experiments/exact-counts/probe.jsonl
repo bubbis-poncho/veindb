@@ -1,0 +1,15 @@
+{"revision": "6889aa7ab23d192cece822a75bf6a47de1c05fcf", "toolchain": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)", "library_sha256": "f331f9a1d427074eb4e07e175557d43f7f8c56ac6c22bcfa619940a729ff474c", "kernel": "6.8.0-155-generic", "python": "3.15.2", "cpu": "AMD Ryzen 7 7800X3D 8-Core Processor", "load": [2.9384765625, 2.7958984375, 1.55810546875]}
+{"test": "count", "shape": "single key", "a": 100, "b": 100, "sql": 10000, "grouped_then_python": 10000, "distinct_non_null": [1, 1]}
+{"test": "count", "shape": "single key", "a": 101, "b": 101, "sql": "TooLarge", "grouped_then_python": 10201, "distinct_non_null": [1, 1]}
+{"test": "count", "shape": "single key", "a": 1000, "b": 1000, "sql": "TooLarge", "grouped_then_python": 1000000, "distinct_non_null": [1, 1]}
+{"test": "count", "shape": "single key", "a": 10000, "b": 10000, "sql": "TooLarge", "grouped_then_python": 100000000, "distinct_non_null": [1, 1]}
+{"test": "count", "shape": "unique", "a": 1000, "b": 1000, "sql": 1000, "grouped_then_python": 1000, "distinct_non_null": [1000, 1000]}
+{"test": "count", "shape": "no matches", "a": 3, "b": 3, "sql": 0, "grouped_then_python": 0, "distinct_non_null": [2, 2]}
+{"test": "count", "shape": "mixed", "a": 7, "b": 7, "sql": 8, "grouped_then_python": 8, "distinct_non_null": [5, 4]}
+{"test": "randomized count", "passed": 40}
+{"test": "graph", "people": 1, "orgs": 1, "filtered": false, "edges": 1, "full_rows": 0, "arm_counts_python": 0}
+{"test": "graph", "people": 10, "orgs": 2, "filtered": true, "edges": 15, "full_rows": 54, "arm_counts_python": 54}
+{"test": "graph", "people": 80, "orgs": 2, "filtered": false, "edges": 120, "full_rows": 7880, "arm_counts_python": 7880}
+{"test": "graph", "people": 100, "orgs": 1, "filtered": false, "edges": 100, "full_rows": 9900, "arm_counts_python": 9900}
+{"test": "graph", "people": 101, "orgs": 1, "filtered": false, "edges": 101, "full_rows": "TooLarge", "arm_counts_python": 10100}
+{"test": "graph", "people": 1000, "orgs": 1, "filtered": false, "edges": 1000, "full_rows": "TooLarge", "arm_counts_python": 999000}
