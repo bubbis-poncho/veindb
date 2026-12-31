@@ -93,10 +93,10 @@ priv fn count_failure(mut db: Database, mut w: CountJoinWatch, commits: u64)
     let pairs = w.count()
     let failure = Error.Corrupt
     let _ = db.poll_count_join(mut w, commits) catch {
-        Error.Conflict => { failure = .Conflict; 0 }
-        Error.InvalidLimit => { failure = .InvalidLimit; 0 }
-        Error.TooLarge => { failure = .TooLarge; 0 }
-        Error.InvalidRecord => { failure = .InvalidRecord; 0 }
+        Error.Conflict => { failure = .Conflict; 0u64 }
+        Error.InvalidLimit => { failure = .InvalidLimit; 0u64 }
+        Error.TooLarge => { failure = .TooLarge; 0u64 }
+        Error.InvalidRecord => { failure = .InvalidRecord; 0u64 }
         e => fail e
     }
     assert before == w.revision() && bytes == w.logical_bytes() && rows == w.retained_rows()
