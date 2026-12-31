@@ -1,0 +1,52 @@
+name: VeinDB lexical
+on:
+  push:
+    branches: [ci/w10search, ci/w10check]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veindb-lexical-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Native search qualification
+    runs-on: docker-large
+    container:
+      image: poncho/runner-blood:clang16-node22
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Cache the pinned compiler archives
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: .blood/archives
+          key: veindb-blood-linux-x86_64-0.0.28-6722f48e-0.0.27-cf8ed842
+      - name: Verify Blood 0.0.28 and fetch the candidate lock
+        shell: bash
+        run: scripts/ci-blood candidate
+      - name: Validate native search
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/ci/w10search ]]; then
+            exec scripts/text-bench
+          fi
+          blood --frozen test
+          blood --frozen check
+          blood --frozen lint
+      - name: Preserve paired measurements
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f text.jsonl ]]; then
+            sha256sum text.jsonl
+            gzip -cn text.jsonl | base64 -w 1024 | sed 's/^/text-data /'
+          fi

@@ -31,6 +31,7 @@ pub linear struct Database {
     priv reserved_log: u32 = 0,
     priv instance: u64 = std.sync.next_unique_id(),
     priv walk_cache: WalkCache = WalkCache {},
+    priv words: WordPages = WordPages {},
     priv clash: Option<Clash> = .None,
 }
 

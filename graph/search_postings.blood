@@ -150,6 +150,13 @@ pub fn Database.search_postings(mut db: Database, name: str, query: SearchQuery)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     if query.mode != .Words || query.text.is_empty() || !query.vector.is_empty() { fail Error.InvalidRecord }
     check_search_limits(query)?
+    if query.ef != 0 { fail Error.InvalidLimit }
+    let terms = term_counts(folded_text(query.text)?)
+    if terms.len() == 1 {
+        for word in terms.keys_view() {
+            if single_word(mut db, name, word, query)? is .Some(hits) { return hits }
+        }
+    }
     let index = posting_index(mut db, name, .Some(query.text.clone()))?
     index.search(query)?
 }

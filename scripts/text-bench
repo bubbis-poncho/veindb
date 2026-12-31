@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Compare VeinDB direct postings on alternating, disposable stores. Pass a JSONL to replay."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+from statistics import median
+import subprocess as sp
+import sys
+import tempfile
+
+BASE = "9780a8ee4e35189ba90fdce8387527cbce87b65c"
+FIXTURE = Path(__file__).with_name("text-fixture.blood").read_bytes()
+CASES = ("write", "item117", "topic17", "report", "restricted")
+TIERS = (100000, 1000000)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def build(path, rev):
+    path.mkdir()
+    with tempfile.TemporaryFile() as archive:
+        sp.run(["git", "archive", rev], stdout=archive, check=True)
+        archive.seek(0)
+        sp.run(["tar", "-xf", "-"], cwd=path, stdin=archive, check=True)
+    if (path/"package.lock").read_bytes() != Path("package.lock").read_bytes():
+        raise ValueError("lock mismatch")
+    (path/"pilot/main.blood").write_bytes(FIXTURE)
+    sp.run(["blood", "--frozen", "build", "pilot.main", "--release", "-o", "./bench"], cwd=path, check=True)
+    return path/"bench"
+
+
+def sample(binary, root, n, case):
+    with tempfile.TemporaryFile() as output:
+        with sp.Popen([binary, case, root/"store", str(n)], stdout=output) as child:
+            _, status, usage = os.wait4(child.pid, 0)
+            child.returncode = os.waitstatus_to_exitcode(status)
+            if child.returncode:
+                raise RuntimeError(f"{case} exited {child.returncode}")
+        output.seek(0)
+        rows = [line.split(maxsplit=1) for line in output]
+    hits = [] if case == "write" else [json.loads(row[1]) for row in rows]
+    if hits and any(hit != hits[0] for hit in hits):
+        raise ValueError("unstable results")
+    return dict(ns=[int(row[0]) for row in rows], rss_kib=usage.ru_maxrss, hits=hits[:1])
+
+
+def order():
+    for n in TIERS:
+        for pair in (1, 2, 3):
+            for side in (("base", "new") if pair % 2 else ("new", "base")):
+                yield n, pair, side
+
+
+def run(out):
+    def save(row):
+        print(json.dumps(row, separators=(",", ":")), file=out, flush=True)
+
+    head = sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    with tempfile.TemporaryDirectory() as tmp:
+        binaries = {s: build(Path(tmp)/s, rev) for s, rev in (("base", BASE), ("new", head))}
+        save(dict(base=BASE, new=head, compiler=sp.check_output(["blood", "--version"], text=True).strip(),
+                  cpu=next(s for s in Path("/proc/cpuinfo").read_text().splitlines() if s.startswith("model name")),
+                  kernel=platform.release(), fixture=digest(FIXTURE), lock=digest(Path("package.lock").read_bytes()),
+                  binaries={s: digest(b.read_bytes()) for s, b in binaries.items()}))
+        for n, pair, side in order():
+            with tempfile.TemporaryDirectory(dir=tmp) as db:
+                for case in CASES:
+                    data = sample(binaries[side], Path(db), n, case)
+                    save(dict(n=n, pair=pair, side=side, case=case, **data))
+                    print(n, pair, side, case, data["ns"][0], data["rss_kib"], flush=True)
+
+
+def report(path):
+    header, *rows = [json.loads(line) for line in path.read_text().splitlines()]
+    if header["base"] != BASE or header["fixture"] != digest(FIXTURE):
+        raise ValueError("unknown fixture or baseline")
+    expected = [(n, pair, side, case) for n, pair, side in order() for case in CASES]
+    if len(rows) != len(expected):
+        raise ValueError("missing samples")
+    by_key = {}
+    for key, row in zip(expected, rows):
+        n, pair, side, case = key
+        if tuple(row[k] for k in ("n", "pair", "side", "case")) != key:
+            raise ValueError("sample order mismatch")
+        if len(row["ns"]) != (1 if case == "write" else 15) or min(row["ns"]) <= 0 or row["rss_kib"] <= 0:
+            raise ValueError("invalid measurement")
+        if case != "write":
+            hits, = row["hits"]
+            ids = [h["id"] for h in hits]
+            if len(set(ids)) != len(ids) or len(ids) != (1 if case == "item117" else 10):
+                raise ValueError("unexpected hit count")
+            if case == "restricted" and sorted(ids) != list(range(10)):
+                raise ValueError("filter mismatch")
+        by_key[key] = row
+    print(header)
+    for n in TIERS:
+        for case in CASES:
+            ratios = []
+            for p in (1, 2, 3):
+                a, b = [by_key[n, p, s, case] for s in ("base", "new")]
+                if a["hits"] != b["hits"]:
+                    raise ValueError(f"{n} {p} {case} score or order mismatch")
+                ratios.append((a["ns"][0]/b["ns"][0], median(a["ns"][3:] or a["ns"])/median(b["ns"][3:] or b["ns"]),
+                               b["rss_kib"]/a["rss_kib"]))
+            print(n, case, "median base/new cold, warm and new/base RSS", *map(median, zip(*ratios)))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        with open("text.jsonl", "x") as stream:
+            run(stream)
+        report(Path("text.jsonl"))
+    else:
+        report(Path(sys.argv[1]))

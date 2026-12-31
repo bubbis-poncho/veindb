@@ -93,9 +93,7 @@ priv fn index_text(mut index: Inverted, slot: u64, mut doc: SearchDoc) {
 }
 
 priv fn credit_word(mut scores: Map<u64, f64>, docs: Vec<SearchDoc>, row: u64, frequency: u64, idf: f64, avg: f64) {
-    let tf = frequency.to_f64()
-    let normalized = 0.25 + 0.75 * docs[row].tokens.to_f64() / avg
-    let extra = idf * tf * 2.2 / (tf + 1.2 * normalized)
+    let extra = word_score(idf, avg, frequency, docs[row].tokens)
     let score = scores.lookup(row) ?? 0.0
     scores.insert(row, score + extra)
 }

@@ -1,0 +1,138 @@
+namespace vein
+
+// A read cache for the existing X postings. No derived file, new key or
+// invalidation record is required. Pages restart at an absolute document ID.
+priv struct WordPage {
+    first: u64,
+    last: u64,
+    offset: u64,
+    count: u64 = 0,
+    max_tf: u64 = 0,
+    min_length: u64 = std.u64.MAX,
+}
+
+priv struct WordList {
+    prefix: Vec<u8>,
+    pages: Vec<WordPage> = [],
+    payload: Vec<u8> = [],
+    df: u64 = 0,
+}
+
+priv struct WordPages {
+    sequence: u64 = 0,
+    bytes: u64 = 0,
+    lists: Vec<WordList> = [],
+}
+
+priv fn WordList.weight(list: WordList) -> u64 {
+    128 + list.prefix.len() + 64 * list.pages.len() + list.payload.len()
+}
+
+priv fn WordList.append(mut list: WordList, id: u64, tf: u64, length: u64) {
+    if list.df % 128 == 0 {
+        list.pages.push(WordPage { first: id, last: id, offset: list.payload.len() })
+    }
+    let p = list.pages.len() - 1
+    append_gap(mut list.payload, if list.pages[p].count == 0 { id } else { id - list.pages[p].last })
+    append_gap(mut list.payload, tf)
+    append_gap(mut list.payload, length)
+    list.pages[p].last = id
+    list.pages[p].count += 1
+    list.pages[p].max_tf = std.num.max(list.pages[p].max_tf, tf)
+    list.pages[p].min_length = std.num.min(list.pages[p].min_length, length)
+    list.df += 1
+}
+
+// Keep the operation order of credit_word so exact scores survive a switch
+// between a sparse lookup, a full prefix scan and an immutable word_index.
+priv fn word_score(idf: f64, avg: f64, frequency: u64, length: u64) -> f64 {
+    let tf = frequency.to_f64()
+    let normalized = 0.25 + 0.75 * length.to_f64() / avg
+    idf * tf * 2.2 / (tf + 1.2 * normalized)
+}
+
+priv fn rank_word(list: WordList, totals: Corpus, q: SearchQuery) -> Vec<SearchHit> {
+    let out: Vec<SearchHit> = []
+    if list.df == 0 { return out }
+    let df = list.df.to_f64()
+    let idf = std.f64.ln(1.0 + (totals.docs.to_f64() - df + 0.5) / (df + 0.5))
+    let avg = totals.tokens.to_f64() / totals.docs.to_f64()
+    let allowed: Vec<u64> = []
+    if q.ids is .Some(ids) {
+        if ids.is_empty() { return out }
+        allowed = ids.clone()
+        allowed.sort()
+    }
+    let a: u64 = 0
+    for page in list.pages {
+        if !allowed.is_empty() {
+            while a < allowed.len() && allowed[a] < page.first { a += 1 }
+            if a == allowed.len() { break }
+            if allowed[a] > page.last { continue }
+        }
+        // BM25 increases with tf and decreases with document length. Keep
+        // close calls for exact evaluation, including floating point ties.
+        if out.len() == q.limit {
+            let upper = word_score(idf, avg, page.max_tf, page.min_length)
+            if upper * 1.000000000001 < out[q.limit - 1].score { continue }
+        }
+        let offset = page.offset
+        let id: u64 = 0
+        for _ in 0..page.count {
+            id += next_gap(list.payload, mut offset)
+            let tf = next_gap(list.payload, mut offset)
+            let length = next_gap(list.payload, mut offset)
+            if !allowed.is_empty() {
+                while a < allowed.len() && allowed[a] < id { a += 1 }
+                if a == allowed.len() { return out }
+                if allowed[a] != id { continue }
+            }
+            let score = word_score(idf, avg, tf, length)
+            top_hit(mut out, SearchHit { id, score, lexical: score, cosine: 0.0 }, q.limit)
+        }
+    }
+    out
+}
+
+// A capped cache avoids pinning the whole vocabulary. A list too large
+// for the cache uses the general reader. No partial result is returned.
+priv fn single_word(mut db: Database, name: str, word: str, q: SearchQuery)
+    -> Option<Vec<SearchHit>> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let c = db.catalog()?
+    let valid = for ix in c.indexes {
+        if ix.name == name && ix.full_text && ix.fields.len() == 1 { break true }
+    } else { false }
+    if !valid { fail Error.InvalidRecord }
+    let totals = read_corpus(mut db, name)?
+    if word.len() > 65522 - name.len() { return .Some([]) }
+    let prefix = posting_prefix(name, word)?.into_vec()
+    let sequence = db.raw.stats().next_seq
+    if db.words.sequence != sequence { db.words = WordPages { sequence } }
+    for list in db.words.lists {
+        if list.prefix == prefix { return .Some(rank_word(list, totals, q)) }
+    }
+    let list = WordList { prefix: prefix.clone() }
+    let corrupt = false
+    let cap: u64 = 4194304
+    let _ = db.raw.scan_prefix_each_while(prefix, { key, data =>
+        if key.len() != prefix.len() + 8 || data.len() != 16 || list.df >= totals.docs {
+            corrupt = true
+        } else {
+            let tf = std.bytes.load_u64_be(data, 0)
+            let length = std.bytes.load_u64_be(data, 8)
+            if tf == 0 || tf > length || length > totals.tokens { corrupt = true }
+            else { list.append(std.bytes.load_u64_be(key, prefix.len()), tf, length) }
+        }
+        !corrupt && list.weight() <= cap
+    })?
+    if corrupt { fail Error.Corrupt }
+    let bytes = list.weight()
+    if bytes > cap { return .None }
+    let result = rank_word(list, totals, q)
+    if list.df != 0 {
+        if db.words.bytes + bytes > cap || db.words.lists.len() >= 16 { db.words = WordPages { sequence } }
+        db.words.bytes += bytes
+        db.words.lists.push(move list)
+    }
+    .Some(move result)
+}

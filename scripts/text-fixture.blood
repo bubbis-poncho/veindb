@@ -1,0 +1,53 @@
+namespace pilot
+
+// Identical entry point overlaid on both trees. A search process opens
+// the flushed store afresh so its RSS excludes ingest and previous queries.
+pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args[0] == "write" {
+            let db = vein.Database.create(args[1])?
+            let start = std.perf.now_ns()
+            {
+                errdefer db.close_quiet()
+                db.migrate(vein.Catalog { version: 1, indexes: [
+                    vein.Index { name: "terms", kind: "Doc", fields: ["body"], full_text: true },
+                ] })?
+                let n: u64 = if args[2] == "100000" { 100000 } else { 1000000 }
+                let id: u64 = 0
+                while id < n {
+                    let batch = vein.Batch {}
+                    for _ in 0..500 {
+                        let group = id % 100
+                        let tail = if id % 7 == 0 { " report" } else if id % 3 == 0 { " extra detail" } else { "" }
+                        batch.vertices.push(vein.Vertex { id, kind: "Doc", props: "{\"body\":\"report topic$group item$id$tail\"}" })
+                        id += 1
+                    }
+                    db.commit(batch)?
+                }
+                db.flush()?
+            }
+            db.close()?
+            let elapsed = std.perf.now_ns() - start
+            std.sys.Stdio.write_out("$elapsed\n")?
+            return
+        }
+        let db = vein.Database.open(args[1])?
+        {
+            errdefer db.close_quiet()
+            let q = vein.SearchQuery { text: args[0].clone(), limit: 10 }
+            if args[0] == "restricted" {
+                q.text = "report"
+                q.ids = .Some([0,1,2,3,4,5,6,7,8,9])
+            }
+            for _ in 0..15 {
+                let start = std.perf.now_ns()
+                let hits = db.search_postings("terms", q)?
+                let elapsed = std.perf.now_ns() - start
+                let result = std.json.encode(hits)
+                std.sys.Stdio.write_out("$elapsed $result\n")?
+            }
+        }
+        db.close()?
+    }
+}

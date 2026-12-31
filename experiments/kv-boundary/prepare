@@ -10,7 +10,7 @@ BASE = Path(__file__).resolve().parent
 STOCK = '635fdfc3b31d20361847ba01d5da6d3fd8193937'
 LOCKED = 'c3b7430d145ebedb7248e0b92a86780d14c8c211'  # Blood 0.0.28, same content as STOCK
 HASH = '19af690928c9f5fd1a99d405fa19a6f25bc931e00aed4f2f020a79ee0b4f1de6'
-MEMBERS = ('graph', 'pilot', 'cabi', 'profiles', 'examples/agent-brain',
+MEMBERS = ('graph', 'vein_text', 'pilot', 'cabi', 'profiles', 'examples/agent-brain',
            'examples/web-explorer', 'examples/sbom-radar')
 
 

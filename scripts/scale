@@ -103,8 +103,10 @@ def check_builds(meta, builds, historical, source):
 def build(path, rev, stretch=False, *, historical=False, count_allocations=False, overlays=(), storage=False):
     path.mkdir()
     with tempfile.TemporaryFile() as archive:
+        optional = sp.check_output(["git", "ls-tree", "--name-only", rev, "--", "lexical", "vein_text"],
+                                   cwd=ROOT, text=True).splitlines()
         sp.run(["git", "archive", rev, "workspace.blood", "package.lock", "graph", "pilot",
-                "profiles", "examples", "cabi"], cwd=ROOT, stdout=archive, check=True)
+                "profiles", "examples", "cabi", *optional], cwd=ROOT, stdout=archive, check=True)
         archive.seek(0)
         sp.run(["tar", "-xf", "-"], stdin=archive, cwd=path, check=True)
     env, info = compiler(path, historical)
