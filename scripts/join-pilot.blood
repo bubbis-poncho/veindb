@@ -1,0 +1,162 @@
+namespace pilot
+
+@derive(std.Json)
+priv struct JoinObservation {
+    turn: u64,
+    slot: u64,
+    plan: u64,
+    ns: u64,
+    build_ns: u64,
+    rows: u64,
+    examined: u64,
+    inputs: u64,
+    candidates: u64,
+    probes: u64,
+    duplicates: u64,
+    peak_bytes: u64,
+    input_bytes: u64,
+    hash_bytes: u64,
+    sort_bytes: u64,
+    dedup_bytes: u64,
+    spill_bytes: u64,
+    score_b: u64,
+    score_d: u64,
+    score_group: u64,
+    ranked_c: u64,
+    posting_words: u64,
+    output_words: u64,
+    source_bytes: u64,
+    rank_bytes: u64,
+    posting_bytes: u64,
+    scratch_bytes: u64,
+    result_bytes: u64,
+    starts_b: u64,
+    starts_d: u64,
+    empty_rows: u64,
+    lists_read: u64,
+    words_read: u64,
+    score_reads: u64,
+    sort_comparisons: u64,
+    binary_probes: u64,
+}
+
+priv fn join_one(mut db: vein.Database, buf: [u8], start_at: u64, turn: u64, slot: u64, folder: str)
+    needs { std.sys.Fs,std.sys.Stdio }
+    fails { Failure,vein.Error,kv.Error,std.sys.IoError,vein.QueryCancelled } {
+    let valid = true
+    let at = start_at
+    let budget = if slot == 16 {
+        vein.CycleBudget { max_bytes:4096,max_examined:100000000 }
+    } else if slot == 17 {
+        vein.CycleBudget {}
+    } else {
+        vein.CycleBudget { max_examined:100000000,max_bytes:134217728 }
+    }
+    let start = std.perf.now_ns()
+    let r = if slot == 16 {
+        let q = vein.CycleQuery { ab:"R",cb:"S",cd:"T",ad:"U" }
+        db.cycle_spill_each("$folder-spill",q,budget,{ _ => false },{ a,c =>
+            if at+16 > buf.len() || a != std.bytes.load_u64_be(buf,at) ||
+                c != std.bytes.load_u64_be(buf,at+8) { valid = false }
+            at += 16
+            valid
+        })?
+    } else {
+        db.join_trial(if slot == 17 { 6 } else { slot },budget,{ _ => false },{ a,c =>
+            if at+16 > buf.len() || a != std.bytes.load_u64_be(buf,at) ||
+                c != std.bytes.load_u64_be(buf,at+8) { valid = false }
+            at += 16
+            valid
+        })?
+    }
+    let ns = std.perf.now_ns()-start
+    if !valid || at != buf.len() || r.stopped || r.returned != r.distinct_pairs ||
+        r.returned*16 != at-start_at || r.peak_bytes > budget.max_bytes ||
+        r.examined > budget.max_examined { fail Failure.WrongResult }
+    let plans: Vec<vein.CyclePlan> = [.Auto,.Expand,.Intersect,.Group,.ProbeB,.ProbeD,.Packed]
+    let plan = slot
+    if slot < 13 || slot >= 16 {
+        for j in 0..7 { if r.plan == plans[j] { plan = j } }
+    }
+    let data = JoinObservation {
+        slot,turn,plan,ns,build_ns:r.build_ns,rows:r.returned,
+        examined: r.examined,
+        inputs: r.inputs,
+        candidates: r.candidates,
+        probes: r.probes,
+        duplicates: r.duplicates,
+        peak_bytes: r.peak_bytes,
+        input_bytes: r.input_bytes,
+        hash_bytes: r.hash_bytes,
+        sort_bytes: r.sort_bytes,
+        dedup_bytes: r.dedup_bytes,
+        spill_bytes: r.spill_bytes,
+        score_b: r.score_b,
+        score_d: r.score_d,
+        score_group: r.score_group,
+        ranked_c: r.ranked_c,
+        posting_words: r.posting_words,
+        output_words: r.output_words,
+        source_bytes: r.source_bytes,
+        rank_bytes: r.rank_bytes,
+        posting_bytes: r.posting_bytes,
+        scratch_bytes: r.scratch_bytes,
+        result_bytes: r.result_bytes,
+        starts_b: r.starts_b,
+        starts_d: r.starts_d,
+        empty_rows: r.empty_rows,
+        lists_read: r.lists_read,
+        words_read: r.words_read,
+        score_reads: r.score_reads,
+        sort_comparisons: r.sort_comparisons,
+        binary_probes: r.binary_probes,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(data)}\n")?
+}
+
+priv fn join_bench(mode: str, folder: str)
+    needs { std.sys.Fs,std.sys.Stdio }
+    fails { Failure,vein.Error,kv.Error,std.sys.IoError,vein.QueryCancelled } {
+    let buf = std.sys.Fs.read("case.bin")?
+    let n = std.bytes.load_u64_be(buf,0)
+    let m = std.bytes.load_u64_be(buf,8)
+    let offset = 16+24*m
+    let rotation = std.bytes.load_u64_be(buf,offset)
+    if mode != "join-run" {
+        let opened = vein.Database.open(folder)?
+        {
+            errdefer opened.close_quiet()
+            let slot: u64 = match mode {
+                "join-auto" => 0
+                "join-packed" => 6
+                "join-spill" => 16
+                "join-default" => 17
+                _ => fail Failure.Usage
+            }
+            join_one(mut opened,buf.view_of(),offset+8,0,slot,folder)?
+        }
+        opened.close()?
+        return
+    }
+    let tags = ["R","S","T","U"]
+    let batch = vein.Batch {}
+    for i in 0..n { batch.vertices.push(vein.Vertex { id:i,kind:"Node" }) }
+    for i in 0..m {
+        let at = 16+i*24
+        batch.edges.push(vein.Edge { src:std.bytes.load_u64_be(buf,at+8),
+            label:tags[std.bytes.load_u64_be(buf,at)].clone(),dst:std.bytes.load_u64_be(buf,at+16) })
+    }
+    let db = vein.Database.create(folder)?
+    {
+        errdefer db.close_quiet()
+        db.commit(batch)?
+        db.flush()?
+        for turn in 0..17 {
+            for step in 0..16 {
+                let shift = if step%2 == 1 { (step+1)/2 } else { 16-step/2 }
+                join_one(mut db,buf.view_of(),offset+8,turn,(shift+turn+rotation)%16,folder)?
+            }
+        }
+    }
+    db.close()?
+}

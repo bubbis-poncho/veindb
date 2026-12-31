@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Paired release measurements. Run in a full VeinDB checkout, or --verify joins.jsonl."""
+from collections import Counter
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import sqlite3
+from statistics import median
+import subprocess as sp
+import sys
+import tempfile
+
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(Path("scripts").resolve()))
+from join_inputs import LAB, datasets, ledger, pack, require, sha
+
+MODES="Auto Expand Intersect Group ProbeB ProbeD Packed FullB FullD TouchedB TouchedD Local Binary RowB RowD RowLocal".split()
+KEYS="plan rows examined inputs candidates probes duplicates peak_bytes input_bytes hash_bytes sort_bytes dedup_bytes spill_bytes score_b score_d score_group ranked_c posting_words output_words source_bytes rank_bytes posting_bytes scratch_bytes result_bytes starts_b starts_d empty_rows lists_read words_read score_reads sort_comparisons binary_probes".split()
+TARGETS=("cycle_holdout_directory","vein_files","kv_couse")
+SKEW=("fragmented","airports_channels","airports_surfaces")
+REPEATS=3
+N=len(MODES)
+SPILL=("cycle_holdout_directory","cycle_recent_directory","cycle_skew","cycle_miss")
+
+
+def cli(*args):
+    return sp.check_output(args,text=True).strip()
+
+
+def engine():
+    paths=[Path("package.lock"),Path("workspace.blood"),Path("scripts/graph-rss.c"),
+           LAB/"native/lab.blood",Path("scripts/instance_fixtures.py"),LAB/"native/run.py",
+           LAB/"native/code_cases.py",LAB/"native/extra.py",LAB/"native/observations.jsonl.gz",
+           LAB/"projection/cycle_probe.py",Path("experiments/instance-sensitive/cycle.py"),
+           Path("experiments/instance-sensitive/sqlite.json"),Path("scripts/instance-history.json"),
+           Path("scripts/instance-kv.json")]
+    for d,pattern in (("graph","*.blood"),("pilot","*.blood"),("scripts","join*")):
+        paths+=sorted(p for p in Path(d).glob(pattern) if p.is_file() and not p.name.startswith("join-six"))
+    return sha("".join(f"{p} {sha(p.read_bytes())}\n" for p in paths).encode())
+
+
+def overlay(root):
+    for src,dst in ((LAB/"native/lab.blood","graph/join_reference.blood"),
+                    ("scripts/join-controls.blood","graph/join_controls.blood"),
+                    ("scripts/join-pilot.blood","pilot/join_trial.blood")):
+        require(not (root/dst).exists(),dst)
+        shutil.copyfile(src,root/dst)
+    p=root/"pilot/main.blood"
+    s=p.read_text()
+    marker="let args = std.os.args()"
+    require(marker in s and "main() fails { Failure," in s,"pilot entry")
+    p.write_text(s.replace("main() fails { Failure,", "main() fails { vein.QueryCancelled, Failure,",1)
+                 .replace(marker,marker+'\n        if args.len() == 2 && args[0].starts_with("join-") { join_bench(args[0],args[1])?; return }',1))
+
+
+def schedule(rep):
+    for turn in range(N+1):
+        for k in range(N):
+            shift=N-k//2 if k%2==0 else (k+1)//2
+            yield turn,(shift+turn+rep*5)%N
+
+
+def require_stats(d,slot,m,cost):
+    require(set(d)==set(KEYS) and all(type(v) is int and 0<=v<2**64 for v in d.values()),"counters")
+    require(d["rows"]==m["rows"] and d["examined"]<=100000000 and
+            d["peak_bytes"]<=134217728 and d["peak_bytes"]>=max(d[k] for k in
+            ("hash_bytes","input_bytes","sort_bytes","dedup_bytes")),"payload/cardinality")
+    if slot==16:
+        require(d["plan"]==1 and d["spill_bytes"]==18*m["rows"] and d["peak_bytes"]<=4096,"spill")
+        return
+    require(d["inputs"]==m["edges"] and d["spill_bytes"]==0 and
+            d["examined"]>=d["inputs"]+d["candidates"]+d["probes"],"work")
+    if slot==0:
+        require(d["plan"] in (3,4,5),"auto")
+    elif 6<=slot<=12:
+        r=cost[slot]
+        require(d["plan"]==6 and d["examined"]==r["before_sort"]+d["sort_comparisons"],("packed work",slot,d,r))
+        for key in r:
+            if key!="before_sort":
+                require(d[key]==r[key],(slot,key,d[key],r[key]))
+    else:
+        require(d["plan"]==slot,"forced plan")
+
+
+def per_case(name,m,rep,lines):
+    series=[]
+    stats=[None]*N
+    for (turn,slot),d in zip(schedule(rep),lines,strict=True):
+        require((d.pop("turn"),d.pop("slot"))==(turn,slot),"rotation")
+        series.append([turn,slot,d.pop("ns"),d.pop("build_ns")])
+        if stats[slot] is None:
+            stats[slot]=d
+        require(stats[slot]==d,(name,slot,"inconsistent counters"))
+    return dict(case=name,rep=rep,meta=m,stats=stats,samples=series)
+
+
+def reopen(name,rep):
+    controls={"auto":0,"packed":6}
+    if name=="single_16385":
+        controls["default"]=17
+    if name in SPILL and rep==0:
+        controls["spill"]=16
+    return controls
+
+
+def run(stream):
+    def save(obj):
+        print(json.dumps(obj,separators=(",",":")),file=stream,flush=True)
+    require(not cli("git","status","--porcelain","--untracked-files=no"),"tracked changes")
+    head=cli("git","rev-parse","HEAD")
+    with tempfile.TemporaryDirectory() as work:
+        root=Path(work)
+        with tempfile.TemporaryFile() as f:
+            sp.run(["git","archive",head],stdout=f,check=True)
+            f.seek(0)
+            sp.run(["tar","-xf","-"],stdin=f,cwd=root,check=True)
+        overlay(root)
+        exe=root/"measure"
+        rss=root/"rss"
+        sp.run(["cc","-std=c11","-O2","-Wall","-Wextra","-Werror","scripts/graph-rss.c","-o",rss],check=True)
+        sp.run(["blood","--frozen","build","pilot.main","--release","-o","./measure"],cwd=root,check=True)
+        cpu=next(s.split(":",1)[1].strip() for s in Path("/proc/cpuinfo").read_text().splitlines() if s.startswith("model name"))
+        save(dict(schema=1,rev=head,engine=engine(),lock=sha(Path("package.lock").read_bytes()),
+                  compiler=cli("blood","--version"),binary=sha(exe.read_bytes()),cpu=cpu,host=platform.platform(),
+                  cpus=len(os.sched_getaffinity(0)),utc=datetime.now(timezone.utc).isoformat(),
+                  sqlite=sqlite3.sqlite_version,python=platform.python_version(),modes=MODES))
+        cases=list(datasets())
+        for rep in range(REPEATS):
+            for name,m,prefix,answers in (cases if rep%2==0 else cases[::-1]):
+                print("trial",rep,name,flush=True)
+                def trial(mode):
+                    out=sp.check_output([rss,exe,"join-"+mode,"data"],text=True,cwd=d).splitlines()
+                    return list(map(json.loads,out[:-1])),int(out[-1])
+                with tempfile.TemporaryDirectory() as d:
+                    (Path(d)/"case.bin").write_bytes(prefix+pack([rep*5])+answers)
+                    lines,resident=trial("run")
+                    item=per_case(name,m,rep,lines)
+                    item["rss_kib"]=resident
+                    item["reopen"]={}
+                    for key in reopen(name,rep):
+                        (obs,),mem=trial(key)
+                        item["reopen"][key]=dict(row=obs,rss_kib=mem)
+                    save(item)
+
+
+def check_measurements(rows,rep):
+    require(len(rows)==N*(N+1),"incomplete series")
+    for row,(t,i) in zip(rows,schedule(rep)):
+        require(len(row)==4 and row[:2]==[t,i] and all(type(x) is int for x in row) and
+                0<row[3]<=row[2],"rotation or timing")
+    pairs=Counter((a[1],b[1]) for a,b in zip(rows,rows[1:]) if a[0]==b[0] and a[0])
+    require(len(pairs)==N*(N-1) and set(pairs.values())=={1},"unbalanced predecessors")
+
+
+def validate(item,rep,name,m,cost):
+    require(item['case']==name and item['meta']==m and item['rep']==rep,(name,"metadata"))
+    require(type(item['rss_kib']) is int and item['rss_kib']>0 and len(item['stats'])==N,"missing process or plans")
+    check_measurements(item['samples'],rep)
+    for slot,d in enumerate(item['stats']):
+        require_stats(d,slot,m,cost)
+    require(set(item["reopen"])==set(reopen(name,rep)),"RSS controls")
+    for key,slot in reopen(name,rep).items():
+        t=item["reopen"][key]
+        d=t["row"].copy()
+        require(type(t["rss_kib"]) is int and t["rss_kib"]>0 and d.pop("turn")==0 and d.pop("slot")==slot
+                and 0<=d.pop("build_ns")<=d.pop("ns"),"isolated measurement")
+        if slot==16:
+            require_stats(d,slot,m,cost)
+        else:
+            require(d==item["stats"][6 if slot==17 else slot],"reopened counters")
+            if slot==17:
+                require(d["examined"]<=1000000 and d["peak_bytes"]<=67108864,"default limits")
+
+
+def replay(path):
+    head,*records=map(json.loads,Path(path).read_text().splitlines())
+    require(head['schema']==1 and head['engine']==engine() and head['lock']==sha(Path('package.lock').read_bytes())
+            and head['modes']==MODES and head['compiler'].startswith("blood 0.0.28 ") and head['cpus']>0
+            and head['cpu'] and head['host'] and head['utc'] and head['python'] and head['sqlite'],"metadata")
+    for k,n in (("rev",40),("binary",64)):
+        require(len(head[k])==n and set(head[k])<=set("0123456789abcdef"),k)
+    checks={}
+    for name,m,prefix,_ in datasets():
+        import struct
+        checks[name]=(m,ledger(m,struct.iter_unpack(">QQQ",prefix[16:])))
+    require(len(checks)==47 and len(records)==REPEATS*len(checks),"incomplete cases")
+    names=list(checks)
+    groups={key:[] for key in names}
+    for pos,item in enumerate(records):
+        rep,i=divmod(pos,len(checks))
+        key=names[~i if rep%2 else i]
+        validate(item,rep,key,*checks[key])
+        if rep:
+            require(item["stats"]==groups[key][0]["stats"],(key,"nondeterministic work"))
+        groups[key].append(item)
+    public={}
+    private={}
+    controls={}
+    for name,g in groups.items():
+        trials=[{(t,i):ns for t,i,ns,_ in r["samples"] if t} for r in g]
+        def times(i):
+            return [x[t,i] for x in trials for t in range(1,N+1)]
+        def paired(i,j):
+            return median(a/b for a,b in zip(times(i),times(j)))
+        def tail(i):
+            return sorted(times(i))[-3]
+        def med(i):
+            return median(times(i))
+        best=min(range(1,6),key=med)
+        fixed=min(range(7,11),key=med)
+        public[name]=paired(0,6)
+        private[name]=[median(x[t,fixed]/x[t,12] for t in range(1,N+1)) for x in trials]
+        controls[name]=med(12)/med(6)
+        print(name,"us",*[round(med(i)/1000,1) for i in range(N)],"best",MODES[best],MODES[fixed],
+              "paired",round(public[name],3),"binary vs fixed",*[round(x,3) for x in private[name]],
+              "p95 ns",tail(0),tail(6),tail(12))
+    print("verified",head['rev'],len(records),"processes",len(records)*N*N,"measured calls")
+    print("Packed gate", {k:round(public[k],3) for k in TARGETS})
+    # A negative routing result selects the predeclared simpler public plan.
+    route=all(min(private[k])>1 for k in SKEW) and max(controls.values())<=1.05
+    print("Separate routing target",route,"worst median Binary/Packed",max(controls.items(),key=lambda x:x[1]))
+    require(all(public[k]>=2 for k in TARGETS),"Packed paired target")
+    require(groups["single_16385"][0]["stats"][6]["examined"]<=1000000,"default sparse")
+    return groups
+
+
+def self_test():
+    from copy import deepcopy
+    rows=[[t,i,20,10] for t,i in schedule(0)]
+    check_measurements(rows,0)
+    example=dict.fromkeys(KEYS,0)
+    example.update(plan=6,peak_bytes=24,examined=9,rows=2,inputs=4,output_words=1,result_bytes=24,sort_comparisons=1)
+    meta=dict(rows=2,edges=4)
+    want={6:dict(output_words=1,result_bytes=24,peak_bytes=24,before_sort=8)}
+    require_stats(example,6,meta,want)
+    def reject(f,*args):
+        try:
+            f(*args)
+        except ValueError:
+            return
+        raise AssertionError("accepted corrupt receipt")
+    reject(check_measurements,rows[:-1],0)
+    reject(check_measurements,rows,2)
+    for k,value in (('ns',0),('slot',13),('build_ns',21)):
+        data=deepcopy(rows)
+        data[5][{'slot':1,'ns':2,'build_ns':3}[k]]=value
+        reject(check_measurements,data,0)
+    for k in ('rows','inputs','output_words','examined','peak_bytes','plan','sort_comparisons','result_bytes'):
+        reject(require_stats,dict(example,**{k:example[k]+1}),6,meta,want)
+    print("join receipt checks passed")
+
+
+if __name__=="__main__":
+    if sys.argv[1:]==["--self-test"]:
+        self_test()
+    elif len(sys.argv)==3 and sys.argv[1]=="--verify":
+        replay(sys.argv[2])
+    elif len(sys.argv)==1:
+        with open("joins.jsonl","x") as f:
+            run(f)
+        replay("joins.jsonl")
+    else:
+        sys.exit("usage: scripts/join-bench [--self-test | --verify PATH]")

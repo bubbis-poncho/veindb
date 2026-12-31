@@ -1,0 +1,52 @@
+name: VeinDB projected join qualification
+on:
+  push:
+    branches: [ci/w24four, ci/w26six, ci/w24bench]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veindb-joins-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Ordered join evidence
+    runs-on: docker-large
+    container:
+      image: poncho/runner-blood:clang16-node22
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Cache the pinned compiler archives
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: .blood/archives
+          key: veindb-blood-linux-x86_64-0.0.28-6722f48e
+      - name: Verify Blood 0.0.28 and fetch the candidate lock
+        shell: bash
+        run: scripts/ci-blood candidate
+      - name: Four-edge release comparisons and independent accounting
+        if: github.ref != 'refs/heads/ci/w26six'
+        shell: bash
+        run: scripts/join-bench --self-test && scripts/join-bench
+      - name: Compare six-edge composition and dedicated execution
+        if: github.ref != 'refs/heads/ci/w24four'
+        shell: bash
+        run: scripts/join-six --self-test && scripts/join-six
+      - name: Preserve paired measurements
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in joins six; do
+            if [[ -f "$name.jsonl" ]]; then
+              sha256sum "$name.jsonl"
+              gzip -cn "$name.jsonl" | base64 -w 1024 | sed "s/^/$name-data /"
+            fi
+          done
