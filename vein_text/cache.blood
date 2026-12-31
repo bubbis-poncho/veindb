@@ -1,0 +1,177 @@
+namespace vein_text
+
+@derive(Copy)
+pub struct Stats {
+    pub builds: u64 = 0,
+    pub refreshes: u64 = 0,
+    pub hits: u64 = 0,
+    pub revision: u64 = 0,
+    pub bytes: u64 = 0,
+}
+
+/// A single current-head projection. No cache payload is trusted after the
+/// owner changes. A retained tail can be coalesced by stable vertex ID.
+pub struct Cache {
+    priv indexes: Vec<lexical.Index> = [],
+    priv owner: u64 = 0,
+    priv config: Option<Config> = .None,
+    priv stats: Stats = Stats {},
+}
+
+pub fn Cache.new() -> Cache { Cache {} }
+pub fn Cache.stats(c: Cache) -> Stats { c.stats }
+pub fn Cache.clear(mut c: Cache) { c = Cache {} }
+
+priv fn translate(err: lexical.Error) -> vein.Error {
+    match err {
+        .TooLarge => vein.Error.TooLarge
+        .Invalid => vein.Error.InvalidRecord
+    }
+}
+
+priv fn project(v: vein.Vertex, config: Config) -> lexical.Document fails { vein.Error } {
+    let doc = lexical.Document { id: v.id, values: [] }
+    if v.kind != config.kind { return doc }
+    let root = std.json.Cursor.new(v.props)
+    let remaining = config.options.max_bytes
+    for field in config.options.fields {
+        let found = root.get_field(field.name) catch { _ => fail vein.Error.Corrupt }
+        if found is .Some(c) {
+            if (try c.as_null()).is_ok() { continue }
+            let text = c.as_str() catch { _ => fail vein.Error.InvalidRecord }
+            if text.len() > remaining { fail vein.Error.TooLarge }
+            remaining -= text.len()
+            doc.values.push(lexical.Value { name: field.name.clone(), text })
+        }
+    }
+    doc
+}
+
+priv fn insert(mut index: lexical.Index, row: vein.Vertex, config: Config) fails { vein.Error } {
+    if row.kind != config.kind { return }
+    let doc = project(row, config)?
+    if !doc.values.is_empty() {
+        index.put(doc) catch { e => fail translate(e) }
+    }
+}
+
+priv fn build(db: vein.Database, config: Config) -> lexical.Index
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let index = lexical.Index.new(config.options) catch { e => fail translate(e) }
+    let fault: Option<vein.Error> = .None
+    db.visit_vertices(config.max_examined, { row =>
+        if (try insert(mut index, row, config)) is .Err(e) { fault = .Some(e) }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    index
+}
+
+priv fn refresh(mut db: vein.Database, mut cache: Cache, config: Config)
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let changes = db.changed_vertices(cache.stats.revision, config.max_examined)?
+    let docs: Vec<lexical.Document> = []
+    let removed: Vec<u64> = []
+    let remaining = config.options.max_bytes
+    for id in changes {
+        if db.vertex(id)? is .Some(row) {
+            let doc = project(row, config)?
+            if !doc.values.is_empty() {
+                for value in doc.values {
+                    if value.text.len() > remaining { fail vein.Error.TooLarge }
+                    remaining -= value.text.len()
+                }
+                docs.push(move doc)
+                continue
+            }
+        }
+        removed.push(id)
+    }
+    cache.indexes[0].apply(docs, removed) catch { e => fail translate(e) }
+    cache.stats.refreshes += 1
+}
+
+priv fn same_config(prior: Option<Config>, config: Config) -> bool {
+    let .Some(old) = prior else { return false }
+    if old.kind != config.kind || old.max_examined != config.max_examined ||
+       old.options.positions != config.options.positions || old.options.analyzer != config.options.analyzer ||
+       old.options.max_bytes != config.options.max_bytes || old.options.max_docs != config.options.max_docs ||
+       old.options.fields.len() != config.options.fields.len() { return false }
+    for i in 0..config.options.fields.len() {
+        if old.options.fields[i].name != config.options.fields[i].name ||
+           old.options.fields[i].weight != config.options.fields[i].weight { return false }
+    }
+    true
+}
+
+priv fn ready(mut db: vein.Database, mut cache: Cache, config: Config)
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    if config.kind.is_empty() { fail vein.Error.InvalidRecord }
+    let owner = db.projection_owner()
+    let head = db.revision()?
+    if !cache.indexes.is_empty() && cache.owner == owner && same_config(cache.config, config) &&
+       cache.stats.revision <= head && cache.stats.revision >= db.history_start()? {
+        if cache.stats.revision == head { cache.stats.hits += 1; return }
+        refresh(mut db, mut cache, config)?
+    } else {
+        cache.indexes.clear()
+        cache.stats.bytes = 0
+        let fresh = build(db, config)?
+        cache.indexes.push(move fresh)
+        cache.owner = owner
+        cache.config = .Some(config.clone())
+        cache.stats.builds += 1
+    }
+    cache.stats.revision = head
+    cache.stats.bytes = cache.indexes[0].estimated_bytes()
+}
+
+priv fn accepts(row: vein.Vertex, filters: Vec<Equals>) -> bool {
+    let root = std.json.Cursor.new(row.props)
+    for filter in filters {
+        let opt = root.get_field(filter.field) catch { _ => return false }
+        let .Some(c) = opt else { return false }
+        let s = c.as_str() catch { _ => return false }
+        if s != filter.value { return false }
+    }
+    true
+}
+
+priv fn eligible(mut db: vein.Database, request: Request) -> Vec<u64>
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let ids: Vec<u64> = []
+    let cap = request.query.max_bytes / 8
+    if request.query.ids is .Some(source) {
+        if source.len() > request.config.max_examined { fail vein.Error.TooLarge }
+        for id in source {
+            if db.vertex(id)? is .Some(row) && row.kind == request.config.kind && accepts(row, request.filters) {
+                if ids.len() >= cap { fail vein.Error.TooLarge }
+                ids.push(id)
+            }
+        }
+    } else {
+        let full = false
+        db.visit_vertices(request.config.max_examined, { row =>
+            if row.kind == request.config.kind && accepts(row, request.filters) {
+                if ids.len() >= cap { full = true }
+                else { ids.push(row.id) }
+            }
+            !full
+        })?
+        if full { fail vein.Error.TooLarge }
+    }
+    ids
+}
+
+pub fn search(mut db: vein.Database, mut cache: Cache, request: Request) -> Vec<lexical.Hit>
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    ready(mut db, mut cache, request.config)?
+    if request.filters.is_empty() {
+        return cache.indexes[0].search(request.query) catch { e => fail translate(e) }
+    }
+    let q = request.query.clone()
+    let ids = eligible(mut db, request)?
+    q.max_bytes -= ids.len() * 8
+    q.ids = .Some(move ids)
+    cache.indexes[0].search(q) catch { e => fail translate(e) }
+}

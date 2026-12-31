@@ -8,4 +8,7 @@ pub struct Config {
 }
 
 @derive(std.Json)
-pub struct Request { pub config: Config, pub query: lexical.Query }
+pub struct Equals { pub field: str, pub value: str }
+
+@derive(std.Json)
+pub struct Request { pub config: Config, pub query: lexical.Query, pub filters: Vec<Equals> = [] }

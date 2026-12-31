@@ -1,0 +1,36 @@
+namespace vein
+
+/// Process-local identity of this open handle. Revision numbers alone
+/// cannot distinguish an unrelated store or a restored copy.
+pub fn Database.projection_owner(db: Database) -> u64 { db.instance }
+
+/// Visit committed vertices in ID order without retaining a table of rows.
+/// The bound includes skipped kinds. Returning false stops the scan.
+pub fn Database.visit_vertices(db: Database, max_examined: u64, each: (Vertex) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let fault: Option<Error> = .None
+    let count: u64 = 0
+    let more = true
+    let _ = db.raw.scan_prefix_each_while(b"V", { key, data =>
+        if count == max_examined { fault = .Some(.TooLarge) }
+        else if key.len() != 9 { fault = .Some(.Corrupt) }
+        else {
+            count += 1
+            match try decode_vertex(data, std.bytes.load_u64_be(key, 1)) {
+                .Ok(row) => { more = each(row) }
+                .Err(e) => { fault = .Some(e) }
+            }
+        }
+        more && fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+}
+
+/// Distinct vertex IDs affected since a retained revision. Reads the same
+/// journal tail as native search projections. A gap requires rebuilding.
+pub fn Database.changed_vertices(mut db: Database, after: u64, max_examined: u64) -> Vec<u64>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let head = db.revision()?
+    if after > head || after < db.history_start()? { fail Error.Conflict }
+    search_changes(mut db, after, head, max_examined)?
+}

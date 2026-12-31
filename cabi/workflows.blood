@@ -150,7 +150,7 @@ priv fn hybrid_value(v: std.json.Cursor) -> vein.HybridValue fails { vein.Error 
 // A session is already bound to one database. Separate caches ensure that
 // the pinned branch view cannot replace or satisfy a main query.
 priv struct SessionSearch {
-    words: vein_text.Cache = vein_text.Cache {},
+    words: vein_text.Cache = vein_text.Cache.new(),
     main: Vec<vein.SearchIndex> = [],
     options: Option<vein.SearchOptions> = .None,
     budget: u64 = 0,
