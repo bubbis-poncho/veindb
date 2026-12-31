@@ -107,8 +107,9 @@ priv fn batch_plan(index: SearchIndex, queries: Vec<SearchQuery>, options: Searc
                 large <= (plan.budget.max_bytes - plan.bytes)/32 { 2048 } else { 512 }
         }
         plan.pending_limit = target
-        plan.pending_slots = std.num.min(pairs, target - 1 + queries.len())
-        batch_reserve(mut plan, plan.pending_slots, plan.pending_slots, 32)?
+        let slots = std.num.min(pairs, target - 1 + queries.len())
+        batch_reserve(mut plan, slots, slots, 32)?
+        plan.pending_slots = slots
     }
     plan
 }
