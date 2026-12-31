@@ -1,0 +1,36 @@
+namespace vein
+
+// A group may contain up to u64.MAX signed 64-bit inputs. Two base-2^40
+// digits leave ample headroom in the signed high part, even while replacing
+// an entire group's contributions. Narrow only at the publication boundary.
+@derive(std.Eq, Copy, std.Json)
+priv struct WideSum { low: i64 = 0, mid: i64 = 0, high: i64 = 0 }
+
+priv fn wide_i64(n: i64) -> WideSum {
+    let base: i64 = 1099511627776
+    let low = n % base
+    let mid = n / base
+    if low < 0 { low += base; mid -= 1 }
+    if mid < 0 { return WideSum { low, mid: mid + base, high: -1 } }
+    WideSum { low, mid }
+}
+
+priv fn wide_adjust(a: WideSum, b: WideSum, add: bool) -> WideSum {
+    let base: i64 = 1099511627776
+    let low = if add { a.low + b.low } else { a.low - b.low }
+    let mid = if add { a.mid + b.mid } else { a.mid - b.mid }
+    let high = if add { a.high + b.high } else { a.high - b.high }
+    if low < 0 { low += base; mid -= 1 }
+    else if low >= base { low -= base; mid += 1 }
+    if mid < 0 { mid += base; high -= 1 }
+    else if mid >= base { mid -= base; high += 1 }
+    WideSum { low, mid, high }
+}
+
+priv fn wide_narrow(a: WideSum) -> i64 fails { Error } {
+    let base: i64 = 1099511627776
+    if a.high != 0 && a.high != -1 { fail Error.TooLarge }
+    let upper = a.mid + a.high * base
+    if upper < std.i64.MIN / base || upper > std.i64.MAX / base { fail Error.TooLarge }
+    upper * base + a.low
+}

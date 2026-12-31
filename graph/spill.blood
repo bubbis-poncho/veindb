@@ -195,6 +195,7 @@ priv fn spill_run(mut db: Database, mut raw: StorageEngine, spec: SpillPlan, can
             for data in page {
                 spill_check(report, cancel)?
                 let row = spill_decode(data, spec.plan.ops.len())?
+                check_sums(spec.plan,row)?
                 spill_output(mut raw, mut report, spec, row, std.bytes.load_u64_be(data,0))?
             }
         }

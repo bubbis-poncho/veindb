@@ -58,17 +58,20 @@ priv fn contribution(s: Subscription, v: Vertex) -> Option<Contribution> fails {
     .Some(Contribution { key, amount })
 }
 
-priv fn adjusted(total: Aggregate, amount: i64, add: bool) -> Aggregate fails { Error } {
-    if add {
-        let sum = total.sum.checked_add(amount) catch { _ => fail Error.TooLarge }
-        return Aggregate { count: total.count + 1, sum }
-    }
-    if total.count == 0 { fail .Corrupt }
-    let sum = total.sum.checked_sub(amount) catch { _ => fail Error.TooLarge }
-    Aggregate { count: total.count - 1, sum }
+@derive(Copy)
+priv struct GroupUpdate { count: u64 = 0, sum: WideSum = WideSum {} }
+
+priv fn adjusted(total: GroupUpdate, amount: i64, add: bool) -> GroupUpdate fails { Error } {
+    if !add && total.count == 0 { fail Error.Corrupt }
+    GroupUpdate { count: if add { total.count + 1 } else { total.count - 1 },
+        sum: wide_adjust(total.sum, wide_i64(amount), add) }
 }
 
-priv fn seed_row(mut s: Subscription, k: [u8], data: [u8]) fails { Error } {
+priv fn finish_group(value: GroupUpdate) -> Aggregate fails { Error } {
+    Aggregate { count: value.count, sum: wide_narrow(value.sum)? }
+}
+
+priv fn seed_row(mut s: Subscription, mut totals: Map<str, GroupUpdate>, k: [u8], data: [u8]) fails { Error } {
     if k.len() != 9 { fail Error.Corrupt }
     let id = std.bytes.load_u64_be(k, 1)
     let v = decode_vertex(data, id)?
@@ -76,9 +79,9 @@ priv fn seed_row(mut s: Subscription, k: [u8], data: [u8]) fails { Error } {
     if s.rows.len() == s.budget.max_buffered_rows { fail Error.TooLarge }
     let limit = s.budget.max_bytes
     charge_group(mut s.bytes, entry.key, limit)?
-    let prior = s.totals.lookup(entry.key) ?? Aggregate {}
+    let prior = totals.lookup(entry.key) ?? GroupUpdate {}
     if prior.count == 0 { charge_group(mut s.bytes, entry.key, limit)? }
-    s.totals.insert(entry.key.clone(), adjusted(prior, entry.amount, true)?)
+    totals.insert(entry.key.clone(), adjusted(prior, entry.amount, true)?)
     s.rows.insert(id, entry)
 }
 
@@ -126,22 +129,28 @@ priv fn seed_subscription(mut db: Database, plan: Select, budget: QueryBudget) -
         predicates: resolved.sources.left.predicates.clone(), budget,
     }
     let fault: Option<Error> = .None
+    let totals: Map<str, GroupUpdate> = Map.new()
     let left = budget.max_examined
     let _ = db.raw.scan_prefix_each_while(b"V", { k, data =>
         if left == 0 { fault = .Some(.TooLarge) }
         else {
             left -= 1
-            if (try seed_row(mut s, k, data)) is .Err(e) { fault = .Some(e) }
+            if (try seed_row(mut s, mut totals, k, data)) is .Err(e) { fault = .Some(e) }
         }
         fault.is_none()
     })?
     if fault is .Some(e) { fail e }
+    for key in totals.keys_view() {
+        let value = totals.lookup(key) ?? GroupUpdate {}
+        s.totals.insert(key.clone(), finish_group(value)?)
+    }
     s
 }
 
-priv fn update_group(s: Subscription, mut pending: Map<str, Aggregate>, entry: Contribution, add: bool)
+priv fn update_group(s: Subscription, mut pending: Map<str, GroupUpdate>, entry: Contribution, add: bool)
     fails { Error } {
-    let value = pending.lookup(entry.key) ?? (s.totals.lookup(entry.key) ?? Aggregate {})
+    let old = s.totals.lookup(entry.key) ?? Aggregate {}
+    let value = pending.lookup(entry.key) ?? GroupUpdate { count: old.count, sum: wide_i64(old.sum) }
     pending.insert(entry.key.clone(), adjusted(value, entry.amount, add)?)
 }
 
@@ -184,7 +193,7 @@ pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec
     }
     // Compute before publication so a decode or arithmetic error cannot
     // partially advance the subscription.
-    let pending: Map<str, Aggregate> = Map.new()
+    let pending: Map<str, GroupUpdate> = Map.new()
     let untouched_rows = s.rows.len()
     let untouched_bytes = s.bytes
     for id in final_rows.keys_view() {
@@ -199,21 +208,20 @@ pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec
             if next is .Some(entry) { update_group(s, mut pending, entry, true)? }
         }
     }
+    let out: Vec<Difference> = []
     for key in pending.keys_view() {
         if s.totals.contains(key) { untouched_bytes -= group_bytes(key) }
-        let total = pending.lookup(key) ?? Aggregate {}
+        let total = finish_group(pending.lookup(key) ?? GroupUpdate {})?
         if total.count > 0 { charge_group(mut staged_bytes, key, s.budget.max_bytes)? }
+        let prior = s.totals.lookup(key)
+        let after: Option<Aggregate> = if total.count == 0 { .None } else { .Some(total) }
+        if prior != after { out.push(Difference { key: key.clone(), before: prior, after }) }
     }
     if untouched_rows > s.budget.max_buffered_rows - staged_rows ||
         untouched_bytes > s.budget.max_bytes - staged_bytes { fail Error.TooLarge }
-    let out: Vec<Difference> = []
-    for key in pending.keys_view() {
-        let prior = s.totals.lookup(key)
-        let total = pending.lookup(key) ?? Aggregate {}
-        let after: Option<Aggregate> = if total.count == 0 { .None } else { .Some(total) }
-        if prior != after { out.push(Difference { key: key.clone(), before: prior, after }) }
-        if total.count == 0 { let _ = s.totals.remove(key) }
-        else { s.totals.insert(key.clone(), total) }
+    for diff in out {
+        if diff.after is .Some(value) { s.totals.insert(diff.key.clone(), value) }
+        else { let _ = s.totals.remove(diff.key) }
     }
     for id in final_rows.keys_view() {
         let _ = s.rows.remove(id)

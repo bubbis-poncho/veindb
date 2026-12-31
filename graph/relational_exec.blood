@@ -128,6 +128,29 @@ priv fn Relation.initial_group(mut t: Relation, plan: RelationalPlan, max_rows: 
     t.rows.push(move group)
 }
 
+// SUM cells are always integer or null at the API boundary. Only an
+// out-of-range partial sum needs a wider scratch cell. Use the same
+// temporary representation in memory and in disposable spill groups.
+priv fn sum_cell(cell: SqlValue, n: i64) -> SqlValue fails { Error } {
+    if cell is .Null { return .Int(n) }
+    let prior = WideSum {}
+    if cell is .Int(v) {
+        if (try v.checked_add(n)) is .Ok(total) { return .Int(total) }
+        prior = wide_i64(v)
+    } else if cell is .Text(encoded) {
+        prior = std.json.decode<WideSum>(encoded) catch { _ => fail Error.Corrupt }
+    } else { fail Error.Corrupt }
+    let next = wide_adjust(prior,wide_i64(n),true)
+    if (try wide_narrow(next)) is .Ok(total) { return .Int(total) }
+    .Text(std.json.encode(next))
+}
+
+priv fn check_sums(plan: RelationalPlan, row: Vec<SqlValue>) fails { Error } {
+    for i in 0..plan.ops.len() {
+        if plan.ops[i].op == .Sum && row[i] is .Text(_) { fail Error.TooLarge }
+    }
+}
+
 priv fn accumulate(mut result: Vec<SqlValue>, row: Vec<SqlValue>, plan: RelationalPlan,
     available: u64) -> u64 fails { Error } {
     let remaining = available
@@ -143,8 +166,11 @@ priv fn accumulate(mut result: Vec<SqlValue>, row: Vec<SqlValue>, plan: Relation
         if row[term.field] is .Null { continue }
         if term.op == .Sum {
             let n = signed_value(row[term.field])?
-            if result[i] is .Null { result[i] = .Int(n) }
-            else { result[i] = arithmetic_value(.Add, result[i], .Int(n))? }
+            remaining += text_bytes(result[i])
+            result[i] = sum_cell(result[i],n)?
+            let cost = text_bytes(result[i])
+            if cost > remaining { fail Error.TooLarge }
+            remaining -= cost
             continue
         }
         if !(result[i] is .Null) {
@@ -191,6 +217,7 @@ priv fn aggregate_until(plan: RelationalPlan, data: Relation, budget: QueryBudge
         let available = out.remaining
         out.remaining = accumulate(mut out.rows[index], row, plan, available)?
     }
+    for row in out.rows { check_sums(plan,row)? }
     out
 }
 

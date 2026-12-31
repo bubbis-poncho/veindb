@@ -1,0 +1,47 @@
+namespace vein
+
+test "wide aggregate carries, cancellation and range checks are symmetric" {
+    for v in [std.i64.MAX, std.i64.MIN, -1099511627777, -1099511627776, -1, 0, 1, 1099511627776] {
+        assert wide_narrow(wide_i64(v))? == v
+        let n = wide_i64(v)
+        for _ in 0..63 { n = wide_adjust(n, n, true) }
+        assert wide_adjust(n, n, false) == WideSum {}
+        if v != 0 && v != -1 { assert (try wide_narrow(n)).is_err() }
+    }
+    assert (try wide_narrow(wide_adjust(wide_i64(std.i64.MAX), wide_i64(1), true))).is_err()
+    assert (try wide_narrow(wide_adjust(wide_i64(std.i64.MIN), wide_i64(-1), true))).is_err()
+}
+
+test "group polls narrow final totals after retractions and preserve state on real overflow" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wide")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let sql = "SUBSCRIBE SELECT sku, SUM(price) FROM Product GROUP BY sku"
+        db.commit(Batch { vertices: [
+            product(1,"x",std.i64.MAX,true),product(2,"x",-1,true),product(3,"x",1,true),
+            product(4,"y",std.i64.MIN,true),product(5,"y",1,true),product(6,"y",-1,true),
+        ] })?
+        let s = db.subscribe(sql)?
+        db.commit(Batch { vertices: [product(2,"x",-2,true),product(5,"y",2,true)] })?
+        assert db.poll(mut s,1)?.len() == 2
+        assert s.total("x") == .Some(Aggregate { count: 3, sum: std.i64.MAX - 1 })
+        assert s.total("y") == .Some(Aggregate { count: 3, sum: std.i64.MIN + 1 })
+        let before = s.revision()
+        let size = s.logical_bytes()
+        db.commit(Batch { vertices: [product(2,"x",1,true),product(5,"y",3,true)] })?
+        let failed: Option<Vec<Difference>> = try db.poll(mut s,1)
+        assert failed.is_none()
+        let invalid: Option<Subscription> = try db.subscribe(sql)
+        assert invalid.is_none()
+        assert s.revision() == before && s.logical_bytes() == size
+        assert s.total("y") == .Some(Aggregate { count: 3, sum: std.i64.MIN + 1 })
+        db.commit(Batch { vertices: [product(3,"x",-1,true)] })?
+        assert db.poll(mut s,2)?.len() == 2
+        let fresh = db.subscribe(sql)?
+        check_spilled(mut db,tmp.join("scratch")?,"SELECT sku, SUM(price) FROM Product GROUP BY sku",[])?
+        assert s.total("x") == fresh.total("x") && s.total("y") == fresh.total("y")
+        assert s.total("x") == .Some(Aggregate { count: 3, sum: std.i64.MAX })
+    }
+}
