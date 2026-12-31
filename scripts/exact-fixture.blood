@@ -228,7 +228,7 @@ priv struct FirstQuery {
 }
 
 priv fn first_query(path: str, mode: str, shape: str, filtered: bool) -> FirstQuery
-    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     let opts = vein.SearchOptions { kind: "Doc", vector_field: "vec", dimensions: 384, storage: .Packed }
     if mode == "flat" { opts.storage = .Flat }
     let policy = vein.SearchPolicy {}
@@ -242,6 +242,7 @@ priv fn first_query(path: str, mode: str, shape: str, filtered: bool) -> FirstQu
     }
     let work = vein.SearchWork {}
     let start = std.perf.now_ns()
+    let first = FirstQuery { setup_ns: 0, query_ns: 0, reads: 0, hits: [] }
     let db = vein.Database.open(path)?
     {
         errdefer db.close_quiet()
@@ -252,9 +253,10 @@ priv fn first_query(path: str, mode: str, shape: str, filtered: bool) -> FirstQu
         let expected: u64 = if filtered { 512 } else { 4096 }
         if hits.len() != 5 || work.qualified != expected ||
             (mode == "bounded" && work.strategy != .BoundedExact) { fail Failure.WrongResult }
-        db.close()?
-        return FirstQuery { setup_ns: ready-start, query_ns: stop-ready, reads: work.source_reads, hits: move hits }
+        first = FirstQuery { setup_ns: ready-start, query_ns: stop-ready, reads: work.source_reads, hits: move hits }
     }
+    db.close()?
+    first
 }
 
 pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
