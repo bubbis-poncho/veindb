@@ -28,7 +28,7 @@ pub fn CountJoinWatch.logical_bytes(w: CountJoinWatch) -> u64 { w.data.bytes }
 pub fn CountJoinWatch.retained_rows(w: CountJoinWatch) -> u64 { w.data.rows.len() }
 pub fn CountJoinWatch.distinct_keys(w: CountJoinWatch) -> u64 { w.data.buckets.len() }
 
-priv fn CountJoinState.project(mut out: CountJoinState, plan: RelationalPlan, v: Vertex,
+priv fn count_join_project(mut out: CountJoinState, plan: RelationalPlan, v: Vertex,
     budget: QueryBudget) fails { Error } {
     let left = v.kind == plan.sources.left.kind
     let value = if left {
@@ -45,11 +45,11 @@ priv fn CountJoinState.project(mut out: CountJoinState, plan: RelationalPlan, v:
     out.rows.insert(v.id, CountJoinRow { left, key: move key })
 }
 
-priv fn CountJoinBucket.product(bucket: CountJoinBucket) -> u64 fails { Error } {
+priv fn count_join_product(bucket: CountJoinBucket) -> u64 fails { Error } {
     bucket.left.checked_mul(bucket.right) catch { _ => fail Error.TooLarge }
 }
 
-priv fn count_join_edit(mut buckets: Map<str,CountJoinBucket>, base: CountJoinState, row: CountJoinRow,
+priv fn count_join_edit(mut buckets: Map<str, CountJoinBucket>, base: CountJoinState, row: CountJoinRow,
     add: bool) {
     // All removals precede additions. Both counts are bounded by the
     // number of retained IDs, including during a complete key replacement.
@@ -64,7 +64,7 @@ priv fn count_join_edit(mut buckets: Map<str,CountJoinBucket>, base: CountJoinSt
 
 // Replace entire key products. Separating retractions from additions handles
 // simultaneous edits to both sides and avoids overflowing a transient total.
-priv fn CountJoinState.repair(mut out: CountJoinState, base: CountJoinState, changed: Set<u64>,
+priv fn count_join_repair(mut out: CountJoinState, base: CountJoinState, changed: Set<u64>,
     budget: QueryBudget) fails { Error } {
     let bytes = base.bytes
     let rows = base.rows.len()
@@ -84,7 +84,7 @@ priv fn CountJoinState.repair(mut out: CountJoinState, base: CountJoinState, cha
     for key in out.buckets.keys_view() {
         if base.buckets.lookup(key) is .Some(old) {
             bytes -= 16 + key.len()
-            out.pairs -= old.product()?
+            out.pairs -= count_join_product(old)?
         }
     }
     charge_join(mut out.bytes, bytes, budget.max_bytes)?
@@ -92,7 +92,7 @@ priv fn CountJoinState.repair(mut out: CountJoinState, base: CountJoinState, cha
         let .Some(now) = out.buckets.lookup(key) else { fail Error.Corrupt }
         if now.left == 0 && now.right == 0 { continue }
         charge_join(mut out.bytes, 16 + key.len(), budget.max_bytes)?
-        out.pairs = out.pairs.checked_add(now.product()?) catch { _ => fail Error.TooLarge }
+        out.pairs = out.pairs.checked_add(count_join_product(now)?) catch { _ => fail Error.TooLarge }
     }
 }
 
@@ -113,14 +113,14 @@ pub fn Database.watch_count_join(mut db: Database, stmt: Select, budget: QueryBu
             remaining -= 1
             let result = try {
                 let v = decode_vertex(bytes, std.bytes.load_u64_be(k, 1))?
-                data.project(plan, v, budget)?
+                count_join_project(mut data, plan, v, budget)?
             }
             if result is .Err(e) { fault = .Some(e) }
         }
         fault.is_none()
     })?
     if fault is .Some(e) { fail e }
-    data.repair(CountJoinState {}, Set.new(), budget)?
+    count_join_repair(mut data, CountJoinState {}, Set.new(), budget)?
     CountJoinWatch { owner: db.instance, revision: db.revision()?, plan: move plan, budget, data: move data }
 }
 
@@ -130,16 +130,16 @@ priv struct CountJoinPage {
     next: CountJoinState = CountJoinState {},
 }
 
-priv fn CountJoinPage.first(mut page: CountJoinPage, id: u64) -> bool fails { Error } {
+priv fn count_join_first(mut page: CountJoinPage, id: u64) -> bool fails { Error } {
     if page.remaining == 0 { fail Error.TooLarge }
     page.remaining -= 1
     page.changed.insert(id)
 }
 
-priv fn CountJoinPage.stage(mut page: CountJoinPage, w: CountJoinWatch, event: Change) fails { Error } {
-    for id in event.deleted_ids() { let _ = page.first(id)? }
+priv fn count_join_stage(mut page: CountJoinPage, w: CountJoinWatch, event: Change) fails { Error } {
+    for id in event.deleted_ids() { let _ = count_join_first(mut page, id)? }
     for v in event.batch.vertices {
-        if page.first(v.id)? { page.next.project(w.plan, v, w.budget)? }
+        if count_join_first(mut page, v.id)? { count_join_project(mut page.next, w.plan, v, w.budget)? }
     }
 }
 
@@ -153,10 +153,10 @@ pub fn Database.poll_count_join(mut db: Database, mut w: CountJoinWatch, commits
     while pos > w.revision {
         pos -= 1
         let cached = watch_change(mut db, pos + 1)?
-        page.stage(w, cached.event)?
+        count_join_stage(mut page, w, cached.event)?
         keep_change(mut db.watch_log, move cached)
     }
-    page.next.repair(w.data, page.changed, w.budget)?
+    count_join_repair(mut page.next, w.data, page.changed, w.budget)?
     for id in page.changed.items_view() { let _ = w.data.rows.remove(id) }
     page.next.rows.for_each { id, row => w.data.rows.insert(id, row.clone()) }
     page.next.buckets.for_each { key, bucket =>
