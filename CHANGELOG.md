@@ -2,6 +2,11 @@
 
 All notable changes to **VeinDB** are documented here.
 
+## Unreleased
+
+- [Native lexical search](docs/LEXICAL.md) adds an optional standalone Blood index and committed-head projection, with operation 41 in five clients.
+- [Persistent single-word queries](docs/POSTINGS.md) reuse compressed pages within an open handle and stream oversized tails. The storage format and KV lock stay unchanged.
+
 ## [0.3.0](https://github.com/bubbis-poncho/veindb/releases/tag/v0.3.0) — Alpha
 
 - [Release measurements and upgrade guide](docs/RELEASE-0.3.0.md). Secondary index scans reuse lookup buffers and preserve the point cache.

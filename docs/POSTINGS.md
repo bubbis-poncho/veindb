@@ -17,8 +17,16 @@ let cache = db.word_index("terms")?
 let same_revision = db.search_current(cache, q)?
 ```
 
-`search_postings` reads the corpus totals and scans one prefix per distinct
-query word. It holds the matching posting lists in memory for the request.
+`search_postings` reads current corpus totals. A single distinct term uses
+pages of 128 postings with gap-encoded IDs, frequencies and lengths.
+Sorted allowlists and conservative score bounds can skip entire pages.
+Each database handle retains up to 16 lists within a 4 MiB logical budget.
+Writes invalidate that cache by KV sequence. An oversized list is counted
+in full, then its uncached tail is streamed for exact ranking. Allow extra
+space for the ID restriction, top results and allocator capacity.
+Multiword requests still load their matching posting lists. See
+[lexical search](LEXICAL.md) for bounded projections and explicit queries.
+
 `word_index` loads all lists into an immutable `SearchIndex` for repeated
 queries. Both paths avoid reading vertex records. `db.search_current`
 checks the handle identity and revision. Recreate the cache after a write

@@ -279,6 +279,7 @@ blood --frozen run web_explorer.main -- --db "$(mktemp -d)/atlas" --port 8080
 | MVCC, savepoints & 64 optimistic concurrent txns | [docs/transaction.md](docs/transaction.md) · [docs/WRITE-V2.md](docs/WRITE-V2.md) |
 | SQL, historical SQL (`AS OF`), Cypher `MATCH` & spill | [docs/query.md](docs/query.md) · [docs/relational.md](docs/relational.md) · [docs/pattern.md](docs/pattern.md) · [docs/SPILL.md](docs/SPILL.md) |
 | Live adjacency pages, reusable walks & disk projections | [docs/WALK-V2.md](docs/WALK-V2.md) · [docs/dynamic.md](docs/dynamic.md) · [docs/DISK.md](docs/DISK.md) |
+| Optional Blood lexical search, phrases, filters and excerpts | [docs/LEXICAL.md](docs/LEXICAL.md) · [Standalone examples](lexical/DEMO.md) · [Assessment](docs/WAVE-10.md) |
 | BM25 postings, HNSW/adaptive vectors, R-tree & Hybrid SQL | [docs/POSTINGS.md](docs/POSTINGS.md) · [docs/SEARCH.md](docs/SEARCH.md) · [docs/FILTERS.md](docs/FILTERS.md) · [docs/HYBRID.md](docs/HYBRID.md) |
 | Storage budgets, scale benchmarks and optional agent memory | [docs/STORAGE.md](docs/STORAGE.md) · [docs/SCALE.md](docs/SCALE.md) · [docs/MEMORY.md](docs/MEMORY.md) |
 | Branches, bitemporal SQL, differential backups & retention | [docs/history.md](docs/history.md) · [docs/BRANCHES.md](docs/BRANCHES.md) · [docs/BITEMPORAL.md](docs/BITEMPORAL.md) |
