@@ -11,6 +11,7 @@ priv struct Phrase { words: Vec<u64> = [], fallback: Vec<u64> = [] }
 
 priv struct RankPlan {
     terms: Vec<str> = [],
+    known: Map<str, u64> = Map.new(),
     words: Vec<WordPlan> = [],
     bare: u64 = 0,
     negative: Vec<str> = [],
@@ -20,8 +21,8 @@ priv struct RankPlan {
 }
 
 priv fn plan_term(index: Index, term: str, required: bool, mut plan: RankPlan,
-    mut known: Map<str, u64>, mut left: u64) -> u64 fails { Error } {
-    if known.lookup(term) is .Some(i) {
+    mut left: u64) -> u64 fails { Error } {
+    if plan.known.lookup(term) is .Some(i) {
         if required { plan.words[i].required = true }
         return i
     }
@@ -41,7 +42,7 @@ priv fn plan_term(index: Index, term: str, required: bool, mut plan: RankPlan,
         word.fields.push(FieldScore { slot, average, idf })
     }
     let i = plan.terms.len()
-    known.insert(term.clone(), i)
+    plan.known.insert(term.clone(), i)
     plan.terms.push(term.clone())
     plan.words.push(move word)
     i
@@ -51,15 +52,16 @@ priv fn rank_plan(index: Index, query: Query, mut left: u64) -> RankPlan fails {
     if query.limit == 0 || (query.text.is_empty() && query.phrases.is_empty()) { fail .Invalid }
     let analyzer = index.options.analyzer
     let plan = RankPlan {}
-    let known: Map<str, u64> = Map.new()
     charge(mut left, 256 + query.text.len() + query.exclude.len())?
     let at: u64 = 0
     while at < query.text.len() {
         let .Some(token) = next_token(query.text, analyzer, at) else { break }
         at = token.end
-        let _ = plan_term(index, token.term, query.mode == .All, mut plan, mut known, mut left)?
+        let _ = plan_term(index, token.term, query.mode == .All, mut plan, mut left)?
     }
     plan.bare = plan.terms.len()
+    // A phrase cannot silently replace an explicitly supplied bare clause.
+    if plan.bare == 0 && !query.text.is_empty() && !query.phrases.is_empty() { fail .Invalid }
     for raw in query.phrases {
         charge(mut left, 64 + raw.len())?
         let phrase = Phrase {}
@@ -68,7 +70,7 @@ priv fn rank_plan(index: Index, query: Query, mut left: u64) -> RankPlan fails {
             let .Some(token) = next_token(raw, analyzer, at) else { break }
             at = token.end
             charge(mut left, 24)?
-            let i = plan_term(index, token.term, true, mut plan, mut known, mut left)?
+            let i = plan_term(index, token.term, true, mut plan, mut left)?
             let n = phrase.words.len()
             let prefix: u64 = 0
             if n > 0 {
@@ -116,7 +118,8 @@ priv fn decode_ordinal(bytes: Vec<u8>, mut offset: u64) -> u64 {
     }
 }
 
-priv fn matches_phrase(part: IndexedValue, phrase: Phrase, terms: Vec<str>, options: Options) -> bool {
+priv fn matches_phrase(part: IndexedValue, phrase: Phrase, terms: Vec<str>, options: Options,
+    left: u64) -> bool fails { Error } {
     if part.length < phrase.words.len() { return false }
     let ordinals: Vec<u64> = []
     for i in phrase.words {
@@ -124,6 +127,7 @@ priv fn matches_phrase(part: IndexedValue, phrase: Phrase, terms: Vec<str>, opti
         ordinals.push(item.ordinal)
     }
     if ordinals.len() == 1 { return true }
+    if !options.positions && part.max_term_bytes > left { fail .TooLarge }
     let position: u64 = 0
     let prefix: u64 = 0
     for _ in 0..part.length {

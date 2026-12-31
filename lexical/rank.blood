@@ -55,7 +55,7 @@ priv fn consider(index: Index, row: IndexedDoc, plan: RankPlan, query: Query,
     }
     for phrase in plan.phrases {
         let matched = for part in row.values {
-            if matches_phrase(part, phrase, plan.terms, index.options) { break true }
+            if matches_phrase(part, phrase, plan.terms, index.options, result.left)? { break true }
         } else { false }
         if !matched { return }
     }
@@ -105,18 +105,22 @@ priv fn collect(index: Index, query: Query, plan: RankPlan, mut result: Collecto
     }
 }
 
-priv fn add_snippets(index: Index, terms: Vec<str>, max_bytes: u64, mut hit: Hit,
+priv fn add_snippets(index: Index, plan: RankPlan, max_bytes: u64, mut hit: Hit,
     mut left: u64) fails { Error } {
     let .Some(row) = index.docs.get_view(hit.id) else { fail .Invalid }
     for part in row.values {
-        let present = for term in terms {
+        let present = for term in plan.terms {
             if part.terms.contains(term) { break true }
         } else { false }
         if !present { continue }
-        if std.num.min(max_bytes, part.text.len()) > left { fail .TooLarge }
-        let excerpt = snippet(index.options.fields[part.field].name, part.text, index.options.analyzer, terms, max_bytes)
+        // Keep room for the largest temporary token throughout the scan.
+        // Only the completed excerpt stays live for the next field.
+        let available = left
+        charge(mut available, part.max_term_bytes)?
+        let excerpt = checked_snippet(index.options.fields[part.field].name, part.text,
+            index.options.analyzer, plan.known, max_bytes, mut available)?
         if excerpt.matches.is_empty() { continue }
-        charge(mut left, 96 + excerpt.field.len() + excerpt.text.len() + 16 * excerpt.matches.len())?
+        left = available + part.max_term_bytes
         hit.snippets.push(move excerpt)
     }
 }
@@ -137,7 +141,7 @@ pub fn Index.search_where(index: Index, query: Query, accept: (u64) -> bool) -> 
     let left = result.left
     for winner in result.heap.into_sorted_vec() {
         let hit = Hit { id: winner.id, score: winner.score }
-        if query.snippet_bytes > 0 { add_snippets(index, plan.terms, query.snippet_bytes, mut hit, mut left)? }
+        if query.snippet_bytes > 0 { add_snippets(index, plan, query.snippet_bytes, mut hit, mut left)? }
         out.push(move hit)
     }
     out

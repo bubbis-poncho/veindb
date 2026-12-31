@@ -1,0 +1,121 @@
+namespace lexical
+
+test "rescans budget the largest normalized token even for a four byte excerpt" {
+    let text = ""
+    for _ in 0..1024 { text.push("ABCDEFGH") }
+    text.push(" blue book")
+    let doc = Document { id: 5, values: [Value { name: "body", text }] }
+    for positions in [true, false] {
+        let index = Index.new(Options { fields: [Field { name: "body" }], positions })?
+        index.put(doc)?
+        let phrase = Query { phrases: ["blue book"], max_bytes: 1024 }
+        if positions {
+            // Positional scans only decode ordinals. No source token is copied.
+            assert index.search(phrase)?[0].id == 5
+        } else {
+            match try index.search(phrase) {
+                .Err(e) => { assert e == Error.TooLarge }
+                _ => { assert false }
+            }
+        }
+        let query = Query { text: "blue", snippet_bytes: 4, max_bytes: 1024 }
+        match try index.search(query) {
+            .Err(e) => { assert e == Error.TooLarge }
+            _ => { assert false }
+        }
+        query.max_bytes = 32768
+        let excerpt = index.search(query)?[0].snippets[0]
+        assert excerpt.start == 8193 && excerpt.text == "blue"
+        index.put(Document { id: 5, values: [Value { name: "body", text: "blue book" }] })?
+        query.max_bytes = 1024
+        assert index.search(query)?[0].snippets[0].start == 0
+        assert index.search(phrase)?[0].id == 5
+    }
+}
+
+test "dense snippet spans share the query budget across every retained winner" {
+    let index = Index.new(Options { fields: [Field { name: "body" }] })?
+    let text = ""
+    for _ in 0..64 { text.push("x ") }
+    for i in 0..3 {
+        index.put(Document { id: i, values: [Value { name: "body", text: text.clone() }] })?
+    }
+    let q = Query { text: "x", limit: 1, snippet_bytes: std.u64.MAX, max_bytes: 2048 }
+    let top = index.search(q)?
+    assert top.len() == 1 && top[0].snippets[0].matches.len() == 64
+    q.limit = 3
+    match try index.search(q) {
+        .Err(e) => { assert e == Error.TooLarge }
+        _ => { assert false }
+    }
+    q.max_bytes = 8192
+    let hits = index.search(q)?
+    assert hits.len() == 3 && hits[0].score == top[0].score
+    for i in 0..3 {
+        assert hits[i].id == i && hits[i].snippets[0].matches[63] == Span { start: 126, end: 127 }
+    }
+}
+
+test "an analyzed empty bare clause cannot quietly turn into a phrase only search" {
+    let index = Index.new(Options { fields: [Field { name: "body" }], analyzer: .Unicode })?
+    index.put(Document { id: 1, values: [Value { name: "body", text: "green tea" }] })?
+    for text in ["  ", ".", "—"] {
+        match try index.search(Query { text: text.clone(), phrases: ["green tea"] }) {
+            .Err(e) => { assert e == Error.Invalid }
+            _ => { assert false }
+        }
+    }
+    assert index.search(Query { phrases: ["green tea"] })?[0].id == 1
+}
+
+test "failed coalesced field swaps leave old membership and phrase order intact" {
+    let options = Options {
+        fields: [Field { name: "title", weight: 2.0 }, Field { name: "body" }],
+        positions: true, max_docs: 2,
+    }
+    let a = Document { id: 3, values: [Value { name: "title", text: "red blue" }] }
+    let b = Document { id: 8, values: [Value { name: "body", text: "blue red" }] }
+    let reference = Index.new(options)?
+    reference.apply([a.clone(), b.clone()], [])?
+    options.max_bytes = reference.estimated_bytes()
+    let index = Index.new(options)?
+    index.apply([a, b], [])?
+    let q = Query { phrases: ["red blue"], snippet_bytes: 16 }
+    let before = reference.search(q)?
+    let change = Document { id: 8, values: [Value { name: "title", text: "red blue" }] }
+    let oversized = Document { id: 3, values: [Value { name: "body", text: "blue red green" }] }
+    match try index.apply([change.clone(), oversized], []) {
+        .Err(e) => { assert e == Error.TooLarge }
+        _ => { assert false }
+    }
+    let after = index.search(q)?
+    assert index.estimated_bytes() == options.max_bytes && after.len() == 1
+    assert after[0].id == 3 && after[0].score == before[0].score
+    assert after[0].snippets[0].field == "title"
+    assert index.search(Query { text: "green" })?.is_empty()
+    index.apply([change, Document { id: 3, values: [Value { name: "body", text: "blue red" }] }], [])?
+    let swapped = index.search(q)?
+    assert swapped.len() == 1 && swapped[0].id == 8 && swapped[0].score == before[0].score
+    assert index.search(Query { phrases: ["blue red"] })?[0].id == 3
+}
+
+test "last token removal releases posting slots and preserves empty field statistics" {
+    let options = Options { fields: [Field { name: "body" }, Field { name: "title" }] }
+    let index = Index.new(options)?
+    index.put(Document { id: 1, values: [
+        Value { name: "body", text: "" }, Value { name: "title", text: "live" },
+    ] })?
+    let base = index.estimated_bytes()
+    let text = ""
+    for i in 0..256 { text.push("term$i ") }
+    index.put(Document { id: 2, values: [Value { name: "body", text }] })?
+    assert index.dictionaries[0].lists.len() == 256
+    index.remove(2)
+    assert index.estimated_bytes() == base && index.dictionaries[0].docs == 1
+    assert index.dictionaries[0].lists.is_empty() && index.dictionaries[0].free.is_empty()
+    assert index.search(Query { text: "live" })?[0].id == 1
+    index.put(Document { id: 2, values: [Value { name: "body", text: "term7" }] })?
+    let hit = index.search(Query { text: "term7" })?
+    let expected = std.f64.ln(2.0) * 2.2 / (1.0 + 1.2 * 1.75)
+    assert hit.len() == 1 && (hit[0].score - expected).abs() < 0.000000000001
+}

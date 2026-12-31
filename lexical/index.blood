@@ -11,6 +11,8 @@ priv struct IndexedValue {
     terms: Map<str, Occurrence> = Map.new(),
     order: Vec<u8> = [],
     length: u64 = 0,
+    // Rescans materialize one normalized token at a time.
+    max_term_bytes: u64 = 0,
 }
 
 priv struct IndexedDoc {
@@ -89,6 +91,7 @@ priv fn prepare_doc(options: Options, doc: Document, mut left: u64) -> IndexedDo
         while at < value.text.len() {
             let .Some(token) = next_token(value.text, options.analyzer, at) else { break }
             at = token.end
+            part.max_term_bytes = std.num.max(part.max_term_bytes, token.term.len())
             let item = part.terms.lookup(token.term) ?? Occurrence { count: 0, ordinal: part.terms.len() }
             if item.count == 0 { charge(mut left, 192 + 2 * token.term.len())? }
             item.count += 1
@@ -138,6 +141,13 @@ pub fn Index.remove(mut index: Index, id: u64) {
         let field = part.field
         index.dictionaries[field].docs -= 1
         index.dictionaries[field].tokens -= part.length
+        if part.length > 0 && index.dictionaries[field].tokens == 0 {
+            // A field may become empty while others keep growing. Drop its
+            // posting slots but preserve documents with a zero-length value.
+            let docs = index.dictionaries[field].docs
+            index.dictionaries[field] = Dictionary { docs }
+            continue
+        }
         for term in part.terms.keys_view() {
             let .Some(slot) = index.dictionaries[field].slots.lookup(term) else { continue }
             let _ = index.dictionaries[field].lists[slot].remove(id)
