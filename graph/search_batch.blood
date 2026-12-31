@@ -96,9 +96,10 @@ priv fn batch_plan(index: SearchIndex, queries: Vec<SearchQuery>, options: Searc
     }
     plan.reserve(filter, filter, 8)?
     if packed && pairs > 0 {
-        // Source record, parsed coordinates and normalized coordinates.
-        // The variable-length record allowance is checked at each get.
-        plan.reserve(3, dims, 16)?
+        // Original record, decoded vertex, field and two coordinate
+        // vectors. The variable-length allowance is checked at each get.
+        plan.reserve(5, 1, 192)?
+        plan.reserve(0, dims, 16)?
         let target = options.pending_limit
         if target == 0 {
             let large = std.num.min(pairs, 2047 + queries.len())

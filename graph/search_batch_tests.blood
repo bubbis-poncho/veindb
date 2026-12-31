@@ -271,3 +271,53 @@ test "batch rejects invalid dimensions, limits, text, beam, zero and nonfinite q
         }
     }
 }
+
+test "rising packed floors compact away old qualifiers but still check threshold ambiguity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-batch-compact")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let b = Batch {}
+        for id in 0..129 {
+            let vec = std.json.encode([id.to_f64() - 64.0,64.0])
+            b.vertices.push(Vertex { id, kind: "Doc", props: "{\"vec\":$vec}" })
+        }
+        db.commit(b)?
+        let oracle = db.search_index(search_config(.Flat))?
+        let index = db.search_index(search_config(.Packed))?
+        let qs: Vec<SearchQuery> = []
+        for j in 0..10 {
+            qs.push(SearchQuery { vector: [1.0,0.0], limit: 1,
+                min_cosine: if j < 8 { -1.0 } else { 0.0 }, strict_cosine: j == 9 })
+        }
+        let out = db.search_batch(index, qs, SearchBatchOptions {})?
+        batch_compare(oracle, qs, out, true)?
+        assert out.peak_pending >= 512 && out.source_reads < 5
+        assert out.hits[0][0].id == 128 && out.work[0].qualified == 129
+        assert out.work[8].qualified == 65 && out.work[9].qualified == 64
+        assert out.ambiguous[8] == 1 && out.ambiguous[9] == 1
+    }
+}
+
+test "packed batches above the enclosure dimension ceiling share exhaustive source verification" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-batch-dimension")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let n = MAX_BOUNDED_DIMENSIONS + 1
+        let vec = Vec.filled<f64>(n, 1.0)
+        let raw = std.json.encode(vec)
+        db.commit(Batch { vertices: [Vertex { id: 1, kind: "Doc", props: "{\"v\":$raw}" }] })?
+        let opts = SearchOptions { kind: "Doc", vector_field: "v", dimensions: n, storage: .Packed }
+        let index = db.search_index(opts)?
+        opts.storage = .Flat
+        let oracle = db.search_index(opts)?
+        let qs = [SearchQuery { vector: vec.clone() },SearchQuery { vector: move vec }]
+        let out = db.search_batch(index, qs, SearchBatchOptions {})?
+        batch_compare(oracle, qs, out, true)?
+        assert out.source_reads == 1 && out.work[0].strategy == .Exhaustive
+        assert out.work[0].bounded == 0 && out.work[1].source_reads == 1
+    }
+}
