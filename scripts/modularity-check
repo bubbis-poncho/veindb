@@ -84,6 +84,9 @@ def surfaces():
     check({"Database.remember", "Database.recall"} <= public.get("memory", set()),
           "missing memory entry points")
     result["memory"] = public["memory"]
+    check({"Database.projection_owner", "Database.changed_vertices", "Database.visit_vertices"} <=
+          public.get("projection_source", set()), "missing lexical bridge entry points")
+    result["projection_source"] = public["projection_source"]
     return result, known
 
 
@@ -118,6 +121,8 @@ def inventory(folder: Path, profile: str):
         with path.open("rb") as stream:
             for line in stream:
                 if line.startswith(b"@.fn_"):
+                    check(b'"lexical:lexical.' not in line and b'"vein_text:vein_text.' not in line,
+                          f"{profile}: optional lexical library leaked into consumer")
                     match = NAME.search(line)
                     if match:
                         token, package, name = match.groups()
