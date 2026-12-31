@@ -1,0 +1,68 @@
+namespace vein
+
+// A lab alternative for the same fixed bipartite history query. Keep every
+// first-side witness in external order, even when multiple paths share x.
+pub fn Database.lab_filtered(mut db: Database, p: Pattern, a: u64, b: u64, budget: QueryBudget)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    let plan = match_plan(p)?
+    if plan.segments.len() != 4 || p.fields != ["x.id"] { fail Error.InvalidRecord }
+    let s = LabBridge {}
+    if !pair_kind(mut db,a,"Project",budget,mut s.stats)? ||
+        !pair_kind(mut db,b,"Project",budget,mut s.stats)? { fail Error.InvalidRecord }
+    let near = fetch_ids(db,.Out,a,budget,mut s)?
+    let xs: Vec<u64> = []
+    let ls: Vec<u64> = []
+    let slots: Vec<u64> = []
+    for l in near {
+        if !pair_kind(mut db,l,"Tech",budget,mut s.stats)? { continue }
+        let members = fetch_ids(db,.In,l,budget,mut s)?
+        for x in members {
+            if x == a || x == b { continue }
+            if xs.len() >= 649 { fail Error.TooLarge }
+            xs.push(x)
+            ls.push(l)
+            slots.push(bridge_slot(mut s,x))
+        }
+    }
+    let rows: Vec<Vec<SqlValue>> = []
+    if !xs.is_empty() {
+        let far = fetch_ids(db,.Out,b,budget,mut s)?
+        for r in far {
+            if !pair_kind(mut db,r,"Tech",budget,mut s.stats)? { continue }
+            if s.index.len() <= 8 {
+                for x in s.index.keys_view() {
+                    pair_charge(budget,mut s.stats)?
+                    let key = relation("Uses",.Out)?
+                    key.push_u64_be(x)
+                    key.push_u64_be(r)
+                    if db.raw.contains(key)? {
+                        let .Some(i) = s.index.lookup(x) else { fail Error.Corrupt }
+                        s.rights[i].push(r)
+                    }
+                }
+            } else {
+                let members = fetch_ids(db,.In,r,budget,mut s)?
+                for x in members {
+                    if s.index.lookup(x) is .Some(i) { s.rights[i].push(r) }
+                }
+            }
+        }
+        let keys = s.index.keys_view()
+        for x in keys {
+            let .Some(i) = s.index.lookup(x) else { fail Error.Corrupt }
+            if !s.rights[i].is_empty() && !pair_kind(mut db,x,"Project",budget,mut s.stats)? {
+                s.rights[i].clear()
+            }
+        }
+        for j in 0..xs.len() {
+            for r in s.rights[slots[j]] {
+                if r == ls[j] { continue }
+                if rows.len() >= budget.max_buffered_rows || rows.len() >= budget.max_bytes/32 { fail Error.TooLarge }
+                rows.push([.UInt(xs[j])])
+            }
+        }
+    }
+    s.stats.matched = rows.len()
+    s.stats.returned = rows.len()
+    QueryResult { columns: p.columns.clone(), rows, stats: s.stats }
+}

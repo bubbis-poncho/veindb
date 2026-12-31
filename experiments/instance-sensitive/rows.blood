@@ -1,0 +1,123 @@
+namespace vein
+
+// Lab-only entry point. The caller supplies one fixed two-hop h.id statement,
+// with no sorting, limit, property access or cancellation.
+pub fn Database.lab_middle(mut db: Database, p: Pattern, budget: QueryBudget)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    let plan = match_plan(p)?
+    if p.limit != std.u64.MAX || !p.order_by.is_empty() || plan.fields.len() != 1 ||
+        plan.fields[0].owner != .End || plan.fields[0].segment != 0 ||
+        plan.fields[0].key != "id" { fail Error.InvalidRecord }
+    for arm in plan.segments {
+        if arm.min_hops != 1 || arm.max_hops != 1 { fail Error.InvalidRecord }
+    }
+    plan.fields.clear()
+    let .Some(pair) = pair_shape(plan) else { fail Error.InvalidRecord }
+    let stats = QueryStats { plan: .Primary }
+    let rows: Vec<Vec<SqlValue>> = []
+    let cap = std.num.min(budget.max_bytes / 32, budget.max_buffered_rows)
+    if pair_endpoints(mut db, plan, pair, budget, mut stats)? {
+        pair_common(mut db, plan, pair, budget, mut stats, { hub, eligible =>
+            if !eligible { true }
+            else if rows.len() == cap { false }
+            else { rows.push([.UInt(hub)]); true }
+        })?
+    }
+    stats.returned = rows.len()
+    QueryResult { columns: p.columns.clone(), rows, stats }
+}
+
+// A fixed four-hop statement on the bipartite history fixture. The right
+// half either indexes all (bridge,commit) pairs, or probes only for bridges
+// that the left expansion reaches. Keep the witness IDs in storage order.
+priv struct LabBridge {
+    index: Map<u64,u64> = Map.new(),
+    rights: Vec<Vec<u64>> = [],
+    stats: QueryStats = QueryStats { plan: .Primary },
+    cells: u64 = 0,
+}
+
+priv fn fetch_ids(db: Database, dir: Direction, src: u64, budget: QueryBudget, mut state: LabBridge)
+    -> Vec<u64> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let cursor = pair_cursor("Uses",dir,src)?
+    // This graph contains 359 vertices. No truncated page may answer a query.
+    pair_page(db.raw,mut cursor,512,budget,mut state.stats)?
+    if !cursor.done { fail Error.TooLarge }
+    move cursor.ids
+}
+
+priv fn bridge_slot(mut s: LabBridge, x: u64) -> u64 {
+    if s.index.lookup(x) is .Some(i) { return i }
+    let i = s.rights.len()
+    s.rights.push([])
+    s.index.insert(x,i)
+    i
+}
+
+pub fn Database.lab_bridge(mut db: Database, p: Pattern, a: u64, b: u64, strategy: u64,
+    budget: QueryBudget) -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    let plan = match_plan(p)?
+    if plan.segments.len() != 4 || p.fields != ["x.id"] { fail Error.InvalidRecord }
+    let s = LabBridge {}
+    if !pair_kind(mut db,a,"Project",budget,mut s.stats)? ||
+        !pair_kind(mut db,b,"Project",budget,mut s.stats)? { fail Error.InvalidRecord }
+    let probe = strategy == 2
+    let semi = strategy == 3
+    let membership: Set<u64> = Set.new()
+    let commits: Vec<u64> = []
+    let far = fetch_ids(db,.Out,b,budget,mut s)?
+    for r in far {
+        if !pair_kind(mut db,r,"Tech",budget,mut s.stats)? { continue }
+        if semi { let _ = membership.insert(r); continue }
+        commits.push(r)
+        if probe { continue }
+        let members = fetch_ids(db,.In,r,budget,mut s)?
+        for x in members {
+            if x == a || x == b { continue }
+            let i = bridge_slot(mut s,x)
+            s.rights[i].push(r)
+            s.cells += 1
+        }
+    }
+    let rows: Vec<Vec<SqlValue>> = []
+    let near = fetch_ids(db,.Out,a,budget,mut s)?
+    for l in near {
+        if !pair_kind(mut db,l,"Tech",budget,mut s.stats)? { continue }
+        let members = fetch_ids(db,.In,l,budget,mut s)?
+        for x in members {
+            if x == a || x == b { continue }
+            if semi {
+                if !pair_kind(mut db,x,"Project",budget,mut s.stats)? { continue }
+                let visits = fetch_ids(db,.Out,x,budget,mut s)?
+                for r in visits {
+                    if r == l || !membership.contains(r) { continue }
+                    if rows.len() >= budget.max_buffered_rows || rows.len() >= budget.max_bytes/32 { fail Error.TooLarge }
+                    rows.push([.UInt(x)])
+                }
+                continue
+            }
+            if probe && !s.index.contains(x) {
+                let i = bridge_slot(mut s,x)
+                for r in commits {
+                    pair_charge(budget,mut s.stats)?
+                    let key = relation("Uses",.Out)?
+                    key.push_u64_be(x)
+                    key.push_u64_be(r)
+                    if db.raw.contains(key)? { s.rights[i].push(r); s.cells += 1 }
+                }
+            }
+            if s.index.lookup(x) is .Some(i) {
+                if !pair_kind(mut db,x,"Project",budget,mut s.stats)? { continue }
+                for r in s.rights[i] {
+                    if r == l { continue }
+                    if rows.len() >= budget.max_buffered_rows || rows.len() >= budget.max_bytes/32 { fail Error.TooLarge }
+                    rows.push([.UInt(x)])
+                }
+            }
+        }
+    }
+    if s.cells > 601 { fail Error.Corrupt }
+    s.stats.matched = rows.len()
+    s.stats.returned = rows.len()
+    QueryResult { columns: p.columns.clone(), rows, stats: s.stats }
+}

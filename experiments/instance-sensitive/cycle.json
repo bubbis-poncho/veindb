@@ -1,0 +1,355 @@
+{
+  "baseline": {
+    "revision": "c50be2e9d8ecb71fecfc33c7586ec17d780cb465",
+    "commits": 121,
+    "files": 281,
+    "links": 649,
+    "input_sha256": "4409a6318cb4a9076e3e23a559f22cbb41ca83543b21b2c2c1ccad139eeef4e3"
+  },
+  "routing": "Choose the lowest number of two-hop input expansions, breaking ties in score order. No joined outputs inform the decision. Diagnostics cover every nonempty prefix of the same topologically ordered commit log and are in-sample.",
+  "prefix_diagnostics": [
+    {
+      "attribute": "directory",
+      "overlapping_prefixes": 121,
+      "chosen_events": 31064,
+      "fewest_events": 31064,
+      "suboptimal_choices": 0,
+      "losses": []
+    },
+    {
+      "attribute": "word",
+      "overlapping_prefixes": 121,
+      "chosen_events": 20558,
+      "fewest_events": 20557,
+      "suboptimal_choices": 1,
+      "losses": [
+        {
+          "prefix": 6,
+          "chosen": "commit_first_probe_attribute",
+          "events": 14,
+          "lower_event_plans": [
+            "attribute_first_probe_commit"
+          ],
+          "best_events": 13
+        }
+      ]
+    },
+    {
+      "attribute": "basename",
+      "overlapping_prefixes": 121,
+      "chosen_events": 4322,
+      "fewest_events": 4322,
+      "suboptimal_choices": 0,
+      "losses": []
+    }
+  ],
+  "counting": "Candidate events sum generated two-hop records, closure or intersection probes and any group Cartesian emissions. Common input indexing, sorting, hash construction, duplicate removal and result copies are outside the proxy. No elapsed time or RSS is measured.",
+  "cases": [
+    {
+      "window": "all",
+      "attribute": "directory",
+      "degree_scores": {
+        "commit_first_probe_attribute": 6935,
+        "attribute_first_probe_commit": 9680,
+        "group_bd": 649
+      },
+      "chosen": "group_bd",
+      "sizes": {
+        "R": 476,
+        "S": 173,
+        "T": 107,
+        "U": 174
+      },
+      "candidates": {
+        "ac_commit": 6546,
+        "ac_attribute": 9680,
+        "bd_non_test": 187,
+        "bd_test": 78,
+        "bd_labels": 649
+      },
+      "distinct_ac": 4385,
+      "distinct_bd": 63,
+      "witnesses": 4699,
+      "output_sha256": "c700bf139c81cd07d0fd65de9d761a210914d033e7bd71869e10c1cd5a76652a",
+      "candidate_events": {
+        "expand_abc_then_close": 13870,
+        "project_ac_both": 23161,
+        "group_bd": 5426,
+        "commit_first_probe_attribute": 13481,
+        "attribute_first_probe_commit": 21833
+      },
+      "least_events": [
+        "group_bd"
+      ],
+      "examples": [
+        [
+          "cabi/live.blood",
+          "cabi/live_tests.blood"
+        ],
+        [
+          "cabi/package.blood",
+          "cabi/live_tests.blood"
+        ],
+        [
+          "examples/agent-brain/main.blood",
+          "examples/agent-brain/brain_tests.blood"
+        ]
+      ]
+    },
+    {
+      "window": "all",
+      "attribute": "word",
+      "degree_scores": {
+        "commit_first_probe_attribute": 6935,
+        "attribute_first_probe_commit": 463,
+        "group_bd": 927
+      },
+      "chosen": "attribute_first_probe_commit",
+      "sizes": {
+        "R": 476,
+        "S": 173,
+        "T": 163,
+        "U": 254
+      },
+      "candidates": {
+        "ac_commit": 6546,
+        "ac_attribute": 425,
+        "bd_non_test": 461,
+        "bd_test": 238,
+        "bd_labels": 927
+      },
+      "distinct_ac": 251,
+      "distinct_bd": 149,
+      "witnesses": 376,
+      "output_sha256": "510f862f338bdbf2e0c2d9170ff14522c2cd59e660407f575f37fcdfeb16cf8f",
+      "candidate_events": {
+        "expand_abc_then_close": 17170,
+        "project_ac_both": 7823,
+        "group_bd": 1541,
+        "commit_first_probe_attribute": 14664,
+        "attribute_first_probe_commit": 998
+      },
+      "least_events": [
+        "attribute_first_probe_commit"
+      ],
+      "examples": [
+        [
+          "cabi/live.blood",
+          "cabi/live_tests.blood"
+        ],
+        [
+          "cabi/live.blood",
+          "graph/live_budget_tests.blood"
+        ],
+        [
+          "cabi/session.blood",
+          "graph/session_tests.blood"
+        ]
+      ]
+    },
+    {
+      "window": "all",
+      "attribute": "basename",
+      "degree_scores": {
+        "commit_first_probe_attribute": 6935,
+        "attribute_first_probe_commit": 81,
+        "group_bd": 649
+      },
+      "chosen": "attribute_first_probe_commit",
+      "sizes": {
+        "R": 476,
+        "S": 173,
+        "T": 107,
+        "U": 174
+      },
+      "candidates": {
+        "ac_commit": 6546,
+        "ac_attribute": 81,
+        "bd_non_test": 417,
+        "bd_test": 173,
+        "bd_labels": 649
+      },
+      "distinct_ac": 75,
+      "distinct_bd": 102,
+      "witnesses": 103,
+      "output_sha256": "9a67a8c621728631e4a2b6401512faa4c16244b75c4f4817d06e8dabfa106c07",
+      "candidate_events": {
+        "expand_abc_then_close": 13870,
+        "project_ac_both": 7097,
+        "group_bd": 925,
+        "commit_first_probe_attribute": 13481,
+        "attribute_first_probe_commit": 164
+      },
+      "least_events": [
+        "attribute_first_probe_commit"
+      ],
+      "examples": [
+        [
+          "cabi/live.blood",
+          "cabi/live_tests.blood"
+        ],
+        [
+          "cabi/session.blood",
+          "graph/session_tests.blood"
+        ],
+        [
+          "graph/adaptive_vectors.blood",
+          "graph/adaptive_vectors_tests.blood"
+        ]
+      ]
+    },
+    {
+      "window": "first_24_in_topological_log",
+      "attribute": "directory",
+      "degree_scores": {
+        "commit_first_probe_attribute": 18,
+        "attribute_first_probe_commit": 55,
+        "group_bd": 48
+      },
+      "chosen": "commit_first_probe_attribute",
+      "sizes": {
+        "R": 35,
+        "S": 13,
+        "T": 5,
+        "U": 18
+      },
+      "candidates": {
+        "ac_commit": 12,
+        "ac_attribute": 55,
+        "bd_non_test": 21,
+        "bd_test": 12,
+        "bd_labels": 48
+      },
+      "distinct_ac": 10,
+      "distinct_bd": 8,
+      "witnesses": 16,
+      "output_sha256": "5e49e8f8993fa123726aee1464b8188342369b70aab320d9d5928b51def29314",
+      "candidate_events": {
+        "expand_abc_then_close": 36,
+        "project_ac_both": 85,
+        "group_bd": 76,
+        "commit_first_probe_attribute": 30,
+        "attribute_first_probe_commit": 136
+      },
+      "least_events": [
+        "commit_first_probe_attribute"
+      ],
+      "examples": [
+        [
+          "graph/dynamic.blood",
+          "graph/dynamic_delta_tests.blood"
+        ],
+        [
+          "graph/dynamic_delta.blood",
+          "graph/dynamic_churn_tests.blood"
+        ],
+        [
+          "graph/dynamic_delta.blood",
+          "graph/dynamic_delta_tests.blood"
+        ]
+      ]
+    },
+    {
+      "window": "first_24_in_topological_log",
+      "attribute": "word",
+      "degree_scores": {
+        "commit_first_probe_attribute": 18,
+        "attribute_first_probe_commit": 20,
+        "group_bd": 72
+      },
+      "chosen": "commit_first_probe_attribute",
+      "sizes": {
+        "R": 35,
+        "S": 13,
+        "T": 9,
+        "U": 25
+      },
+      "candidates": {
+        "ac_commit": 12,
+        "ac_attribute": 17,
+        "bd_non_test": 42,
+        "bd_test": 22,
+        "bd_labels": 72
+      },
+      "distinct_ac": 8,
+      "distinct_bd": 12,
+      "witnesses": 19,
+      "output_sha256": "46a625ae686b96b3720dc2df43a55ae482be06b848e192b7705d5ac7e9ee6357",
+      "candidate_events": {
+        "expand_abc_then_close": 51,
+        "project_ac_both": 50,
+        "group_bd": 113,
+        "commit_first_probe_attribute": 32,
+        "attribute_first_probe_commit": 41
+      },
+      "least_events": [
+        "commit_first_probe_attribute"
+      ],
+      "examples": [
+        [
+          "graph/dynamic.blood",
+          "graph/dynamic_delta_tests.blood"
+        ],
+        [
+          "graph/dynamic_delta.blood",
+          "graph/dynamic_churn_tests.blood"
+        ],
+        [
+          "graph/dynamic_delta.blood",
+          "graph/dynamic_delta_tests.blood"
+        ]
+      ]
+    },
+    {
+      "window": "first_24_in_topological_log",
+      "attribute": "basename",
+      "degree_scores": {
+        "commit_first_probe_attribute": 18,
+        "attribute_first_probe_commit": 4,
+        "group_bd": 48
+      },
+      "chosen": "attribute_first_probe_commit",
+      "sizes": {
+        "R": 35,
+        "S": 13,
+        "T": 5,
+        "U": 18
+      },
+      "candidates": {
+        "ac_commit": 12,
+        "ac_attribute": 4,
+        "bd_non_test": 35,
+        "bd_test": 13,
+        "bd_labels": 48
+      },
+      "distinct_ac": 3,
+      "distinct_bd": 6,
+      "witnesses": 6,
+      "output_sha256": "b02ace98f9af11b87ec3c94d62b87ba7b56ad26c40bcb35c088623302d788f49",
+      "candidate_events": {
+        "expand_abc_then_close": 36,
+        "project_ac_both": 26,
+        "group_bd": 67,
+        "commit_first_probe_attribute": 30,
+        "attribute_first_probe_commit": 8
+      },
+      "least_events": [
+        "attribute_first_probe_commit"
+      ],
+      "examples": [
+        [
+          "graph/dynamic_delta.blood",
+          "graph/dynamic_delta_tests.blood"
+        ],
+        [
+          "graph/pair.blood",
+          "graph/pair_tests.blood"
+        ],
+        [
+          "graph/projection_directory.blood",
+          "graph/projection_directory_tests.blood"
+        ]
+      ]
+    }
+  ]
+}

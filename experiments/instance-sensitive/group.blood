@@ -1,0 +1,63 @@
+namespace vein
+
+// Temporary experiment. Restrict the optimization to an equijoin with
+// a single left-side GROUP BY key and COUNT(*). Preserve source plans,
+// validation and order. The cancellation-aware executor stays unchanged.
+pub fn Database.lab_group_count(mut db: Database, stmt: Select, budget: QueryBudget)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    if stmt.join.is_none() || stmt.membership.is_some() || stmt.group_by.is_empty() ||
+        !stmt.order_by.is_empty() || stmt.descending || stmt.limit != std.u64.MAX ||
+        stmt.terms.len() != 2 || stmt.terms[0].op != .Field ||
+        stmt.terms[1].op != .Count || stmt.terms[1].field != "*" { fail Error.InvalidRecord }
+    for p in stmt.predicates { if p.value is .Param { fail Error.InvalidRecord } }
+    let plan = plan_relations(stmt)?
+    if plan.group >= plan.sources.left.columns.len() || plan.ops[0].field != plan.group {
+        fail Error.InvalidRecord
+    }
+    let stats = QueryStats { plan: .Scan }
+    let left = relation_source(mut db, plan.sources.left, budget, mut stats, true, { _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+    let right = relation_right(mut db, plan, left, budget, mut stats, { _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+    // Same per-table accounting as scalar count. A single input row
+    // increments one bucket, whose population cannot exceed right.len().
+    let counts: Map<str, u64> = Map.new()
+    let remaining = budget.max_bytes
+    for row in right {
+        let v = row[plan.right_key]
+        if v is .Null { continue }
+        let k = sql_hash_key(v)
+        let n = counts.lookup(k) ?? 0
+        if n == 0 {
+            let bytes = 8 + k.len()
+            if counts.len() == budget.max_buffered_rows || bytes > remaining { fail Error.TooLarge }
+            remaining -= bytes
+        }
+        counts.insert(move k,n+1)
+    }
+    let groups: Map<str, u64> = Map.new()
+    let out = Relation { remaining: budget.max_bytes }
+    for row in left {
+        if row[plan.left_key] is .Null { continue }
+        let .Some(weight) = counts.lookup(sql_hash_key(row[plan.left_key])) else { continue }
+        stats.matched = stats.matched.checked_add(weight) catch { _ => fail Error.TooLarge }
+        let key = sql_hash_key(row[plan.group])
+        if groups.lookup(key) is .Some(i) {
+            let .UInt(before) = out.rows[i][1] else { fail Error.Corrupt }
+            let n = before.checked_add(weight) catch { _ => fail Error.TooLarge }
+            out.rows[i][1] = .UInt(n)
+        } else {
+            // The first actual match establishes group order, even for NULL.
+            let index = out.rows.len()
+            let cells: Vec<SqlValue> = [row[plan.group].clone(),.UInt(weight)]
+            out.add(move cells,budget.max_buffered_rows)?
+            groups.insert(move key,index)
+        }
+    }
+    stats.returned = out.rows.len()
+    QueryResult { columns: move plan.columns, rows: move out.rows, stats }
+}

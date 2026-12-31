@@ -1,0 +1,90 @@
+namespace pilot
+
+@derive(std.Json)
+priv struct GroupTimes {
+    mode: str,
+    n: u64,
+    matched: u64,
+    examined: u64,
+    groups: u64,
+    baseline_fits: bool,
+    ordinary: Vec<u64> = [],
+    frequency: Vec<u64> = [],
+}
+
+priv fn group_input(mode: str, i: u64, right: bool) -> str {
+    if mode == "g_null" {
+        let keys = ["null","null","0","1","false","true","\"0\"","\"1\""]
+        let groups = ["null","1","true","\"1\""]
+        let g = groups[(i/8)%4]
+        if i%8 == 0 { return "{\"g\":$g}" }
+        let k = keys[i%8]
+        return "{\"k\":$k,\"g\":$g}"
+    }
+    let k: u64 = if mode == "g_hot" || (mode == "g_skew" && i < 256) { 0 }
+        else if mode == "g_light" { i/2 }
+        else if mode == "g_repeat" { i%16 }
+        else if mode == "g_empty" && right { i+2048 }
+        else { i }
+    let g = i%10
+    "{\"k\":$k,\"g\":\"d-$g\"}"
+}
+
+priv fn group_trial(mut db: vein.Database, mode: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let hot = mode == "g_hot"
+    let n: u64 = if hot { 10000 } else if mode == "g_repeat" { 1024 }
+        else if mode == "g_null" { 768 } else { 2048 }
+    let expected: u64 = if hot { 100000000 } else if mode == "g_light" { 4096 }
+        else if mode == "g_skew" { 65536+1792 } else if mode == "g_repeat" { 65536 }
+        else if mode == "g_empty" { 0 } else if mode == "g_null" { 55296 } else { 2048 }
+    let batch = vein.Batch {}
+    for i in 0..n {
+        batch.vertices.push(vein.Vertex { id: i+1, kind: "A", props: group_input(mode,i,false) })
+        batch.vertices.push(vein.Vertex { id: i+1+n, kind: "B", props: group_input(mode,i,true) })
+    }
+    db.commit(batch)?
+    db.flush()?
+    let stmt = vein.Select.prepare("SELECT A.g, COUNT(*) AS n FROM A JOIN B ON A.k=B.k GROUP BY A.g")?
+    let scalar = vein.Select.prepare("SELECT COUNT(*) AS n FROM A JOIN B ON A.k=B.k")?
+    let budget = vein.QueryBudget {}
+    if !hot { budget.max_buffered_rows = 100000 }
+    let total = db.select(scalar,budget)?
+    let answer = db.lab_group_count(stmt,budget)?
+    let groups: u64 = if mode == "g_empty" { 0 } else if mode == "g_null" { 4 } else { 10 }
+    if total.rows != [[.UInt(expected)]] || total.stats.matched != expected ||
+        total.stats.examined != answer.stats.examined || total.stats.plan != answer.stats.plan ||
+        answer.stats.matched != expected || answer.stats.returned != groups ||
+        answer.rows.len() != groups { fail Failure.WrongResult }
+    if hot {
+        let refused = try { let _ = db.select(stmt,budget)?; false }
+            catch { vein.Error.TooLarge => true, e => fail e }
+        if !refused { fail Failure.WrongResult }
+        for i in 0..10 {
+            if answer.rows[i] != [.Text("d-$i"),.UInt(10000000)] { fail Failure.WrongResult }
+        }
+    }
+    let tight = budget
+    tight.max_examined = answer.stats.examined - 1
+    let blocked = try { let _ = db.lab_group_count(stmt,tight)?; false }
+        catch { vein.Error.TooLarge => true, e => fail e }
+    if !blocked { fail Failure.WrongResult }
+    let t = GroupTimes { mode: mode.clone(), n, matched: expected, examined: answer.stats.examined,
+        groups, baseline_fits: !hot }
+    for trial in 0..9 {
+        for step in 0..2 {
+            let fast = (trial+step)%2 == 0
+            if !fast && hot { continue }
+            let start = std.perf.now_ns()
+            let result = if fast { db.lab_group_count(stmt,budget)? } else { db.select(stmt,budget)? }
+            let elapsed = std.perf.now_ns()-start
+            if result.rows != answer.rows || result.columns != answer.columns || result.stats != answer.stats {
+                fail Failure.WrongResult
+            }
+            if trial != 0 {
+                if fast { t.frequency.push(elapsed) } else { t.ordinary.push(elapsed) }
+            }
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+}
