@@ -79,7 +79,7 @@ test "adjacent identical filters coalesce while permutations, subsets, misses an
         db.commit(search_fixture())?
         let oracle = db.search_index(search_config(.Flat))?
         let q = SearchQuery { vector: [1.0,0.0], limit: 1, ids: .Some([4,1,3,2,2,5,999]) }
-        let qs = [q.clone(),q.clone(),q.clone(),q.clone(),q.clone(),q.clone(),q.clone(),q.clone(),q.clone()]
+        let qs: Vec<SearchQuery> = [q.clone(),q.clone(),q.clone(),q.clone(),q.clone(),q.clone(),q.clone(),q.clone(),q.clone()]
         qs[0].min_cosine = 0.0
         qs[1].min_cosine = 0.0
         qs[1].strict_cosine = true
@@ -154,7 +154,7 @@ test "batch reservations include decoded source, filter, output, rank and scan w
         defer db.close_quiet()
         db.commit(search_fixture())?
         let q = SearchQuery { vector: [1.0,0.0], limit: std.u64.MAX, ids: .Some([4,1,2,2,3,99]) }
-        let qs = [q.clone(),q.clone()]
+        let qs: Vec<SearchQuery> = [q.clone(),q.clone()]
         for storage in [VectorStorage.Flat, .Packed] {
             let index = db.search_index(search_config(storage))?
             let out = db.search_batch(index, qs, SearchBatchOptions {})?
@@ -174,7 +174,7 @@ test "batch reservations include decoded source, filter, output, rank and scan w
         }
         let p = BatchPlan { budget: QueryBudget { max_bytes: std.u64.MAX }, packed: false, bounded: false }
         let refused = try {
-            p.reserve(0, std.u64.MAX, 8)?
+            batch_reserve(mut p, 0, std.u64.MAX, 8)?
             false
         } catch { Error.TooLarge => true, e => fail e }
         assert refused
@@ -215,7 +215,7 @@ test "invalid bounds fall back to authoritative reads and a required missing or 
         let index = db.search_index(search_config(.Packed))?
         let oracle = db.search_index(search_config(.Flat))?
         let q = SearchQuery { vector: [1.0,0.0], limit: 1 }
-        let qs = [q.clone(),q.clone(),q.clone(),q.clone(),q.clone()]
+        let qs: Vec<SearchQuery> = [q.clone(),q.clone(),q.clone(),q.clone(),q.clone()]
         index.graph.nodes[0].residual = -1.0
         index.graph.nodes[1].packed.clear()
         index.graph.nodes[2].gain = std.f64.from_bits(9218868437227405312)
@@ -280,7 +280,8 @@ test "rising packed floors compact away old qualifiers but still check threshold
         defer db.close_quiet()
         let b = Batch {}
         for id in 0..129 {
-            let vec = std.json.encode([id.to_f64() - 64.0,64.0])
+            let coordinates: Vec<f64> = [id.to_f64() - 64.0,64.0]
+            let vec = std.json.encode(coordinates)
             b.vertices.push(Vertex { id, kind: "Doc", props: "{\"vec\":$vec}" })
         }
         db.commit(b)?
@@ -314,7 +315,7 @@ test "packed batches above the enclosure dimension ceiling share exhaustive sour
         let index = db.search_index(opts)?
         opts.storage = .Flat
         let oracle = db.search_index(opts)?
-        let qs = [SearchQuery { vector: vec.clone() },SearchQuery { vector: move vec }]
+        let qs: Vec<SearchQuery> = [SearchQuery { vector: vec.clone() },SearchQuery { vector: move vec }]
         let out = db.search_batch(index, qs, SearchBatchOptions {})?
         batch_compare(oracle, qs, out, true)?
         assert out.source_reads == 1 && out.work[0].strategy == .Exhaustive

@@ -47,7 +47,7 @@ priv struct BatchPlan {
     pending_slots: u64 = 0,
 }
 
-priv fn BatchPlan.reserve(mut p: BatchPlan, rows: u64, count: u64, size: u64) fails { Error } {
+priv fn batch_reserve(mut p: BatchPlan, rows: u64, count: u64, size: u64) fails { Error } {
     if rows > p.budget.max_buffered_rows - p.rows || count > (p.budget.max_bytes - p.bytes) / size {
         fail Error.TooLarge
     }
@@ -87,19 +87,19 @@ priv fn batch_plan(index: SearchIndex, queries: Vec<SearchQuery>, options: Searc
         let k = std.num.min(q.limit, count)
         // Query state, output descriptors and work counters, normalized
         // coordinates, ranked hits and (only on bounded scans) rank floors.
-        plan.reserve(1, 1, 384)?
-        plan.reserve(0, dims, 8)?
-        plan.reserve(k, k, 32)?
-        if plan.bounded { plan.reserve(k, k, 8)? }
+        batch_reserve(mut plan, 1, 1, 384)?
+        batch_reserve(mut plan, 0, dims, 8)?
+        batch_reserve(mut plan, k, k, 32)?
+        if plan.bounded { batch_reserve(mut plan, k, k, 8)? }
         pairs += std.num.min(count, 2079 - pairs)
         ranks += std.num.min(k, 256 - ranks)
     }
-    plan.reserve(filter, filter, 8)?
+    batch_reserve(mut plan, filter, filter, 8)?
     if packed && pairs > 0 {
         // Original record, decoded vertex, field and two coordinate
         // vectors. The variable-length allowance is checked at each get.
-        plan.reserve(5, 1, 192)?
-        plan.reserve(0, dims, 16)?
+        batch_reserve(mut plan, 5, 1, 192)?
+        batch_reserve(mut plan, 0, dims, 16)?
         let target = options.pending_limit
         if target == 0 {
             let large = std.num.min(pairs, 2047 + queries.len())
@@ -108,7 +108,7 @@ priv fn batch_plan(index: SearchIndex, queries: Vec<SearchQuery>, options: Searc
         }
         plan.pending_limit = target
         plan.pending_slots = std.num.min(pairs, target - 1 + queries.len())
-        plan.reserve(plan.pending_slots, plan.pending_slots, 32)?
+        batch_reserve(mut plan, plan.pending_slots, plan.pending_slots, 32)?
     }
     plan
 }
