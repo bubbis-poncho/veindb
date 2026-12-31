@@ -55,6 +55,11 @@ test "bridge preserves ordered multiplicity, endpoint identity and kind filters 
                         assert selected.rows == [[.UInt(3)],[.UInt(4)],[.UInt(3)],[.UInt(3)],[.UInt(4)],[.UInt(4)]]
                     }
                     if a == 1 && b == 1 {
+                        assert selected.observation.operator == .BridgeIndex
+                        assert selected.observation.distinct_keys == 4 && selected.observation.witnesses == 12
+                        // One endpoint, three hubs and their kind checks,
+                        // eight members, four bridge kind checks.
+                        assert selected.stats.examined == 19 && selected.observation.peak_bytes == 496
                         assert selected.rows == [[.UInt(3)],[.UInt(4)],[.UInt(3)],[.UInt(4)]]
                     }
                     if a == 6 { assert selected.observation.operator == .BridgeEmpty && selected.stats.examined == 1 }

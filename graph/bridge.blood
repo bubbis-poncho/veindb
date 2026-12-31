@@ -170,10 +170,22 @@ priv fn bridge_rows(mut db: Database, p: Pattern, plan: MatchPlan, pair: PairSha
     let rows: Vec<Vec<SqlValue>> = []
     if bridge_kind(mut db, mut s, pair.a, plan.root.kind, cancel)? {
         bridge_arm(mut db,mut s,plan,pair,true,cancel)?
-        if !s.groups.is_empty() && bridge_kind(mut db, mut s, pair.b, plan.root.kind, cancel)? {
-            if s.groups.len() <= 8 { s.observation.operator = .BridgeProbe }
-            else { s.observation.operator = .BridgeIndex }
-            bridge_arm(mut db,mut s,plan,pair,false,cancel)?
+        if !s.groups.is_empty() && (pair.a == pair.b || bridge_kind(mut db, mut s, pair.b, plan.root.kind, cancel)?) {
+            if pair.a == pair.b {
+                // Both arms have the same kind, direction, label and
+                // anchor. Build the ordered right index from the left
+                // witnesses after releasing all input pages.
+                s.observation.operator = .BridgeIndex
+                for i in 0..s.witnesses.len() {
+                    let w = s.witnesses[i]
+                    s.right(w.slot,w.hub)?
+                    relation_poll(s.stats,cancel)?
+                }
+            } else {
+                if s.groups.len() <= 8 { s.observation.operator = .BridgeProbe }
+                else { s.observation.operator = .BridgeIndex }
+                bridge_arm(mut db,mut s,plan,pair,false,cancel)?
+            }
             rows = bridge_emit(mut db,mut s,plan.root.kind,cancel)?
         }
     }
