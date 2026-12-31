@@ -34,7 +34,7 @@ def digest(path):
 
 
 def engine():
-    paths = [Path(f) for f in ("workspace.blood", "package.lock", "scripts/graph-bench",
+    paths = [Path(f) for f in ("workspace.blood", "package.lock", "scripts/graph-bench", "scripts/graph-rss.c",
                                "experiments/graph-layout/history.py", "experiments/graph-layout/run.py")]
     for folder, pattern in [("graph", "*.blood"), ("pilot", "*.blood"), ("scripts", "graph-*.blood")]:
         paths.extend(sorted(Path(folder).glob(pattern)))
@@ -100,13 +100,10 @@ def compile_engine(root, revision, history):
 
 
 def execute(binary, case):
-    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as out:
-        with sp.Popen([binary, case, Path(tmp)/"store"], stdout=out, cwd=binary.parent.parent) as child:
-            _, status, usage = os.wait4(child.pid, 0)
-            child.returncode = os.waitstatus_to_exitcode(status)
-            check(child.returncode == 0, f"{case} exited {child.returncode}")
-        out.seek(0)
-        return [json.loads(row) for row in out], usage.ru_maxrss
+    with tempfile.TemporaryDirectory() as tmp:
+        root = binary.parent.parent
+        lines = sp.check_output([root/"rss", binary, case, Path(tmp)/"store"], cwd=root).splitlines()
+        return [json.loads(row) for row in lines[:-1]], int(lines[-1])
 
 
 def run(stream):
@@ -120,6 +117,8 @@ def run(stream):
     head = cli("git", "rev-parse", "HEAD")
     source, meta = make_source()
     with tempfile.TemporaryDirectory() as tmp:
+        sp.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "scripts/graph-rss.c",
+                "-o", Path(tmp)/"rss"], check=True)
         binaries = {v: compile_engine(Path(tmp)/v, rev, source) for v, rev in (("base", REV), ("new", head))}
         cpu = next(l.split(":", 1)[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines()
                    if l.startswith("model name"))
@@ -197,6 +196,7 @@ def verify(lines):
         validate(case, v, row["data"], [q["shared"] for q in meta["chosen"]])
         data.setdefault((case, v), []).append(row)
     check(next(lines, None) is None, "unexpected measurements")
+    check(len({r["rss_kib"] for rows in data.values() for r in rows}) > 1, "constant RSS across all cases")
     return data
 
 
