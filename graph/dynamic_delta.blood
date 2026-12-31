@@ -173,6 +173,17 @@ priv fn finish_projection_rows(mut delta: ProjectionDelta, db: Database,
     }
 }
 
+priv fn confirm_difference(p: DynamicProjection, src: u64, mut row: Adjacent) -> bool {
+    let recheck = p.removed_at.contains(row.difference)
+    for edit in row.edits {
+        if edit.id == row.difference { recheck = true }
+    }
+    if !recheck { return true }
+    let .Some(id) = first_difference(p, src, row) else { return false }
+    row.difference = id
+    true
+}
+
 priv fn publish_projection_rows(mut p: DynamicProjection, move delta: ProjectionDelta) {
     delta.membership.for_each { id, present => p.membership.insert(id, present) }
     delta.tombstones.for_each { id, rev =>
@@ -187,9 +198,12 @@ priv fn publish_projection_rows(mut p: DynamicProjection, move delta: Projection
         if item.threshold > 0 {
             old.edits = move item.row.edits
             if old.version == 0 && old.edits.is_empty() { continue }
+            if old.version != 0 && !confirm_difference(p, src, mut old) { continue }
             p.payload += adjacent_bytes(old)
             p.changed.insert(src, move old)
-        } else if projection_has_vertex(p, src) && !matches_baseline(p, src, item.row) {
+        } else if projection_has_vertex(p, src) {
+            let .Some(id) = first_difference(p, src, item.row) else { continue }
+            item.row.difference = id
             p.payload += adjacent_bytes(item.row)
             p.changed.insert(src, move item.row)
         }

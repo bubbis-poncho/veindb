@@ -67,28 +67,40 @@ priv fn visit_csr(p: DynamicProjection, mut scratch: Scratch, mut result: Walk,
     }
 }
 
+// Keep the next packed target buffered while yielding lower edited IDs.
+// The same merge drives packed walks and the exact retirement check.
+priv struct PackedCursor {
+    priv offset: u64 = 0,
+    priv id: u64 = 0,
+    priv ready: bool = false,
+    priv pos: u64 = 0,
+}
+
+@inline(always)
+priv fn next_packed(mut c: PackedCursor, p: DynamicProjection, row: Adjacent) -> Option<u64> {
+    loop {
+        if !c.ready && c.offset < row.bytes.len() {
+            c.id += next_gap(row.bytes, mut c.offset)
+            c.ready = true
+        }
+        if c.pos < row.edits.len() && (!c.ready || row.edits[c.pos].id <= c.id) {
+            let edit = row.edits[c.pos]
+            c.pos += 1
+            if c.ready && c.id == edit.id { c.ready = false }
+            if edit.present && overlay_visible(p, edit.id, edit.version) { return .Some(edit.id) }
+        } else if c.ready {
+            c.ready = false
+            if overlay_visible(p, c.id, row.version) { return .Some(c.id) }
+        } else { return .None }
+    }
+}
+
 priv fn visit_packed(p: DynamicProjection, mut scratch: Scratch, mut result: Walk,
     mut extra: Set<u64>, row: Adjacent, depth: u64, limit: u64) {
-    let offset: u64 = 0
-    let id: u64 = 0
-    let pos: u64 = 0
-    while offset < row.bytes.len() {
-        id += next_gap(row.bytes, mut offset)
-        while pos < row.edits.len() && row.edits[pos].id < id {
-            enqueue_edit(p, mut scratch, mut result, mut extra, row.edits[pos], depth, limit)
-            if result.truncated { return }
-            pos += 1
-        }
-        if pos < row.edits.len() && row.edits[pos].id == id {
-            enqueue_edit(p, mut scratch, mut result, mut extra, row.edits[pos], depth, limit)
-            pos += 1
-        } else if overlay_visible(p, id, row.version) {
-            enqueue_overlay(mut scratch, mut result, mut extra, id, overlay_slot(p.base, id), depth, limit)
-        }
-        if result.truncated { return }
-    }
-    for i in pos..row.edits.len() {
-        enqueue_edit(p, mut scratch, mut result, mut extra, row.edits[i], depth, limit)
+    let c = PackedCursor {}
+    loop {
+        let .Some(id) = next_packed(mut c, p, row) else { break }
+        enqueue_overlay(mut scratch, mut result, mut extra, id, overlay_slot(p.base, id), depth, limit)
         if result.truncated { return }
     }
 }
@@ -97,11 +109,13 @@ priv fn walk_overlay(p: DynamicProjection, mut scratch: Scratch, roots: [u64], d
     -> Walk fails { Error } {
     if limit == 0 { fail Error.InvalidLimit }
     begin_projection_scratch(mut scratch, p.base.ids.len())
-    let result = Walk { rows: Vec.with_capacity(std.num.min(128, limit)) }
+    let cap = std.num.min(limit, p.base.ids.len())
+    let result = Walk { rows: Vec.with_capacity(std.num.min(128, cap)) }
     let extra: Set<u64> = Set.new()
     for id in roots {
-        if !projection_has_vertex(p, id) { fail Error.MissingVertex }
-        enqueue_overlay(mut scratch, mut result, mut extra, id, overlay_slot(p.base, id), 0, limit)
+        let slot = overlay_slot(p.base, id)
+        if !(p.membership.lookup(id) ?? (slot != std.u32.MAX)) { fail Error.MissingVertex }
+        enqueue_overlay(mut scratch, mut result, mut extra, id, slot, 0, limit)
         if result.truncated { fail Error.InvalidLimit }
     }
     let at: u64 = 0

@@ -21,6 +21,7 @@ priv struct Adjacent {
     priv version: u64 = 0,
     priv bytes: Vec<u8> = [],
     priv degree: u64 = 0,
+    priv difference: u64 = 0,
     priv edits: Vec<ProjectionEdit> = [],
 }
 
@@ -92,21 +93,19 @@ pub fn DynamicProjection.overlay_bytes(p: DynamicProjection) -> u64 {
     p.payload
 }
 
-// An overlay can be discarded once the effective CSR row is identical.
-// Reusing a deleted vertex must never resurrect the old incident edges.
-priv fn matches_baseline(p: DynamicProjection, src: u64, row: Adjacent) -> bool {
-    if p.removed_at.contains(src) { return row.bytes.is_empty() }
-    let .Some(idx) = locate(p.base.ids, src) else { return row.bytes.is_empty() }
-    let offset: u64 = 0
-    let actual: u64 = 0
-    for i in p.base.offsets[idx].to_u64()..p.base.offsets[idx + 1].to_u64() {
-        let target = p.base.ids[p.base.targets[i].to_u64()]
-        if p.removed_at.contains(target) { continue }
-        if offset == row.bytes.len() { return false }
-        actual += next_gap(row.bytes, mut offset)
-        if actual != target { return false }
+// Find a target present in just one of the effective CSR and packed rows.
+// An unchanged differing target lets subsequent edits skip a full comparison.
+priv fn first_difference(p: DynamicProjection, src: u64, row: Adjacent) -> Option<u64> {
+    let c = PackedCursor {}
+    if !p.removed_at.contains(src) && locate(p.base.ids, src) is .Some(idx) {
+        for i in p.base.offsets[idx].to_u64()..p.base.offsets[idx + 1].to_u64() {
+            let target = p.base.ids[p.base.targets[i].to_u64()]
+            if p.removed_at.contains(target) { continue }
+            let .Some(actual) = next_packed(mut c, p, row) else { return .Some(target) }
+            if actual != target { return .Some(std.num.min(target, actual)) }
+        }
     }
-    offset == row.bytes.len()
+    next_packed(mut c, p, row)
 }
 
 priv fn read_adjacency(db: Database, p: DynamicProjection, id: u64, version: u64, cap: u64) -> Adjacent
@@ -169,11 +168,11 @@ pub fn DynamicProjection.overlay_cost(p: DynamicProjection) -> u64 {
 pub fn Database.refresh_bounded(mut db: Database, mut p: DynamicProjection, budget: ProjectionBudget)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     let head = projection_head(mut db, p)?
-    if p.overlay_cost() > budget.max_overlay_bytes || head - p.version > budget.max_replay {
+    let used = p.overlay_cost()
+    if used > budget.max_overlay_bytes || head - p.version > budget.max_replay {
         fail Error.TooLarge
     }
     let edits = budget.max_edits
-    let used = p.overlay_cost()
     let work = ProjectionRefresh { peak_overlay_bytes: used }
     if head == p.version {
         p.refresh = work
