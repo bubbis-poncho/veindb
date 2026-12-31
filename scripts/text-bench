@@ -2,7 +2,6 @@
 """Compare VeinDB direct postings on alternating, disposable stores. Pass a JSONL to replay."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import platform
 from statistics import median
@@ -34,18 +33,21 @@ def build(path, rev):
 
 
 def sample(binary, root, n, case):
-    with tempfile.TemporaryFile() as output:
-        with sp.Popen([binary, case, root/"store", str(n)], stdout=output) as child:
-            _, status, usage = os.wait4(child.pid, 0)
-            child.returncode = os.waitstatus_to_exitcode(status)
-            if child.returncode:
-                raise RuntimeError(f"{case} exited {child.returncode}")
-        output.seek(0)
-        rows = [line.split(maxsplit=1) for line in output]
+    # wait4 includes the Python launcher's pre-exec RSS on Linux. Read the
+    # executable's own high-water mark after its last timed operation instead.
+    with sp.Popen([binary, case, root/"store", str(n)], stdout=sp.PIPE, stdin=sp.PIPE) as child:
+        rows = [child.stdout.readline().split(maxsplit=1) for _ in range(1 if case == "write" else 15)]
+        if not all(rows):
+            raise RuntimeError(f"incomplete {case} response")
+        status = Path(f"/proc/{child.pid}/status").read_text()
+        peak = int(next(line.split()[1] for line in status.splitlines() if line.startswith("VmHWM:")))
+        child.stdin.close()
+        if child.wait() or child.stdout.read():
+            raise RuntimeError(f"unexpected {case} termination")
     hits = [] if case == "write" else [json.loads(row[1]) for row in rows]
     if hits and any(hit != hits[0] for hit in hits):
         raise ValueError("unstable results")
-    return dict(ns=[int(row[0]) for row in rows], rss_kib=usage.ru_maxrss, hits=hits[:1])
+    return dict(ns=[int(row[0]) for row in rows], rss_kib=peak, hits=hits[:1])
 
 
 def order():

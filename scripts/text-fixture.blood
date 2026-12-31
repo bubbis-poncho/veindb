@@ -26,10 +26,13 @@ pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
                     db.commit(batch)?
                 }
                 db.flush()?
+                db.maintain()?
             }
             db.close()?
             let elapsed = std.perf.now_ns() - start
             std.sys.Stdio.write_out("$elapsed\n")?
+            let input = std.bytes.Bytes.new()
+            let _ = std.sys.Stdio.read_in(mut input)?
             return
         }
         let db = vein.Database.open(args[1])?
@@ -49,5 +52,7 @@ pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
             }
         }
         db.close()?
+        let input = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut input)?
     }
 }
