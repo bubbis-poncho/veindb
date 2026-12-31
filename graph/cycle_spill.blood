@@ -1,0 +1,150 @@
+namespace vein
+
+// A page retains at most cap physical (source,target) entries. All three
+// nested scans release the storage iterator before another read starts.
+priv fn cycle_page(raw: StorageEngine, mut cursor: SpillCursor, width: u64,
+    cap: u64, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> Vec<CyclePair> needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let rows: Vec<CyclePair> = []
+    let next = std.bytes.Bytes.new()
+    let fault: Option<Error> = .None
+    let _ = raw.scan_each_while(.Some(cursor.start.view_of()), .Some(cursor.end.view_of()), { key, _ =>
+        if key.len() != width + 16 { fault = .Some(.Corrupt) }
+        else if rows.len() == w.budget.max_examined - w.stats.examined { fault = .Some(.TooLarge) }
+        else {
+            rows.push(CyclePair { x: std.bytes.load_u64_be(key, width), y: std.bytes.load_u64_be(key, width+8) })
+            if rows.len() == cap {
+                next.push_bytes(key)
+                next.push_byte(0)
+            }
+        }
+        fault.is_none() && rows.len() < cap
+    })?
+    if fault is .Some(e) { fail e }
+    cursor.done = next.is_empty()
+    cursor.start = move next
+    cycle_reserve(mut w, rows.len()*16, 0, 0)?
+    w.stats.inputs += rows.len()
+    w.stats.examined += rows.len()
+    cycle_poll(w.stats, cancel)?
+    rows
+}
+
+priv fn cycle_store(mut raw: StorageEngine, a: u64, c: u64, mut w: CycleWork,
+    cancel: (QueryStats) -> bool) needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let key = std.bytes.Bytes.with_capacity(17)
+    key.push_byte('P')
+    key.push_u64_be(a)
+    key.push_u64_be(c)
+    cycle_lookup(mut w, cancel)?
+    if raw.contains(key)? {
+        w.stats.duplicates += 1
+        return
+    }
+    if 18 > w.budget.max_spill_bytes - w.stats.spill_bytes { fail Error.TooLarge }
+    raw.put(key, b"1")?
+    w.stats.spill_bytes += 18
+    w.stats.distinct_pairs += 1
+}
+
+priv fn cycle_spill_rows(mut db: Database, mut raw: StorageEngine, q: CycleQuery, cap: u64,
+    mut w: CycleWork, cancel: (QueryStats) -> bool) needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let ab = relation(q.ab, .Out)?
+    let cb = relation(q.cb, .In)?
+    let cd = relation(q.cd, .Out)?
+    let ad = relation(q.ad, .Out)?
+    let first = spill_prefix(ab)?
+    while !first.done {
+        let abs = cycle_page(db.raw, mut first, ab.len(), cap, mut w, cancel)?
+        for r in abs {
+            let from_b = cb.clone()
+            from_b.push_u64_be(r.y)
+            let second = spill_prefix(from_b)?
+            while !second.done {
+                let bcs = cycle_page(db.raw, mut second, cb.len(), cap, mut w, cancel)?
+                for s in bcs {
+                    cycle_candidate(mut w, cancel)?
+                    let from_c = cd.clone()
+                    from_c.push_u64_be(s.y)
+                    let third = spill_prefix(from_c)?
+                    let found = false
+                    while !third.done && !found {
+                        let cds = cycle_page(db.raw, mut third, cd.len(), cap, mut w, cancel)?
+                        for t in cds {
+                            let key = ad.clone()
+                            key.push_u64_be(r.x)
+                            key.push_u64_be(t.y)
+                            cycle_lookup(mut w, cancel)?
+                            if db.raw.contains(key)? {
+                                // One D witness suffices for this A,B,C.
+                                cycle_store(mut raw, r.x, s.y, mut w, cancel)?
+                                found = true
+                                break
+                            }
+                        }
+                        w.used -= cds.len()*16
+                    }
+                }
+                w.used -= bcs.len()*16
+            }
+        }
+        w.used -= abs.len()*16
+    }
+}
+
+priv fn cycle_spill_run(mut db: Database, mut raw: StorageEngine, q: CycleQuery, budget: CycleBudget,
+    cancel: (QueryStats) -> bool, each: (u64, u64) -> bool)
+    -> CycleStats needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let w = CycleWork { budget, stats: CycleStats { plan: .Expand } }
+    cycle_poll(w.stats, cancel)?
+    let cap = std.num.min(128, budget.max_bytes/48)
+    cycle_spill_rows(mut db, mut raw, q, cap, mut w, cancel)?
+    cycle_poll(w.stats, cancel)?
+    raw.flush()?
+    let bad = false
+    let stopped = false
+    let _ = raw.scan_prefix_each_while(b"P", { k, v =>
+        if k.len() != 17 || v.len() != 1 { bad = true }
+        else if cancel(QueryStats { plan: .Scan, examined: w.stats.examined, matched: w.stats.distinct_pairs,
+            returned: w.stats.returned }) { stopped = true }
+        else {
+            w.stats.returned += 1
+            w.stats.stopped = !each(std.bytes.load_u64_be(k, 1), std.bytes.load_u64_be(k, 9))
+        }
+        !bad && !stopped && !w.stats.stopped
+    })?
+    if bad || (!stopped && !w.stats.stopped && w.stats.returned != w.stats.distinct_pairs) { fail Error.Corrupt }
+    if stopped {
+        fail QueryCancelled { stats: QueryStats { plan: .Scan, examined: w.stats.examined,
+            matched: w.stats.distinct_pairs, returned: w.stats.returned } }
+    }
+    w.stats
+}
+
+/// Choose a disk-backed expansion explicitly. Use an unused scratch path
+/// inside a trusted writable parent. Existing paths are never cleaned up.
+pub fn Database.cycle_spill_each(mut db: Database, path: str, q: CycleQuery, budget: CycleBudget,
+    cancel: (QueryStats) -> bool, each: (u64, u64) -> bool)
+    -> CycleStats needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled, std.sys.IoError } {
+    if q.plan != .Auto && q.plan != .Expand { fail Error.InvalidRecord }
+    if budget.max_bytes < 48 { fail Error.TooLarge }
+    std.sys.Fs.create_dir(path) catch { e => {
+        if e.kind is .Exists { fail Error.AlreadyExists }
+        fail e
+    } }
+    let report = {
+        errdefer { let _ = try std.sys.Fs.remove_tree(path) }
+        let cfg = config()
+        cfg.memtable_bytes = 65536
+        cfg.block_cache_slots = 2
+        let raw = open_engine(path, cfg, 12, false)?
+        let result = {
+            errdefer raw.close_quiet()
+            cycle_spill_run(mut db, mut raw, q, budget, cancel, each)?
+        }
+        raw.close()?
+        result
+    }
+    std.sys.Fs.remove_tree(path)?
+    report
+}

@@ -1,0 +1,220 @@
+namespace vein
+
+/// Distinct opposite vertices (A,C) with A->B<-C->D<-A. This query has
+/// set semantics. A variable can share its vertex or edge with another.
+@derive(Copy, std.Eq, std.Show)
+pub enum CyclePlan { Auto, Expand, Intersect, Group, ProbeB, ProbeD }
+
+pub struct CycleQuery {
+    pub ab: str,
+    pub cb: str,
+    pub cd: str,
+    pub ad: str,
+    pub plan: CyclePlan = .Auto,
+}
+
+@derive(Copy)
+pub struct CycleBudget {
+    pub max_bytes: u64 = 67108864,
+    pub max_examined: u64 = 1000000,
+    pub max_spill_bytes: u64 = 1073741824,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct CycleStats {
+    pub plan: CyclePlan,
+    pub examined: u64 = 0,
+    pub inputs: u64 = 0,
+    pub candidates: u64 = 0,
+    pub probes: u64 = 0,
+    pub duplicates: u64 = 0,
+    pub distinct_pairs: u64 = 0,
+    pub returned: u64 = 0,
+    pub stopped: bool = false,
+    pub peak_bytes: u64 = 0,
+    pub input_bytes: u64 = 0,
+    pub build_ns: u64 = 0,
+    pub hash_bytes: u64 = 0,
+    pub dedup_bytes: u64 = 0,
+    pub sort_bytes: u64 = 0,
+    pub spill_bytes: u64 = 0,
+    pub score_b: u64 = 0,
+    pub score_d: u64 = 0,
+    pub score_group: u64 = 0,
+}
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct CyclePair { x: u64, y: u64 }
+
+priv struct CycleWork {
+    budget: CycleBudget,
+    stats: CycleStats,
+    used: u64 = 0,
+    hashed: u64 = 0,
+    dedup: u64 = 0,
+}
+
+priv fn cycle_poll(stats: CycleStats, cancel: (QueryStats) -> bool) fails { QueryCancelled } {
+    let progress = QueryStats {
+        plan: .Scan, examined: stats.examined, matched: stats.distinct_pairs, returned: stats.returned,
+    }
+    if cancel(progress) { fail QueryCancelled { stats: progress } }
+}
+
+priv fn cycle_tick(mut w: CycleWork, cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    if w.stats.examined == w.budget.max_examined { fail Error.TooLarge }
+    w.stats.examined += 1
+    if w.stats.examined % 64 == 0 { cycle_poll(w.stats, cancel)? }
+}
+
+// Hash charges describe logical key and value payload, excluding bucket
+// capacity. A distinct pair is also a hash entry. Never count it twice.
+priv fn cycle_reserve(mut w: CycleWork, n: u64, hash: u64, unique: u64) fails { Error } {
+    if n > w.budget.max_bytes - w.used { fail Error.TooLarge }
+    w.used += n
+    w.hashed += hash
+    w.dedup += unique
+    w.stats.peak_bytes = std.num.max(w.stats.peak_bytes, w.used)
+    w.stats.hash_bytes = std.num.max(w.stats.hash_bytes, w.hashed)
+    w.stats.dedup_bytes = std.num.max(w.stats.dedup_bytes, w.dedup)
+}
+
+priv fn cycle_insert(mut set: Set<CyclePair>, key: CyclePair, mut w: CycleWork) fails { Error } {
+    if set.contains(key) {
+        w.stats.duplicates += 1
+        return
+    }
+    cycle_reserve(mut w, 16, 16, 16)?
+    let _ = set.insert(key)
+}
+
+priv struct CycleArm {
+    forward: Map<u64, Vec<u64>> = Map.new(),
+    reverse: Map<u64, Vec<u64>> = Map.new(),
+}
+
+priv fn cycle_append(mut groups: Map<u64, Vec<u64>>, key: u64, id: u64, mut w: CycleWork) fails { Error } {
+    let row = groups.remove(key) ?? []
+    if row.is_empty() { cycle_reserve(mut w, 16, 16, 0)? }
+    cycle_reserve(mut w, 8, 0, 0)?
+    row.push(id)
+    groups.insert(key, move row)
+}
+
+// Every prefix is sorted by source then target. Each forward row is
+// therefore sorted, and each target sees its sources in increasing order.
+priv fn cycle_arm(raw: StorageEngine, label: str, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> CycleArm needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let prefix = relation(label, .Out)?
+    let n = prefix.len()
+    let arm = CycleArm {}
+    let fault: Option<Error> = .None
+    let stopped: Option<QueryCancelled> = .None
+    let _ = raw.scan_prefix_each_while(prefix, { key, _ =>
+        let _ = try {
+            if key.len() != n + 16 { fail Error.Corrupt }
+            cycle_tick(mut w, cancel)?
+            w.stats.inputs += 1
+            let src = std.bytes.load_u64_be(key, n)
+            let dst = std.bytes.load_u64_be(key, n+8)
+            cycle_append(mut arm.forward, src, dst, mut w)?
+            cycle_append(mut arm.reverse, dst, src, mut w)?
+        } catch {
+            QueryCancelled { stats } => { stopped = .Some(QueryCancelled { stats }) }
+            e => { fault = .Some(e) }
+        }
+        fault.is_none() && stopped.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    if stopped is .Some(e) { fail e }
+    arm
+}
+
+// Score only the first expansion. No degree estimate can exclude an
+// answer. Saturate scores independently of the actual work counters.
+priv fn cycle_score(left: Map<u64, Vec<u64>>, right: Map<u64, Vec<u64>>,
+    mut w: CycleWork, cancel: (QueryStats) -> bool) -> u64 fails { Error, QueryCancelled } {
+    let total: u64 = 0
+    for id in left.keys_view() {
+        cycle_tick(mut w, cancel)?
+        if right.get_view(id) is .Some(r) {
+            let l = left.get_view(id) ?? fail Error.Corrupt
+            let n = l.len().checked_mul(r.len()) catch { _ => return std.u64.MAX }
+            total = total.checked_add(n) catch { _ => return std.u64.MAX }
+        }
+    }
+    total
+}
+
+priv fn cycle_choose(ab: CycleArm, cb: CycleArm, cd: CycleArm, ad: CycleArm,
+    mut w: CycleWork, cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    let b = cycle_score(ab.reverse, cb.reverse, mut w, cancel)?
+    let d = cycle_score(ad.reverse, cd.reverse, mut w, cancel)?
+    let u = cycle_score(ab.forward, ad.forward, mut w, cancel)?
+    let v = cycle_score(cb.forward, cd.forward, mut w, cancel)?
+    let group = u.checked_add(v) catch { _ => std.u64.MAX }
+    w.stats.score_b = b
+    w.stats.score_d = d
+    w.stats.score_group = group
+    w.stats.plan = if b <= d && b <= group { .ProbeB } else if d <= group { .ProbeD } else { .Group }
+}
+
+priv fn cycle_results(raw: StorageEngine, q: CycleQuery, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> Set<CyclePair> needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let start = std.perf.now_ns()
+    let ab = cycle_arm(raw, q.ab, mut w, cancel)?
+    let cb = cycle_arm(raw, q.cb, mut w, cancel)?
+    let cd = cycle_arm(raw, q.cd, mut w, cancel)?
+    let ad = cycle_arm(raw, q.ad, mut w, cancel)?
+    w.stats.build_ns = std.perf.now_ns() - start
+    w.stats.input_bytes = w.used
+    if q.plan == .Auto { cycle_choose(ab, cb, cd, ad, mut w, cancel)? }
+    let out: Set<CyclePair> = Set.new()
+    match w.stats.plan {
+        .Expand => cycle_expand(ab, cb, cd, ad, mut out, mut w, cancel)?
+        .Intersect => cycle_intersect(ab, cb, cd, ad, mut out, mut w, cancel)?
+        .Group => cycle_group(ab, cb, cd, ad, mut out, mut w, cancel)?
+        .ProbeB => cycle_probe(ab, cb, cd, ad, mut out, mut w, cancel)?
+        .ProbeD => cycle_probe(ad, cd, cb, ab, mut out, mut w, cancel)?
+        .Auto => fail Error.Corrupt
+    }
+    out
+}
+
+priv fn cycle_sorted(move pairs: Set<CyclePair>, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> Vec<CyclePair> fails { Error, QueryCancelled } {
+    // All relation maps and candidate groups are already out of scope.
+    w.used = pairs.len()*16
+    w.hashed = w.used
+    w.dedup = w.used
+    w.stats.distinct_pairs = pairs.len()
+    w.stats.sort_bytes = w.used
+    cycle_reserve(mut w, w.stats.sort_bytes, 0, 0)?
+    let ordered = pairs.items_view().to_vec()
+    ordered.sort_unstable_by { a, b =>
+        cycle_tick(mut w, cancel)?
+        if a.x != b.x { number_order(a.x, b.x) } else { number_order(a.y, b.y) }
+    }?
+    ordered
+}
+
+/// Deliver each pair once in ascending unsigned (A,C) order. Return false
+/// from each to stop successfully. Cancellation uses the query progress API.
+pub fn Database.cycle_each(db: Database, q: CycleQuery, budget: CycleBudget,
+    cancel: (QueryStats) -> bool, each: (u64, u64) -> bool)
+    -> CycleStats needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let w = CycleWork { budget, stats: CycleStats { plan: q.plan } }
+    cycle_poll(w.stats, cancel)?
+    let pairs = cycle_results(db.raw, q, mut w, cancel)?
+    let ordered = cycle_sorted(move pairs, mut w, cancel)?
+    cycle_poll(w.stats, cancel)?
+    for p in ordered {
+        w.stats.returned += 1
+        if !each(p.x, p.y) {
+            w.stats.stopped = true
+            break
+        }
+        if w.stats.returned % 64 == 0 { cycle_poll(w.stats, cancel)? }
+    }
+    w.stats
+}

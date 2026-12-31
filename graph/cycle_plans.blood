@@ -1,0 +1,141 @@
+namespace vein
+
+priv fn cycle_candidate(mut w: CycleWork, cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    cycle_tick(mut w, cancel)?
+    w.stats.candidates += 1
+}
+
+priv fn cycle_lookup(mut w: CycleWork, cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    cycle_tick(mut w, cancel)?
+    w.stats.probes += 1
+}
+
+// One logical probe, regardless of the binary search depth.
+priv fn cycle_contains(row: [u64], id: u64) -> bool {
+    let lo: u64 = 0
+    let hi = row.len()
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        if row[mid] < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo < row.len() && row[lo] == id
+}
+
+priv fn cycle_expand(ab: CycleArm, cb: CycleArm, cd: CycleArm, ad: CycleArm,
+    mut out: Set<CyclePair>, mut w: CycleWork, cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    for a in ab.forward.keys_view() {
+        let bs = ab.forward.get_view(a) ?? fail Error.Corrupt
+        for b in bs {
+            cycle_tick(mut w, cancel)?
+            let .Some(cs) = cb.reverse.get_view(b) else { continue }
+            for c in cs {
+                cycle_candidate(mut w, cancel)?
+                let .Some(ds) = cd.forward.get_view(c) else { continue }
+                for d in ds {
+                    cycle_lookup(mut w, cancel)?
+                    if ad.forward.get_view(a) is .Some(row) && cycle_contains(row.view_of(), d) {
+                        cycle_insert(mut out, CyclePair { x: a, y: c }, mut w)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Build the distinct A,C projection through a chosen middle variable.
+priv fn cycle_project(left: CycleArm, right: CycleArm, mut w: CycleWork,
+    cancel: (QueryStats) -> bool) -> Set<CyclePair> fails { Error, QueryCancelled } {
+    let pairs: Set<CyclePair> = Set.new()
+    for mid in left.reverse.keys_view() {
+        cycle_tick(mut w, cancel)?
+        let .Some(cs) = right.reverse.get_view(mid) else { continue }
+        let roots = left.reverse.get_view(mid) ?? fail Error.Corrupt
+        for a in roots {
+            for c in cs {
+                cycle_candidate(mut w, cancel)?
+                cycle_insert(mut pairs, CyclePair { x: a, y: c }, mut w)?
+            }
+        }
+    }
+    pairs
+}
+
+priv fn cycle_common(small: Set<CyclePair>, other: Set<CyclePair>,
+    mut out: Set<CyclePair>, mut w: CycleWork, cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    for key in small.items_view() {
+        cycle_lookup(mut w, cancel)?
+        if other.contains(key) { cycle_insert(mut out, key, mut w)? }
+    }
+}
+
+priv fn cycle_intersect(ab: CycleArm, cb: CycleArm, cd: CycleArm, ad: CycleArm,
+    mut out: Set<CyclePair>, mut w: CycleWork, cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    let b = cycle_project(ab, cb, mut w, cancel)?
+    let d = cycle_project(ad, cd, mut w, cancel)?
+    if b.len() < d.len() { cycle_common(b, d, mut out, mut w, cancel)? }
+    else { cycle_common(d, b, mut out, mut w, cancel)? }
+}
+
+priv fn cycle_exists(small: [u64], other: [u64], mut w: CycleWork,
+    cancel: (QueryStats) -> bool) -> bool fails { Error, QueryCancelled } {
+    for id in small {
+        cycle_lookup(mut w, cancel)?
+        if cycle_contains(other, id) { return true }
+    }
+    false
+}
+
+priv fn cycle_probe(left: CycleArm, right: CycleArm, closing: CycleArm, opening: CycleArm,
+    mut out: Set<CyclePair>, mut w: CycleWork, cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    let pairs = cycle_project(left, right, mut w, cancel)?
+    for key in pairs.items_view() {
+        cycle_tick(mut w, cancel)?
+        let .Some(xs) = opening.forward.get_view(key.x) else { continue }
+        let .Some(ys) = closing.forward.get_view(key.y) else { continue }
+        let found = if xs.len() <= ys.len() { cycle_exists(xs.view_of(), ys.view_of(), mut w, cancel)? }
+            else { cycle_exists(ys.view_of(), xs.view_of(), mut w, cancel)? }
+        if found { cycle_insert(mut out, key, mut w)? }
+    }
+}
+
+// A different diagonal. Retain the A or C vertices as witnesses grouped
+// by (B,D) so the product only expands inside common groups.
+priv fn cycle_bags(left: CycleArm, right: CycleArm, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> Map<CyclePair, Vec<u64>> fails { Error, QueryCancelled } {
+    let bags: Map<CyclePair, Vec<u64>> = Map.new()
+    for id in left.forward.keys_view() {
+        cycle_tick(mut w, cancel)?
+        let .Some(ds) = right.forward.get_view(id) else { continue }
+        let bs = left.forward.get_view(id) ?? fail Error.Corrupt
+        for b in bs {
+            for d in ds {
+                cycle_candidate(mut w, cancel)?
+                let key = CyclePair { x: b, y: d }
+                let row = bags.remove(key) ?? []
+                if row.is_empty() { cycle_reserve(mut w, 24, 24, 0)? }
+                cycle_reserve(mut w, 8, 0, 0)?
+                row.push(id)
+                bags.insert(key, move row)
+            }
+        }
+    }
+    bags
+}
+
+priv fn cycle_group(ab: CycleArm, cb: CycleArm, cd: CycleArm, ad: CycleArm,
+    mut out: Set<CyclePair>, mut w: CycleWork, cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    let left = cycle_bags(ab, ad, mut w, cancel)?
+    let right = cycle_bags(cb, cd, mut w, cancel)?
+    let keys = if left.len() <= right.len() { left.keys_view() } else { right.keys_view() }
+    for key in keys {
+        cycle_lookup(mut w, cancel)?
+        let .Some(roots) = left.get_view(key) else { continue }
+        let .Some(cs) = right.get_view(key) else { continue }
+        for a in roots {
+            for c in cs {
+                cycle_candidate(mut w, cancel)?
+                cycle_insert(mut out, CyclePair { x: a, y: c }, mut w)?
+            }
+        }
+    }
+}
