@@ -75,3 +75,102 @@ test "certified cosine breaks true ties by ID before truncating and respects can
         assert db.certified_cosine(index,q,QueryBudget {})?.ids == [1,2,3]
     }
 }
+
+test "certified comparison covers the full exponent and dimension bounds" {
+    let high = std.f64.from_bits(9218868437227405311)
+    let low = std.f64.from_bits(1)
+    let sum: Vec<u32> = Vec.filled(CERT_SUM_WORDS,0)
+    let part = cosine_part(high)
+    for _ in 0..65536 { cert_add_product(mut sum,part,part) }
+    // (2^53-1)^2 * 2^(2*2045+16) occupies exactly 4212 bits.
+    assert sum[131] == 1048575
+    let stats = QueryStats { plan: .Scan }
+    let q = SearchQuery { vector: [high,low], min_cosine: 1.0 }
+    let threshold = cert_threshold(q,stats,{ _ => false })?
+    let equal = cert_rank(2,q.vector,q.vector,stats,{ _ => false })?
+    let less = cert_rank(1,q.vector,[high,0.0],stats,{ _ => false })?
+    assert cert_compare(equal,threshold) is .Equal
+    assert cert_compare(less,threshold) is .Less && cert_better(equal,less)
+    // Signed one-unit residual in the presence of exact cancellation.
+    let a: Vec<f64> = [high,high,low]
+    let plus = cert_rank(2,a,[high,-high,low],stats,{ _ => false })?
+    let minus = cert_rank(1,a,[high,-high,-low],stats,{ _ => false })?
+    assert plus.numerator == [1] && minus.numerator == [1]
+    assert !plus.negative && minus.negative && cert_better(plus,minus)
+}
+
+test "certified comparisons distinguish neighbors of representable signed thresholds" {
+    let stats = QueryStats { plan: .Scan }
+    let q = SearchQuery { vector: [1.0,0.0,0.0,0.0] }
+    for sign in [1.0,-1.0] {
+        let rank = cert_rank(1,q.vector,[sign,1.0,1.0,1.0],stats,{ _ => false })?
+        q.min_cosine = sign * 0.5
+        let bits = q.min_cosine.to_bits()
+        assert cert_compare(rank,cert_threshold(q,stats,{ _ => false })?) is .Equal
+        q.min_cosine = std.f64.from_bits(if sign > 0.0 { bits - 1 } else { bits + 1 })
+        assert cert_compare(rank,cert_threshold(q,stats,{ _ => false })?) is .Greater
+        q.min_cosine = std.f64.from_bits(if sign > 0.0 { bits + 1 } else { bits - 1 })
+        assert cert_compare(rank,cert_threshold(q,stats,{ _ => false })?) is .Less
+    }
+}
+
+test "certified cosine checks ownership and refresh before reading active source rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-cert-refresh")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        db.commit(search_fixture())?
+        other.commit(search_fixture())?
+        let index = db.search_index(search_config(.HnswPacked))?
+        let q = SearchQuery { vector: [0.0,1.0], min_cosine: 1.0 }
+        let wrong = try { let _ = other.certified_cosine(index,q,QueryBudget {})?; false }
+            catch { Error.Conflict => true, e => fail e }
+        assert wrong
+        db.remove(1,.Restrict)?
+        db.commit(Batch { vertices: [
+            Vertex { id: 2, kind: "Doc", props: r#"{"vec":[0,1]}"# },
+            Vertex { id: 5, kind: "Doc", props: r#"{"vec":[0,7]}"# },
+        ] })?
+        let stale = try { let _ = db.certified_cosine(index,q,QueryBudget {})?; false }
+            catch { Error.Conflict => true, e => fail e }
+        assert stale
+        let update = db.refresh_search_bounded(mut index,10)?
+        assert update.retired == 2 && update.recent == 2
+        let result = db.certified_cosine(index,q,QueryBudget {})?
+        assert result.examined == 6 && result.refined == 4 && result.ids == [2,5]
+        q.ids = .Some([5,2,1,5])
+        assert db.certified_cosine(index,q,QueryBudget {})?.ids == result.ids
+        db.raw.delete(vertex_key(2))?
+        let missing = try { let _ = db.certified_cosine(index,q,QueryBudget {})?; false }
+            catch { Error.Corrupt => true, e => fail e }
+        assert missing
+    }
+}
+
+test "certified cosine rejects malformed or approximate queries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-cert-invalid")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let index = db.search_index(search_config(.Packed))?
+        let inf = std.f64.from_bits(9218868437227405312)
+        for q in [SearchQuery {},SearchQuery { vector: [0.0,-0.0] },
+            SearchQuery { vector: [1.0] }, SearchQuery { vector: [inf,1.0] },
+            SearchQuery { vector: [1.0,0.0], text: "words" }] {
+            let refused = try { let _ = db.certified_cosine(index,q,QueryBudget {})?; false }
+                catch { Error.InvalidRecord => true, e => fail e }
+            assert refused
+        }
+        for q in [SearchQuery { vector: [1.0,0.0], ef: 5 },
+            SearchQuery { vector: [1.0,0.0], min_cosine: inf },
+            SearchQuery { vector: [1.0,0.0], limit: 0 }] {
+            let refused = try { let _ = db.certified_cosine(index,q,QueryBudget {})?; false }
+                catch { Error.InvalidLimit => true, e => fail e }
+            assert refused
+        }
+    }
+}
