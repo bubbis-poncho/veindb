@@ -1,0 +1,105 @@
+namespace vein
+
+// A directed ring with 64 successors and 64 predecessors per vertex.
+// Sparse external IDs exercise ordinal lookup in both directions.
+priv fn ring_id(i: u64) -> u64 { i * 4294967311 }
+
+priv fn projection_ring() -> Batch {
+    let batch = Batch {}
+    for i in 0..96 {
+        batch.vertices.push(named(ring_id(i), "ring-$i"))
+        for j in 1..65 { batch.edges.push(imports(ring_id(i), ring_id((i+j)%96))) }
+    }
+    batch
+}
+
+priv fn ring_changes() -> Batch {
+    let batch = Batch { vertices: [named(7,"overflow")] }
+    for i in 0..48 {
+        batch.unlinks.push(imports(ring_id(i), ring_id(i+1)))
+        batch.edges.push(imports(ring_id(i), ring_id(i)))
+        if i%2 == 0 { batch.unlinks.push(imports(ring_id(i), ring_id(i+2))) }
+    }
+    batch.edges.push(imports(7,ring_id(10)))
+    batch.edges.push(imports(ring_id(10),7))
+    batch.edges.push(Edge { src: ring_id(90), dst: ring_id(90), label: "Other" })
+    batch
+}
+
+// Every series starts cold. Subsequent reads share generation marks, even
+// after a truncated walk. ID 90 is untouched in either projection direction.
+priv fn check_ring_walks(mut db: Database, p: DynamicProjection, reads: u64)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let rebuilt = db.project("Imports", p.dir)?
+    let reference = Scratch.new()
+    let roots: Vec<Vec<u64>> = [[ring_id(10)], [ring_id(90)], [7,ring_id(10),7,ring_id(90)]]
+    let limits: Vec<u64> = [4,9,65,97]
+    for ids in roots {
+        for limit in limits {
+            let direct = db.walk(ids, "Imports", p.dir, 3, limit)?
+            assert direct == rebuilt.walk(mut reference, ids, 3, limit)?
+            let scratch = Scratch.new()
+            for _ in 0..reads {
+                assert p.walk(mut scratch, ids, 3, limit)? == direct
+            }
+        }
+    }
+}
+
+priv fn check_ring_refresh(mut db: Database, initial: DynamicProjection, reads: u64)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let p = initial.clone()
+    let b = ProjectionBudget { expected_walks: reads, max_overlay_bytes: 65536 }
+    db.refresh_bounded(mut p, b)?
+    let work = p.last_refresh()
+    assert p.revision() == db.revision()? && work.dirty_rows >= 48
+    assert work.reread_rows + work.delta_rows == work.dirty_rows
+    assert work.compacted_rows > 0 && work.reread_edges > 0
+    if reads == 1 { assert work.delta_rows > 0 }
+    assert work.peak_overlay_bytes <= b.max_overlay_bytes && p.overlay_cost() <= work.peak_overlay_bytes
+    check_ring_walks(mut db, p, reads)?
+    // Fail during preparation of a broad replacement. The old view includes
+    // neither the link edits nor the new vertex. The exact peak succeeds.
+    let retry = initial.clone()
+    let scratch = Scratch.new()
+    let prior = retry.walk(mut scratch, [ring_id(10)], 3, 97)?
+    b.max_overlay_bytes = work.peak_overlay_bytes - 1
+    let failed: Option<()> = try db.refresh_bounded(mut retry, b)
+    assert failed.is_none() && retry.revision() == initial.revision()
+    assert retry.last_refresh() == initial.last_refresh()
+    assert retry.walk(mut scratch, [ring_id(10)], 3, 97)? == prior
+    assert (try retry.walk(mut scratch, [7], 1, 9)).is_err()
+    b.max_overlay_bytes += 1
+    db.refresh_bounded(mut retry, b)?
+    assert retry.last_refresh() == work && retry.overlay_cost() == p.overlay_cost()
+    assert retry.walk(mut scratch, [7], 3, 97)? == p.walk(mut scratch, [7], 3, 97)?
+}
+
+test "broad churn keeps cold and warm walks exact across read frequencies and directions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("delta-ring")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(projection_ring())?
+        let out = db.dynamic_project("Imports", .Out)?
+        let back = db.dynamic_project("Imports", .In)?
+        db.commit(ring_changes())?
+        let rates: Vec<u64> = [1,8,128]
+        for reads in rates {
+            check_ring_refresh(mut db, out, reads)?
+            check_ring_refresh(mut db, back, reads)?
+        }
+        db.refresh_projection(mut out)?
+        db.refresh_projection(mut back)?
+        db.remove(ring_id(10), .Cascade)?
+        db.commit(Batch {
+            vertices: [named(ring_id(10),"relinked")],
+            edges: [imports(7,ring_id(10)), imports(ring_id(10),ring_id(24))],
+        })?
+        db.refresh_projection(mut out)?
+        db.refresh_projection(mut back)?
+        check_ring_walks(mut db, out, 8)?
+        check_ring_walks(mut db, back, 8)?
+    }
+}
