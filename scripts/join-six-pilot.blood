@@ -1,0 +1,94 @@
+namespace pilot
+
+@derive(std.Json)
+priv struct SixObservation {
+    turn: u64,
+    slot: u64,
+    ns: u64,
+    rows: u64,
+    inputs: u64,
+    peak: u64,
+    examined: u64,
+    checked: bool,
+}
+
+priv fn six_contract(db: vein.Database, slot: u64, r: vein.CycleStats)
+    needs { std.sys.Fs } fails { Failure,vein.Error,kv.Error,vein.QueryCancelled } {
+    if r.returned < 4 || r.examined < 64 || r.peak_bytes == 0 { fail Failure.WrongResult }
+    let exact = vein.CycleBudget { max_bytes:r.peak_bytes,max_examined:r.examined }
+    let early = db.six_trial(slot,exact,{ _ => false },{ _,_ => false })?
+    if !early.stopped || early.returned != 1 || early.distinct_pairs != r.returned { fail Failure.WrongResult }
+    for bound in [vein.CycleBudget { max_bytes:r.peak_bytes-1,max_examined:r.examined },
+        vein.CycleBudget { max_bytes:r.peak_bytes,max_examined:r.examined-1 },
+        vein.CycleBudget { max_bytes:0 },vein.CycleBudget { max_examined:0 }] {
+        let deliveries: u64 = 0
+        let rejected = try {
+            let _ = db.six_trial(slot,bound,{ _ => false },{ _,_ => deliveries += 1; true })?
+            false
+        } catch { vein.Error.TooLarge => true, e => fail e }
+        if !rejected || deliveries != 0 { fail Failure.WrongResult }
+    }
+    for phase in 0..4 {
+        let deliveries: u64 = 0
+        let rejected = try {
+            let _ = db.six_trial(slot,exact,{ s =>
+                if phase == 0 { s.examined == 0 }
+                else if phase == 1 { s.examined == 64 }
+                else if phase == 2 { s.matched > 0 }
+                else { s.returned == 3 }
+            },{ _,_ => deliveries += 1; true })?
+            false
+        } catch { vein.QueryCancelled { stats } => stats.returned == deliveries, e => fail e }
+        if !rejected || deliveries != (if phase == 3 { 3 } else { 0 }) { fail Failure.WrongResult }
+    }
+}
+
+priv fn six_run(folder: str) needs { std.sys.Fs,std.sys.Stdio }
+    fails { Failure,vein.Error,kv.Error,std.sys.IoError,vein.QueryCancelled } {
+    let buf = std.sys.Fs.read("case.bin")?
+    let n = std.bytes.load_u64_be(buf,0)
+    let m = std.bytes.load_u64_be(buf,8)
+    let offset = 16+24*m
+    let rotation = std.bytes.load_u64_be(buf,offset)
+    let checks = std.bytes.load_u64_be(buf,offset+8) == 1
+    let tags = ["A","a","B","b","C","c"]
+    let batch = vein.Batch {}
+    for i in 0..n { batch.vertices.push(vein.Vertex { id:i,kind:"Node" }) }
+    for i in 0..m {
+        let at = 16+i*24
+        batch.edges.push(vein.Edge { src:std.bytes.load_u64_be(buf,at+8),
+            label:tags[std.bytes.load_u64_be(buf,at)].clone(),dst:std.bytes.load_u64_be(buf,at+16) })
+    }
+    let db = vein.Database.create(folder)?
+    {
+        errdefer db.close_quiet()
+        db.commit(batch)?
+        db.flush()?
+        let budget = vein.CycleBudget { max_bytes:134217728,max_examined:100000000 }
+        for turn in 0..17 {
+            for step in 0..16 {
+                let shift = if step%2 == 1 { (step+1)/2 } else { 16-step/2 }
+                let slot = (shift+turn+rotation)%16
+                let at = offset+16
+                let valid = true
+                let start = std.perf.now_ns()
+                let r = db.six_trial(slot,budget,{ _ => false },{ a,c =>
+                    if at+16 > buf.len() || a != std.bytes.load_u64_be(buf,at) ||
+                        c != std.bytes.load_u64_be(buf,at+8) { valid = false }
+                    at += 16
+                    valid
+                })?
+                let ns = std.perf.now_ns()-start
+                if !valid || at != buf.len() || r.stopped || r.returned != r.distinct_pairs ||
+                    r.returned*16 != at-offset-16 || r.inputs != m || r.peak_bytes > budget.max_bytes ||
+                    r.examined > budget.max_examined { fail Failure.WrongResult }
+                let checked = checks && turn == 0
+                if checked { six_contract(db,slot,r)? }
+                let sample = SixObservation { turn,slot,ns,rows:r.returned,inputs:r.inputs,
+                    peak:r.peak_bytes,examined:r.examined,checked }
+                std.sys.Stdio.write_out("${std.json.encode(sample)}\n")?
+            }
+        }
+    }
+    db.close()?
+}

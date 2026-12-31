@@ -1,0 +1,321 @@
+namespace vein
+
+// Scratch archive only. All three conditions must have a witness. Staging
+// finishes before delivery, so early stop observes the full distinct count.
+priv struct SixOutput {
+    pairs: Vec<CyclePair> = [],
+    ids: Vec<u64> = [],
+    hits: Vec<CyclePackedHit> = [],
+}
+
+priv struct SixArm {
+    sources: Map<u64,Vec<u64>> = Map.new(),
+    targets: Map<u64,Vec<u64>> = Map.new(),
+    postings: Map<u64,Vec<CyclePackedWord>> = Map.new(),
+}
+
+priv fn six_charge(count: u64, size: u64, mut w: CycleWork)
+    fails { Error } {
+    if count > (w.budget.max_bytes-w.used)/size { fail Error.TooLarge }
+    cycle_reserve(mut w,count*size,0,0)?
+}
+
+priv fn six_roots(arm: SixArm, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> Vec<u64> fails { Error, QueryCancelled } {
+    six_charge(arm.sources.len(),8,mut w)?
+    let ids: Vec<u64> = Vec.with_capacity(arm.sources.len())
+    for id in arm.sources.keys_view() {
+        cycle_tick(mut w,cancel)?
+        ids.push(id)
+    }
+    cycle_packed_sort(mut ids,mut w,cancel)?
+    ids
+}
+
+priv fn six_verify(arm: SixArm, a: u64, c: u64, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> bool fails { Error, QueryCancelled } {
+    cycle_tick(mut w,cancel)?
+    let .Some(xs) = arm.sources.get_view(a) else { return false }
+    cycle_tick(mut w,cancel)?
+    let .Some(ys) = arm.targets.get_view(c) else { return false }
+    if xs.len() <= ys.len() { cycle_exists(xs.view_of(),ys.view_of(),mut w,cancel)? }
+    else { cycle_exists(ys.view_of(),xs.view_of(),mut w,cancel)? }
+}
+
+priv fn six_keep(mut out: SixOutput, a: u64, c: u64, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    fails { Error, QueryCancelled } {
+    cycle_tick(mut w,cancel)?
+    cycle_reserve(mut w,16,0,0)?
+    out.pairs.push(CyclePair { x:a,y:c })
+    w.stats.distinct_pairs += 1
+}
+
+priv fn six_scalar(raw: StorageEngine, a: str, c: str, mut w: CycleWork,
+    cancel: (QueryStats) -> bool) -> SixArm needs { std.sys.Fs } fails { Error,kv.Error,QueryCancelled } {
+    let arm = SixArm {}
+    cycle_packed_source(raw,a,mut arm.sources,mut w,cancel)?
+    cycle_packed_source(raw,c,mut arm.targets,mut w,cancel)?
+    arm
+}
+
+// Use only the reverse map on the driving C arm, unlike the global controls.
+priv fn six_reverse(raw: StorageEngine, label: str, mut idx: SixArm, mut w: CycleWork,
+    cancel: (QueryStats) -> bool) needs { std.sys.Fs } fails { Error,kv.Error,QueryCancelled } {
+    let prefix = relation(label,.In)?
+    let n = prefix.len()
+    let fault: Option<Error> = .None
+    let stopped: Option<QueryCancelled> = .None
+    let _ = raw.scan_prefix_each_while(prefix,{ key,_ =>
+        let _ = try {
+            if key.len() != n+16 { fail Error.Corrupt }
+            cycle_tick(mut w,cancel)?
+            w.stats.inputs += 1
+            cycle_append(mut idx.targets,std.bytes.load_u64_be(key,n),std.bytes.load_u64_be(key,n+8),mut w)?
+        } catch {
+            QueryCancelled { stats } => { stopped = .Some(QueryCancelled { stats }) }
+            e => { fault = .Some(e) }
+        }
+        fault.is_none() && stopped.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    if stopped is .Some(e) { fail e }
+}
+
+priv fn six_fixed(raw: StorageEngine, q: CycleQuery, ae: str, ce: str,
+    mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> SixOutput needs { std.sys.Fs } fails { Error,kv.Error,QueryCancelled } {
+    let drive = SixArm {}
+    cycle_packed_source(raw,q.ab,mut drive.sources,mut w,cancel)?
+    six_reverse(raw,q.cb,mut drive,mut w,cancel)?
+    let second = six_scalar(raw,q.ad,q.cd,mut w,cancel)?
+    let third = six_scalar(raw,ae,ce,mut w,cancel)?
+    let roots = six_roots(drive,mut w,cancel)?
+    let out = SixOutput {}
+    for a in roots {
+        cycle_tick(mut w,cancel)?
+        let bs = drive.sources.get_view(a) ?? fail Error.Corrupt
+        let seen: Set<u64> = Set.new()
+        let hits: Vec<u64> = []
+        for b in bs {
+            cycle_tick(mut w,cancel)?
+            let .Some(xs) = drive.targets.get_view(b) else { continue }
+            for c in xs {
+                cycle_candidate(mut w,cancel)?
+                if seen.contains(c) { continue }
+                cycle_reserve(mut w,8,8,8)?
+                let _ = seen.insert(c)
+                if six_verify(second,a,c,mut w,cancel)? && six_verify(third,a,c,mut w,cancel)? {
+                    cycle_reserve(mut w,8,0,0)?
+                    hits.push(c)
+                }
+            }
+        }
+        cycle_packed_sort(mut hits,mut w,cancel)?
+        for c in hits { six_keep(mut out,a,c,mut w,cancel)? }
+        w.used -= 8*(seen.len()+hits.len())
+        w.hashed -= 8*seen.len()
+        w.dedup -= 8*seen.len()
+    }
+    out
+}
+
+// Run the production staged engine inside a single work budget. This keeps
+// third-condition checks out of the user's callback. Only the ordered child
+// payload survives while building the two final indexes.
+priv fn six_compose(raw: StorageEngine, q: CycleQuery, ae: str, ce: str,
+    mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> SixOutput needs { std.sys.Fs } fails { Error,kv.Error,QueryCancelled } {
+    let out = SixOutput {}
+    if q.plan == .Packed {
+        let first = try {
+            cycle_packed_results(raw,q,.Standard,mut w,{ s =>
+                cancel(QueryStats { plan:.Scan,examined:s.examined,matched:0,returned:0 })
+            })?
+        } catch {
+            QueryCancelled { stats } => fail QueryCancelled { stats:QueryStats {
+                plan:.Scan,examined:stats.examined,matched:0,returned:0 } }
+            e => fail e
+        }
+        w.stats.distinct_pairs = 0
+        w.hashed = 0
+        w.dedup = 0
+        w.used = 0
+        six_charge(first.ids.len(),8,mut w)?
+        six_charge(first.hits.len(),24,mut w)?
+        let third = six_scalar(raw,ae,ce,mut w,cancel)?
+        for h in first.hits {
+            let mask = h.bits
+            while mask != 0 {
+                cycle_tick(mut w,cancel)?
+                let c = first.ids[64*h.index+mask.trailing_zeros()]
+                if six_verify(third,h.root,c,mut w,cancel)? { six_keep(mut out,h.root,c,mut w,cancel)? }
+                mask = mask & (mask-1)
+            }
+        }
+    } else {
+        let pairs = cycle_results(raw,q,mut w,cancel)?
+        let first = try {
+            cycle_sorted(move pairs,mut w,{ s =>
+                cancel(QueryStats { plan:.Scan,examined:s.examined,matched:0,returned:0 })
+            })?
+        } catch {
+            QueryCancelled { stats } => fail QueryCancelled { stats:QueryStats {
+                plan:.Scan,examined:stats.examined,matched:0,returned:0 } }
+            e => fail e
+        }
+        w.stats.distinct_pairs = 0
+        w.hashed = 0
+        w.dedup = 0
+        w.used = 0
+        six_charge(first.len(),16,mut w)?
+        let third = six_scalar(raw,ae,ce,mut w,cancel)?
+        for p in first {
+            cycle_tick(mut w,cancel)?
+            if six_verify(third,p.x,p.y,mut w,cancel)? { six_keep(mut out,p.x,p.y,mut w,cancel)? }
+        }
+    }
+    out
+}
+
+// Apply one union of postings, masked by the preceding arm where present.
+// Only the first union can introduce new touched words.
+priv fn six_apply(arm: SixArm, a: u64, first: bool, mut target: Vec<u64>,
+    mask: [u64], mut touched: Vec<u64>, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> bool fails { Error, QueryCancelled } {
+    cycle_tick(mut w,cancel)?
+    let .Some(keys) = arm.sources.get_view(a) else { return false }
+    let any = false
+    for key in keys {
+        cycle_tick(mut w,cancel)?
+        let .Some(row) = arm.postings.get_view(key) else { continue }
+        for word in row {
+            cycle_tick(mut w,cancel)?
+            let i = word.index
+            let bits = if first { word.bits } else { word.bits & mask[i] }
+            if bits != 0 {
+                any = true
+                if first && target[i] == 0 { touched.push(i) }
+                target[i] = target[i] | bits
+            }
+        }
+    }
+    any
+}
+
+priv fn six_packed_arm(raw: StorageEngine, a: str, c: str, first: bool,
+    mut rank: CyclePackedRanks, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> SixArm needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let arm = SixArm {}
+    cycle_packed_source(raw,a,mut arm.sources,mut w,cancel)?
+    cycle_packed_targets(raw,c,first,mut rank,mut arm.postings,mut w,cancel)?
+    arm
+}
+
+priv fn six_fused(raw: StorageEngine, q: CycleQuery, ae: str, ce: str, shortest: bool,
+    mut w: CycleWork, cancel: (QueryStats) -> bool)
+    -> SixOutput needs { std.sys.Fs } fails { Error,kv.Error,QueryCancelled } {
+    let rank = CyclePackedRanks {}
+    let arms: Vec<SixArm> = []
+    arms.push(six_packed_arm(raw,q.ab,q.cb,true,mut rank,mut w,cancel)?)
+    arms.push(six_packed_arm(raw,q.ad,q.cd,false,mut rank,mut w,cancel)?)
+    arms.push(six_packed_arm(raw,ae,ce,false,mut rank,mut w,cancel)?)
+    let roots = six_roots(arms[0],mut w,cancel)?
+    let n = rank.ids.len()/64 + (if rank.ids.len()%64 == 0 { 0 } else { 1 })
+    // Three word vectors, one worst-case touched list, and two triples.
+    six_charge(n,32,mut w)?
+    six_charge(6,8,mut w)?
+    let x: Vec<u64> = Vec.with_capacity(n)
+    let y: Vec<u64> = Vec.with_capacity(n)
+    let z: Vec<u64> = Vec.with_capacity(n)
+    let touched: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        cycle_tick(mut w,cancel)?
+        x.push(0)
+        y.push(0)
+        z.push(0)
+    }
+    let order = [0u64,1,2]
+    let sizes = [0u64,0,0]
+    let out = SixOutput { ids: move rank.ids }
+    for a in roots {
+        cycle_tick(mut w,cancel)?
+        if shortest {
+            for j in 0..3 {
+                cycle_tick(mut w,cancel)?
+                sizes[j] = if arms[j].sources.get_view(a) is .Some(row) { row.len() } else { 0 }
+                order[j] = j
+                let t = j
+                while t > 0 {
+                    cycle_tick(mut w,cancel)?
+                    if sizes[order[t]] >= sizes[order[t-1]] { break }
+                    let before = order[t-1]
+                    order[t-1] = order[t]
+                    order[t] = before
+                    t -= 1
+                }
+            }
+        }
+        let ok = six_apply(arms[order[0]],a,true,mut x,y.view_of(),mut touched,mut w,cancel)? &&
+            six_apply(arms[order[1]],a,false,mut y,x.view_of(),mut touched,mut w,cancel)? &&
+            six_apply(arms[order[2]],a,false,mut z,y.view_of(),mut touched,mut w,cancel)?
+        if ok { cycle_packed_sort(mut touched,mut w,cancel)? }
+        for i in touched {
+            cycle_tick(mut w,cancel)?
+            if z[i] != 0 {
+                cycle_tick(mut w,cancel)?
+                cycle_reserve(mut w,24,0,0)?
+                out.hits.push(CyclePackedHit { root:a,index:i,bits:z[i] })
+                let count = z[i].popcount()
+                if count > std.u64.MAX-w.stats.distinct_pairs { fail Error.TooLarge }
+                w.stats.distinct_pairs += count
+            }
+            x[i] = 0
+            y[i] = 0
+            z[i] = 0
+        }
+        touched.clear()
+    }
+    out
+}
+
+pub fn Database.six_trial(db: Database, slot: u64, budget: CycleBudget,
+    cancel: (QueryStats) -> bool, each: (u64,u64) -> bool)
+    -> CycleStats needs { std.sys.Fs } fails { Error,kv.Error,QueryCancelled } {
+    if slot >= 16 { fail Error.InvalidRecord }
+    let left = ["A","B","C"]
+    let right = ["a","b","c"]
+    let i = slot%3
+    let j = (i+(if slot >= 3 && slot < 6 { 2 } else { 1 }))%3
+    let k = 3-i-j
+    let q = CycleQuery { ab:left[i].clone(),cb:right[i].clone(),ad:left[j].clone(),cd:right[j].clone(),
+        plan: if slot >= 9 { .Packed } else { .Auto } }
+    let w = CycleWork { budget,stats:CycleStats { plan:q.plan } }
+    cycle_poll(w.stats,cancel)?
+    cycle_tick(mut w,cancel)?
+    let answer = if slot < 6 {
+        six_fixed(db.raw,q,left[k],right[k],mut w,cancel)?
+    } else if slot < 12 {
+        six_compose(db.raw,q,left[k],right[k],mut w,cancel)?
+    } else {
+        six_fused(db.raw,q,left[k],right[k],slot == 15,mut w,cancel)?
+    }
+    if w.stats.distinct_pairs == 0 { cycle_poll(w.stats,cancel)? }
+    for p in answer.pairs {
+        cycle_poll(w.stats,cancel)?
+        w.stats.returned += 1
+        if !each(p.x,p.y) { w.stats.stopped = true; return w.stats }
+    }
+    for h in answer.hits {
+        let mask = h.bits
+        while mask != 0 {
+            cycle_poll(w.stats,cancel)?
+            w.stats.returned += 1
+            if !each(h.root,answer.ids[h.index*64+mask.trailing_zeros()]) {
+                w.stats.stopped = true
+                return w.stats
+            }
+            mask = mask & (mask-1)
+        }
+    }
+    w.stats
+}

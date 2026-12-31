@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Wave 26. Compare, verify or reproduce a projected three-witness query."""
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import statistics
+import struct
+import subprocess as sp
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+LAB = Path("experiments/packed-joins/three")
+sys.path.insert(0, str(LAB.resolve()))
+from join_holdout import six_cases
+import witnesses as w
+
+REV = "c10cf22053584157fc57a2fe686d6b544c385743"
+HISTORY = Path("scripts/join-six-history.json")
+PLANS = ("F012 F120 F201 F021 F102 F210 Auto01 Auto12 Auto20 Pack01 Pack12 Pack20 "
+         "Fuse012 Fuse120 Fuse201 Short").split()
+FIELDS = "turn slot ns rows inputs peak examined checked".split()
+CONTRACTS = {"directory_rare", "rotating_hub", "airports"}
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def engine():
+    files = [Path(p) for p in ("workspace.blood", "package.lock", "scripts/join-six",
+             "scripts/join-six-engine.blood", "scripts/join-six-pilot.blood", "scripts/join_holdout.py",
+             "scripts/join-airports.json", "scripts/graph-rss.c")]
+    files += [HISTORY, LAB/"witnesses.py", LAB/"final.json"]
+    for folder in ("graph", "pilot"):
+        files.extend(sorted(Path(folder).glob("*.blood")))
+    return w.fingerprint([(str(p),sha(p)) for p in files])
+
+
+def history():
+    # Keep only integer incidences in the freeze. No raw file contents or names.
+    require(w.REV == REV and w.git("rev-parse","--is-shallow-repository").strip()==b"false",
+            "regeneration requires full history and the pinned model revision")
+    result = {}
+    base = {r["name"]:r for r in json.loads((LAB/"final.json").read_text())["results"]}
+    for name,l,r in w.history():
+        require(w.fingerprint([l,r]) == base[name]["input_sha256"], "history inputs")
+        codes = [{key:i for i,key in enumerate(sorted(set().union(*(row[k] for row in l+r))))}
+                 for k in range(3)]
+        def rows(side):
+            return [[[codes[k][v] for v in xs] for k,xs in enumerate(row)] for row in side]
+        result[name] = [rows(l),rows(r)]
+    return result
+
+
+def cases():
+    for name,(l,r) in json.loads(HISTORY.read_text()).items():
+        yield name,l,r
+        freq = Counter(t for row in l+r for t in row[2])
+        def rare(xs):
+            return [(a,b,tuple(t for t in c if 2 <= freq[t] <= 8)) for a,b,c in xs]
+        yield name+"_rare",rare(l),rare(r)
+    yield from w.synthetic()
+    yield from six_cases()
+
+
+def graph(left,right):
+    keys = {}
+    edges = []
+    n = len(left)+len(right)
+    for side,rows in enumerate([left,right]):
+        for i,row in enumerate(rows):
+            require(len(row)==3,"arity")
+            for j,vals in enumerate(row):
+                require(list(vals)==sorted(set(vals)),"witness ordering")
+                for val in vals:
+                    x = keys.setdefault((j,val),n+len(keys))
+                    edges.append((2*j+side,i+side*len(left),x))
+    require(len(edges)==len(set(edges)),"input duplicates")
+    return n+len(keys),edges
+
+
+def fixtures():
+    base = {r["name"]:r for r in json.loads((LAB/"final.json").read_text())["results"]}
+    data = {}
+    for name,l,r in cases():
+        truth = w.oracle(l,r)
+        require(w.execute(l,r,"mask")==truth, (name,"model"))
+        # Direct literal condition on independent target IDs. No degrees,
+        # compressed ranks, generated graph edges or planner choices.
+        targets = [tuple(set(t) for t in row) for row in r]
+        prev = []
+        literal = []
+        for a,(x,y,z) in enumerate(l):
+            for c,(p,q,t) in enumerate(targets):
+                if not p.isdisjoint(x) and not q.isdisjoint(y):
+                    prev.append((a,c))
+                    if not t.isdisjoint(z):
+                        literal.append((a,c))
+        require(truth==literal,(name,"literal enumeration"))
+        if name in base:
+            require(w.fingerprint(truth)==base[name]["output_sha256"],(name,"frozen answer"))
+        n,e = graph(l,r)
+        meta = dict(name=name,n=n,edges=len(e),answers=len(truth),first_two=len(prev),
+                    input_sha=w.fingerprint([l,r]),ordered_sha=w.fingerprint(truth))
+        if name=="airports":
+            require((len(l),len(r),len(e),len(truth))==(768,768,10343,1897),"holdout")
+        require(name not in data, "duplicate case")
+        data[name] = (meta,[n,len(e)]+[v for edge in e for v in edge],
+                      [v for a,c in truth for v in [a,len(l)+c]])
+    require(len(data)==11 and CONTRACTS <= set(data),"coverage")
+    return data
+
+
+def prepare(root):
+    for subdir,src in (("graph","engine"), ("pilot","pilot")):
+        shutil.copyfile(Path("scripts")/("join-six-"+src+".blood"),root/subdir/"six.blood")
+    main = root/"pilot/main.blood"
+    s = main.read_text()
+    old = "pub fn main() fails { Failure,"
+    line = "let args = std.os.args()"
+    require(old in s and line in s,"pilot entry")
+    main.write_text(s.replace(old,"pub fn main() fails { vein.QueryCancelled, Failure,",1).replace(
+        line,line+'\n        if args.len() == 2 && args[0] == "six" { six_run(args[1])?; return }',1))
+
+
+def compile_engine(root,rev):
+    with tempfile.TemporaryFile() as f:
+        sp.run(["git","archive",rev],stdout=f,check=True)
+        f.seek(0)
+        sp.run(["tar","-xf","-"],stdin=f,cwd=root,check=True)
+    prepare(root)
+    sp.run(["blood","--frozen","check"],cwd=root,check=True)
+    sp.run(["blood","--frozen","lint"],cwd=root,check=True)
+    sp.run(["blood","--frozen","build","pilot.main","--release","-o","./bench"],cwd=root,check=True)
+    sp.run(["cc","-O2","-std=c11","-Wall","-Wextra","-Werror","scripts/graph-rss.c",
+            "-o",root/"rss"],check=True)
+
+
+def schedule(data):
+    for rep in range(3):
+        for name in (list(data) if rep%2==0 else reversed(list(data))):
+            yield name,rep
+
+
+def order(rep):
+    return [(t,((16-j//2 if j%2==0 else (j+1)//2)+t+rep*5)%16)
+            for t in range(17) for j in range(16)]
+
+
+def run(stream):
+    def save(obj):
+        print(json.dumps(obj,separators=(",",":")),file=stream,flush=True)
+    def cli(*args):
+        return sp.check_output(args,text=True).strip()
+    require(not cli("git","status","--porcelain","--untracked-files=no"),"tracked changes")
+    require(history()==json.loads(HISTORY.read_text()),"frozen history")
+    data = fixtures()
+    rev = cli("git","rev-parse","HEAD")
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        compile_engine(root,rev)
+        cpu = next(l.split(":",1)[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines()
+                   if l.startswith("model name"))
+        save(dict(schema=1,rev=rev,base=REV,engine=engine(),binary=sha(root/"bench"),plans=PLANS,
+                  lock=sha(Path("package.lock")),compiler=cli("blood","--version"),cpu=cpu,
+                  cpus=len(os.sched_getaffinity(0)),host=platform.platform(),sqlite=sqlite3.sqlite_version,
+                  utc=datetime.now(timezone.utc).isoformat()))
+        for name,rep in schedule(data):
+            meta,start,end = data[name]
+            checked = name in CONTRACTS and rep==0
+            values = start+[rep*5,int(checked)]+end
+            print("six",rep,name,flush=True)
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d)/"case.bin").write_bytes(struct.pack(f">{len(values)}Q",*values))
+                lines = sp.check_output([root/"rss",root/"bench","six","store"],cwd=d).splitlines()
+            save(dict(**meta,rep=rep,rss_kib=int(lines[-1]),rows=[json.loads(l) for l in lines[:-1]]))
+
+def integer(v):
+    return type(v) is int and v >= 0
+
+
+def validate(record,name,rep,meta,stable):
+    require(set(record)==set(meta)|{"rep","rss_kib","rows"} and
+            all(type(record[k]) is type(v) and record[k]==v for k,v in meta.items()) and
+            integer(record["rep"]) and record["rep"]==rep and
+            integer(record["rss_kib"]) and record["rss_kib"]>0,(name,rep,"trial"))
+    rows = record["rows"]
+    require(type(rows) is list and len(rows)==272,(name,"count"))
+    for j,(turn,slot) in zip(rows,order(rep)):
+        require(set(j)==set(FIELDS) and all(integer(j[k]) for k in FIELDS[:-1]), (name,"fields"))
+        require((j["turn"],j["slot"])==(turn,slot) and j["ns"]>0 and
+                j["checked"] is (name in CONTRACTS and rep==0 and turn==0),
+                (name,"schedule or contract"))
+        require(j["rows"]==meta["answers"] and j["inputs"]==meta["edges"] and
+                0 < j["peak"] <= 134217728 and j["inputs"] <= j["examined"] <= 100000000,
+                (name,"costs or result"))
+        charges = (j["peak"],j["examined"])
+        require(stable.setdefault((name,slot),charges)==charges,(name,slot,"unstable counters"))
+
+
+def verify(path):
+    with path.open() as f:
+        env = json.loads(next(f))
+        require(env["schema"]==1 and env["plans"]==PLANS and env["base"]==REV and
+                env["lock"]==sha(Path("package.lock")) and env["engine"]==engine() and
+                re.fullmatch("[a-f0-9]{40}",env["rev"]) and re.fullmatch("[a-f0-9]{64}",env["binary"]) and
+                "blood 0.0.28 " in env["compiler"] and env["cpu"] and env["host"] and env["sqlite"] and
+                integer(env["cpus"]) and env["cpus"]>0 and datetime.fromisoformat(env["utc"]).tzinfo,
+                "source or runtime identity")
+        data = fixtures()
+        stable = {}
+        timings = {name:[[] for _ in PLANS] for name in data}
+        for name,rep in schedule(data):
+            record = json.loads(next(f))
+            validate(record,name,rep,data[name][0],stable)
+            for j in record["rows"]:
+                if j["turn"]:
+                    timings[name][j["slot"]].append(j["ns"])
+        require(not f.read().strip(),"trailing records")
+    print("case,first_two,answers,"+",".join(PLANS))
+    for name,l in timings.items():
+        meta = data[name][0]
+        require(all(len(t)==48 for t in l),(name,"timing series"))
+        print(name,meta["first_two"],meta["answers"],*(round(statistics.median(t)/1000,1) for t in l),sep=",")
+
+
+def export_reference(name):
+    require(name in ("directory_rare","stem_word_rare"),"expected directory_rare or stem_word_rare")
+    require(history()==json.loads(HISTORY.read_text()),"frozen history")
+    paths = sorted(p for p in w.git("ls-tree","-r","--name-only",REV).decode().splitlines()
+                   if p.endswith(".blood"))
+    files = [p for p in paths if not p.endswith("_tests.blood")]
+    tests = [p for p in paths if p.endswith("_tests.blood")]
+    left,right = next((l,r) for case,l,r in cases() if case==name)
+    require((len(files),len(tests))==(len(left),len(right)),"path dictionary")
+    for a,c in w.oracle(left,right):
+        print(json.dumps(dict(reference="SQLite",rev=REV,case=name,source=files[a],test=tests[c])))
+
+
+def self_test():
+    require(w.REV==REV,"revision")
+    for rep in range(3):
+        slots = order(rep)
+        counts = Counter((a,b) for (t,a),(u,b) in zip(slots,slots[1:]) if t and t==u)
+        require(counts==Counter((a,b) for a in range(16) for b in range(16) if a!=b),"predecessors")
+    meta = fixtures()["airports"][0]
+    rows = [dict(turn=t,slot=i,ns=1,rows=meta["answers"],inputs=meta["edges"],
+                 peak=1000000,examined=50000,checked=t==0) for t,i in order(0)]
+    record = dict(**meta,rep=0,rss_kib=1,rows=rows)
+    validate(record,"airports",0,meta,{})
+    for change in ({"turn":2},{"slot":15},{"ns":0},{"ns":True},{"peak":9},{"rows":0},
+                   {"inputs":1},{"examined":100000001},{"examined":1},{"checked":False}):
+        try:
+            validate(dict(record,rows=[dict(rows[0],**change)]+rows[1:]),"airports",0,meta,{})
+        except ValueError:
+            continue
+        raise AssertionError(change)
+    print("six-edge validators and independent oracles passed")
+
+
+if __name__=="__main__":
+    if not __debug__:
+        raise RuntimeError("Enable Python assertions")
+    if len(sys.argv)==3 and sys.argv[1]=="--verify":
+        verify(Path(sys.argv[2]))
+    elif len(sys.argv)==3 and sys.argv[1]=="--pairs":
+        export_reference(sys.argv[2])
+    elif sys.argv[1:]==["--self-test"]:
+        self_test()
+    elif sys.argv[1:]==["--history"]:
+        print(json.dumps(history(),separators=(",",":")))
+    elif len(sys.argv)==1:
+        target = Path("six.jsonl")
+        with target.open("x") as stream:
+            run(stream)
+        verify(target)
+    else:
+        raise SystemExit("usage: scripts/join-six [--self-test | --verify PATH | --history | --pairs CASE]")
