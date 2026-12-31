@@ -15,21 +15,21 @@ priv struct TrailIndex {
     incident: Map<u64, Set<Vec<u8>>> = Map.new(),
 }
 
-priv fn TrailIndex.edit(mut index: TrailIndex, id: u64, key: Vec<u8>, present: bool) {
+priv fn edit_trail_incidence(mut index: TrailIndex, id: u64, key: Vec<u8>, present: bool) {
     let keys = index.incident.remove(id) ?? Set.new<Vec<u8>>()
     if present { let _ = keys.insert(key.clone()) }
     else { let _ = keys.remove(key) }
     if !keys.is_empty() { index.incident.insert(id, move keys) }
 }
 
-priv fn TrailIndex.store(mut index: TrailIndex, key: Vec<u8>, e: TrailLink) {
+priv fn store_trail_link(mut index: TrailIndex, key: Vec<u8>, e: TrailLink) {
     let present = e.left || e.right
     let old = index.links.contains(key)
     if present { index.links.insert(key.clone(), e) }
     else if old { let _ = index.links.remove(key) }
     if old == present { return }
-    index.edit(e.src, key, present)
-    if e.src != e.dst { index.edit(e.dst, key, present) }
+    edit_trail_incidence(mut index, e.src, key, present)
+    if e.src != e.dst { edit_trail_incidence(mut index, e.dst, key, present) }
 }
 
 /// Materialized count of two-step directed trails on committed main.
@@ -53,7 +53,7 @@ pub fn Database.watch_trails(mut db: Database, p: Pattern, budget: QueryBudget) 
     let stats = QueryStats { plan: .Scan }
     let index = TrailIndex {}
     let state = seed_trails(db, plan, budget, mut stats, { _ => false }, { e =>
-        index.store(trail_key(e), e)
+        store_trail_link(mut index, trail_key(e), e)
         true
     }) catch {
         QueryCancelled { .. } => fail Error.Corrupt
@@ -71,7 +71,7 @@ priv struct TrailPage {
     links: Map<Vec<u8>, TrailLink> = Map.new(),
 }
 
-priv fn TrailPage.edges(mut page: TrailPage, plan: MatchPlan, edges: Vec<Edge>, present: bool) fails { Error } {
+priv fn stage_trail_edges(mut page: TrailPage, plan: MatchPlan, edges: Vec<Edge>, present: bool) fails { Error } {
     if edges.len() > page.left { fail Error.TooLarge }
     page.left -= edges.len()
     for e in edges {
@@ -85,7 +85,7 @@ priv fn TrailPage.edges(mut page: TrailPage, plan: MatchPlan, edges: Vec<Edge>, 
     }
 }
 
-priv fn TrailPage.stage(mut page: TrailPage, plan: MatchPlan, event: Change) fails { Error } {
+priv fn stage_trail_change(mut page: TrailPage, plan: MatchPlan, event: Change) fails { Error } {
     for id in event.deleted_ids() {
         if page.left == 0 { fail Error.TooLarge }
         page.left -= 1
@@ -97,8 +97,8 @@ priv fn TrailPage.stage(mut page: TrailPage, plan: MatchPlan, event: Change) fai
         page.left -= 1
         if !page.roles.contains(v.id) { page.roles.insert(v.id, trail_roles(plan, v)?) }
     }
-    page.edges(plan, event.batch.edges, true)?
-    page.edges(plan, event.batch.unlinks, false)?
+    stage_trail_edges(mut page, plan, event.batch.edges, true)?
+    stage_trail_edges(mut page, plan, event.batch.unlinks, false)?
 }
 
 // Only leaf membership changes require revisiting incident links. A hub
@@ -127,7 +127,7 @@ priv fn final_role(page: TrailPage, w: TrailWatch, id: u64) -> TrailRoles {
     page.roles.lookup(id) ?? (w.state.roles.lookup(id) ?? TrailRoles {})
 }
 
-priv fn TrailUsage.release(mut state: TrailUsage, bytes: u64) {
+priv fn release_trail_usage(mut state: TrailUsage, bytes: u64) {
     state.rows -= 1
     state.bytes -= bytes
 }
@@ -137,12 +137,12 @@ priv fn TrailUsage.release(mut state: TrailUsage, bytes: u64) {
 priv fn trail_patch(w: TrailWatch, page: TrailPage) -> TrailState fails { Error } {
     let next = TrailState { total: w.state.total, usage: w.state.usage }
     for id in page.roles.keys_view() {
-        if w.state.roles.contains(id) { next.usage.release(16) }
+        if w.state.roles.contains(id) { release_trail_usage(mut next.usage, 16) }
         if w.state.buckets.lookup(id) is .Some(b) { next.buckets.insert(id, b) }
     }
     for key in page.links.keys_view() {
         if w.index.links.lookup(key) is .Some(e) {
-            next.usage.release(96)
+            release_trail_usage(mut next.usage, 96)
             let src = w.state.roles.lookup(e.src) ?? TrailRoles {}
             let dst = w.state.roles.lookup(e.dst) ?? TrailRoles {}
             fold_trail(mut next.buckets, w.state.buckets, w.plan, e, src, dst, false)
@@ -158,21 +158,21 @@ priv fn trail_patch(w: TrailWatch, page: TrailPage) -> TrailState fails { Error 
     // Release every old charge before admitting replacements at the cap.
     for id in next.buckets.keys_view() {
         if w.state.buckets.lookup(id) is .Some(b) {
-            next.usage.release(32)
+            release_trail_usage(mut next.usage, 32)
             if w.state.roles.lookup(id) is .Some(r) && r.hub { next.total -= trail_product(b)? }
         }
     }
     for id in page.roles.keys_view() {
-        if page.roles.lookup(id) is .Some(r) && has_trail_roles(r) { next.usage.charge(16, w.budget)? }
+        if page.roles.lookup(id) is .Some(r) && has_trail_roles(r) { charge_trail_usage(mut next.usage, 16, w.budget)? }
     }
     for key in page.links.keys_view() {
         let .Some(link) = page.links.lookup(key) else { fail Error.Corrupt }
-        if link.left || link.right { next.usage.charge(96, w.budget)? }
+        if link.left || link.right { charge_trail_usage(mut next.usage, 96, w.budget)? }
     }
     for id in next.buckets.keys_view() {
         let .Some(b) = next.buckets.lookup(id) else { fail Error.Corrupt }
         if !occupied_trail_bucket(b) { continue }
-        next.usage.charge(32, w.budget)?
+        charge_trail_usage(mut next.usage, 32, w.budget)?
         if final_role(page,w,id).hub {
             next.total = next.total.checked_add(trail_product(b)?) catch { _ => fail Error.TooLarge }
         }
@@ -191,7 +191,7 @@ pub fn Database.poll_trails(mut db: Database, mut w: TrailWatch, commits: u64) -
     while pos > w.revision {
         pos -= 1
         let cached = watch_change(mut db, pos+1)?
-        page.stage(w.plan, cached.event)?
+        stage_trail_change(mut page, w.plan, cached.event)?
         keep_change(mut db.watch_log, move cached)
     }
     trail_incident(mut page, w)?
@@ -202,7 +202,7 @@ pub fn Database.poll_trails(mut db: Database, mut w: TrailWatch, commits: u64) -
     next.buckets.for_each { id, b =>
         if occupied_trail_bucket(b) { w.state.buckets.insert(id,b) } else { let _ = w.state.buckets.remove(id) }
     }
-    page.links.for_each { key, link => w.index.store(key,link) }
+    page.links.for_each { key, link => store_trail_link(mut w.index, key,link) }
     w.state.usage = next.usage
     w.state.total = next.total
     w.revision = end

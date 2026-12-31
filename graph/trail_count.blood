@@ -107,7 +107,7 @@ priv fn fold_trail(mut buckets: Map<u64, TrailBucket>, prior: Map<u64, TrailBuck
 @derive(Copy)
 priv struct TrailUsage { rows: u64 = 0, bytes: u64 = 0 }
 
-priv fn TrailUsage.charge(mut state: TrailUsage, bytes: u64, budget: QueryBudget) fails { Error } {
+priv fn charge_trail_usage(mut state: TrailUsage, bytes: u64, budget: QueryBudget) fails { Error } {
     if state.rows == budget.max_buffered_rows || bytes > budget.max_bytes - state.bytes {
         fail Error.TooLarge
     }
@@ -147,18 +147,18 @@ priv fn seed_trails(db: Database, plan: MatchPlan, budget: QueryBudget, mut stat
                     let v = decode_vertex(data, std.bytes.load_u64_be(key, 1))?
                     let r = trail_roles(plan, v)?
                     if has_trail_roles(r) {
-                        state.usage.charge(16, budget)?
+                        charge_trail_usage(mut state.usage, 16, budget)?
                         state.roles.insert(v.id, r)
                     }
                 } else if !stopped {
                     let e = trail_link(plan, decode_edge(key, data)?, true)?
                     if e.left || e.right {
-                        if keep(e) { state.usage.charge(96, budget)? }
+                        if keep(e) { charge_trail_usage(mut state.usage, 96, budget)? }
                         let src = state.roles.lookup(e.src) ?? TrailRoles {}
                         let dst = state.roles.lookup(e.dst) ?? TrailRoles {}
                         let n = state.buckets.len()
                         fold_trail(mut state.buckets, empty, plan, e, src, dst, true)
-                        for _ in n..state.buckets.len() { state.usage.charge(32, budget)? }
+                        for _ in n..state.buckets.len() { charge_trail_usage(mut state.usage, 32, budget)? }
                     }
                 }
             }
