@@ -1,0 +1,23 @@
+namespace vein
+
+/// Prepare or refresh the declared projection once per group. Cache retention
+/// applies on failure too. Search scratch is charged to options.budget.
+pub fn Database.cached_search_batch(mut db: Database, mut cache: SearchCache,
+    queries: Vec<SearchQuery>, options: SearchBatchOptions) -> SearchBatchResult
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    search_cache_ready(mut db, mut cache)?
+    defer finish_search(mut cache)
+    db.search_batch(cache.entries[0], queries, options)?
+}
+
+/// Cancellation can stop the group before a lazy build or during the scan.
+/// As with cached_search, cache preparation itself runs to completion.
+pub fn Database.cached_search_batch_until(mut db: Database, mut cache: SearchCache,
+    queries: Vec<SearchQuery>, options: SearchBatchOptions, cancel: (QueryStats) -> bool)
+    -> SearchBatchResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let stats = QueryStats { plan: .Scan }
+    if cancel(stats) { fail QueryCancelled { stats } }
+    search_cache_ready(mut db, mut cache)?
+    defer finish_search(mut cache)
+    db.search_batch_until(cache.entries[0], queries, options, cancel)?
+}

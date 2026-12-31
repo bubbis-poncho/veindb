@@ -1,0 +1,121 @@
+namespace vein
+
+priv fn cached_batch_queries() -> Vec<SearchQuery> {
+    let qs: Vec<SearchQuery> = []
+    for i in 0..9 {
+        let q = SearchQuery { vector: [1.0, i.to_f64() - 3.0], limit: 1 + i%4,
+            min_cosine: if i%2 == 0 { 0.0 } else { -1.0 }, strict_cosine: i%3 == 0 }
+        if i >= 4 { q.ids = .Some([8,3,7,3,5,4,1,1,2,91]) }
+        qs.push(move q)
+    }
+    qs
+}
+
+priv fn check_cached_batch(mut db: Database, mut cache: SearchCache)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let fresh = db.search_index(search_config(.Flat))?
+    let qs = cached_batch_queries()
+    let got = db.cached_search_batch(mut cache, qs, SearchBatchOptions {})?
+    assert got.hits.len() == qs.len() && got.work.len() == qs.len()
+    for i in 0..qs.len() {
+        let w = SearchWork {}
+        let hits = db.search_with_policy(mut fresh, qs[i], SearchPolicy {}, mut w)?
+        assert w.qualified == got.work[i].qualified && hits.len() == got.hits[i].len()
+        for j in 0..hits.len() {
+            let actual = got.hits[i][j]
+            assert actual.id == hits[j].id && actual.score == hits[j].score
+            assert actual.cosine == hits[j].cosine && actual.lexical == hits[j].lexical
+        }
+    }
+}
+
+test "declared batches visit one generation across retired slots, tail, rebuild and retention loss" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-cache-batch")?
+        defer tmp.close_quiet()
+        let modes: Vec<VectorStorage> = [.Flat, .Packed, .Hnsw, .HnswPacked]
+        for i in 0..modes.len() {
+            let mode = modes[i]
+            let db = Database.create(tmp.join("case-$i")?)?
+            defer db.close_quiet()
+            cache_seed(mut db)?
+            let cache = SearchCache.new("rank", mode, SearchCachePolicy { max_pending: 4 })
+            check_cached_batch(mut db, mut cache)?
+            check_cached_batch(mut db, mut cache)?
+            assert cache.stats().hits == 1 && cache.stats().builds == 1
+            db.commit(Batch { vertices: [
+                Vertex { id: 2, kind: "Doc", props: r#"{"vec":[-3,1]}"# },
+                Vertex { id: 7, kind: "Doc", props: r#"{"vec":[3,-2]}"# },
+            ] })?
+            check_cached_batch(mut db, mut cache)?
+            if linked(mode) {
+                assert cache.entries[0].graph.retired == 1 && cache.entries[0].graph.recent == 2
+            }
+            db.remove(3, .Restrict)?
+            check_cached_batch(mut db, mut cache)?
+            db.commit(Batch { vertices: [
+                Vertex { id: 3, kind: "Doc", props: r#"{"vec":[1,1]}"# },
+                Vertex { id: 8, kind: "Doc", props: r#"{"vec":[-3,-2]}"# },
+                Vertex { id: 1, kind: "Other" },
+            ] })?
+            check_cached_batch(mut db, mut cache)?
+            assert cache.stats().refreshes == 3 && cache.stats().builds == 1
+            assert cache.entries[0].graph.retired == 0 && cache.entries[0].graph.recent == 0
+            db.remove(7, .Restrict)?
+            let head = db.revision()?
+            db.retain_from(head)?
+            check_cached_batch(mut db, mut cache)?
+            assert cache.stats().builds == 2 && cache.stats().evictions == 1
+        }
+    }
+}
+
+test "batch cache restores topology on reopen, honors owner and evicts after refusal and cancellation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-cache-batch-reopen")?
+        defer tmp.close_quiet()
+        let path = tmp.join("first")?
+        let cache = SearchCache.new("rank", .HnswPacked, SearchCachePolicy { topology_dir: tmp.path().clone() })
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            cache_seed(mut db)?
+            check_cached_batch(mut db, mut cache)?
+            assert cache.stats().topology_builds == 1
+        }
+        db.close()?
+        let reopened = Database.open(path)?
+        defer reopened.close_quiet()
+        check_cached_batch(mut reopened, mut cache)?
+        assert cache.stats().topology_hits == 1
+        let other = Database.create(tmp.join("second")?)?
+        defer other.close_quiet()
+        let seed = search_fixture()
+        seed.vertices[1].props = r#"{"vec":[-2,1]}"#
+        other.commit(seed)?
+        other.migrate(Catalog { version: 1, indexes: [Index.search("rank", search_config(.Flat))] })?
+        assert reopened.revision()? == other.revision()?
+        check_cached_batch(mut other, mut cache)?
+        assert cache.stats().topology_builds == 2
+        let tiny = SearchCache.new("rank", .Packed, SearchCachePolicy { max_bytes: 0 })
+        let qs = cached_batch_queries()
+        for stop in 0..2 {
+            let cancelled = try {
+                let _ = other.cached_search_batch_until(mut tiny, qs, SearchBatchOptions {},
+                    { stats => stats.examined >= stop })?
+                false
+            } catch {
+                QueryCancelled { stats } => stats.returned == 0
+                e => fail e
+            }
+            assert cancelled && tiny.stats().evictions == stop && tiny.stats().retained_bytes == 0
+        }
+        let refused = try {
+            let _ = other.cached_search_batch(mut tiny, qs, SearchBatchOptions { budget: QueryBudget { max_bytes: 1 } })?
+            false
+        } catch { Error.TooLarge => true, e => fail e }
+        assert refused && tiny.stats().evictions == 2 && tiny.stats().retained_bytes == 0
+        check_cached_batch(mut other, mut tiny)?
+        assert tiny.stats().evictions == 3
+    }
+}
