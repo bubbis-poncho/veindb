@@ -30,6 +30,7 @@ priv struct VectorNode {
     full: Vec<f64> = [],
     packed: Vec<u8> = [],
     gain: f64 = 0.0,
+    residual: f64 = -1.0,
     links: Vec<Vec<u64>> = [],
 }
 
@@ -261,7 +262,7 @@ priv fn append_unit(mut g: VectorGraph, mode: VectorStorage, slot: u64,
             }
         }
     }
-    if mode == .Packed || mode == .HnswPacked { pack_vector(mut node, unit) }
+    if mode == .Packed || mode == .HnswPacked { pack_search_vector(mut node, unit) }
     else { node.full = move unit }
     g.nodes.push(node)
     if levels > previous { g.entry = index }

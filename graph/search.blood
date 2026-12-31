@@ -153,6 +153,11 @@ pub struct SearchWork {
     pub lexical_matches: u64 = 0,
     pub cosines: u64 = 0,
     pub qualified: u64 = 0,
+    /// Packed intervals evaluated, full-vector lookups avoided, and actual
+    /// authoritative vector reads including reranks, retries and audits.
+    pub bounded: u64 = 0,
+    pub pruned: u64 = 0,
+    pub source_reads: u64 = 0,
     pub visited: u64 = 0,
     pub candidates: u64 = 0,
     pub reranked: u64 = 0,

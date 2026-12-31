@@ -88,7 +88,7 @@ priv fn cached_topology(db: Database, ix: Index, mut index: SearchIndex, policy:
         if mode == .HnswPacked {
             for i in 0..index.graph.nodes.len() {
                 let unit = std.mem.replace(mut index.graph.nodes[i].full, [])
-                pack_vector(mut index.graph.nodes[i], unit)
+                pack_search_vector(mut index.graph.nodes[i], unit)
             }
         }
         return

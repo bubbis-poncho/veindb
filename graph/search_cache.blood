@@ -50,8 +50,10 @@ priv fn search_weight(index: SearchIndex) -> u64 {
     let mode = index.options.storage
     let width: u64 = if mode == .Packed || mode == .HnswPacked { 1 } else { 8 }
     let node: u64 = if linked(mode) { 256 + 8 * (index.options.hnsw.base_neighbors + index.options.hnsw.neighbors) } else { 128 }
+    // Packed nodes retain one f64 upper bound on the reconstruction error.
+    let residual: u64 = if width == 1 { 8 } else { 0 }
     let vectors = if index.graph.nodes.is_empty() { 0 }
-        else { index.graph.nodes.len() * (node + width * index.options.dimensions) }
+        else { index.graph.nodes.len() * (node + residual + width * index.options.dimensions) }
     256 + vectors + 192 * index.docs.len() + 2 * index.inverted.text_bytes +
         64 * index.inverted.posting_count + 192 * (index.inverted.lists.len() + index.inverted.gram_lists.len())
 }

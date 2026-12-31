@@ -1,10 +1,10 @@
 namespace vein
 
 @derive(std.Eq, Copy, std.Json)
-pub enum SearchMode { Exact, Fast, Balanced, HighRecall, Auto }
+pub enum SearchMode { Exact, Fast, Balanced, HighRecall, Auto, BoundedExact }
 
 @derive(std.Eq, Copy, std.Json)
-pub enum SearchStrategy { Exhaustive, Graph, Reranked }
+pub enum SearchStrategy { Exhaustive, Graph, Reranked, BoundedExact }
 
 @derive(std.Eq, Copy, std.Json)
 pub enum SearchFallback { None, Filter, Unlinked, Budget, Recall }
@@ -60,6 +60,7 @@ priv fn policy_exact(mut db: Database, index: SearchIndex, q: SearchQuery, unit:
             work.id_probes += 1
             let .Some(slot) = index.by_id.lookup(id) else { continue }
             if index.docs[slot].vector.is_none() { continue }
+            work.source_reads += 1
             policy_hit(mut hits, q, id, authoritative_cosine(mut db, index, id, unit)?, mut work)
         }
     } else {
@@ -67,6 +68,7 @@ priv fn policy_exact(mut db: Database, index: SearchIndex, q: SearchQuery, unit:
             work.scanned_nodes += 1
             if node.retired { continue }
             let id = index.docs[node.slot].id
+            work.source_reads += 1
             policy_hit(mut hits, q, id, authoritative_cosine(mut db, index, id, unit)?, mut work)
         }
     }
@@ -98,6 +100,7 @@ priv fn policy_graph(mut db: Database, index: SearchIndex, q: SearchQuery, unit:
     let hits: Vec<SearchHit> = []
     for hit in shortlist {
         work.reranked += 1
+        work.source_reads += 1
         policy_hit(mut hits, q, hit.id, authoritative_cosine(mut db, index, hit.id, unit)?, mut work)
     }
     hits
@@ -113,6 +116,8 @@ priv fn policy_recall(exact: Vec<SearchHit>, actual: Vec<SearchHit>) -> f64 {
 }
 
 /// Vector-only policy search on the current database. Exact is the default.
+/// BoundedExact can skip authoritative reads after proving a packed vector
+/// cannot affect membership or the qualified count. It never uses graph routing.
 /// Fast explicitly opts out of audits. Other graph modes audit the first
 /// call and every audit_every calls, widen the beam on misses, then retain
 /// exact execution on rejection until a refresh or policy change.
@@ -143,6 +148,11 @@ pub fn Database.search_with_policy(mut db: Database, mut index: SearchIndex, que
             beam: std.num.min(policy.max_ef, std.num.max(query.limit, initial)), repair: state.repair,
         }
     }
+    if policy.mode == .BoundedExact {
+        let hits = policy_bounded(mut db, index, query, unit, mut work)?
+        index.calibration = move state
+        return hits
+    }
     let fallback: SearchFallback = if query.ids.is_some() { .Filter }
         else if !linked(index.options.storage) { .Unlinked }
         else if query.limit > policy.max_ef { .Budget }
@@ -161,6 +171,7 @@ pub fn Database.search_with_policy(mut db: Database, mut index: SearchIndex, que
         let exact = policy_exact(mut db, index, query, unit, mut reference)?
         work.audited = true
         work.cosines += reference.cosines
+        work.source_reads += reference.source_reads
         work.scanned_nodes += reference.scanned_nodes
         work.recall = policy_recall(exact, hits)
         while work.recall < policy.min_recall && state.beam < policy.max_ef {
