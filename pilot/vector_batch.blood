@@ -1,0 +1,239 @@
+namespace pilot
+
+// Run one disposable retrieval workload. Journal and store paths are supplied
+// by the caller. Optional input is row-major big-endian f64 (rows then queries).
+@derive(std.Json)
+priv struct VectorCase {
+    path: str, file: str, shape: str, n: u64, dims: u64, width: u64, k: u64, seed: u64,
+    rotation: u64,
+}
+
+@derive(std.Json)
+priv struct VectorSample {
+    mode: u64, ns: Vec<u64> = [], reads: u64 = 0, logical: u64 = 0, ambiguous: u64 = 0,
+    peak: u64 = 0, pending: u64 = 0, target: u64 = 0,
+    qualified: Vec<u64> = [],
+}
+
+@derive(std.Json)
+priv struct VectorTrial {
+    rows: Vec<VectorSample> = [], ingest_ns: u64 = 0, open_ns: u64 = 0,
+    flat_build: u64 = 0, packed_build: u64 = 0, flat_bytes: u64 = 0, packed_bytes: u64 = 0,
+    first_flat: u64 = 0, first_packed: u64 = 0, exhaustive_ns: u64 = 0,
+    flat_refresh: u64 = 0, packed_refresh: u64 = 0, rebuild_ns: u64 = 0,
+    output_ns: u64 = 0, truth: Vec<Vec<vein.SearchHit>> = [],
+}
+
+priv fn vector_row(c: VectorCase, buf: [u8], i: u64) -> Vec<f64> fails { Failure } {
+    if buf.is_empty() { return synthetic(if c.shape == "identical" { 0 } else { i }, c.dims, c.shape, c.seed) }
+    let v: Vec<f64> = Vec.with_capacity(c.dims)
+    for j in 0..c.dims {
+        let x = std.f64.from_bits(std.bytes.load_u64_be(buf, (i*c.dims+j)*8))
+        if !x.is_finite() { fail Failure.Usage }
+        v.push(x)
+    }
+    v
+}
+
+priv fn vector_seed(c: VectorCase) -> Vec<vein.SearchQuery>
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let buf: Vec<u8> = if c.file.is_empty() { [] } else { std.sys.Fs.read(c.file)? }
+    if !c.file.is_empty() && buf.len() != (c.n+c.width)*c.dims*8 { fail Failure.Usage }
+    let qs: Vec<vein.SearchQuery> = []
+    for j in 0..c.width {
+        let v = vector_row(c, buf, c.n+j)?
+        let q = vein.SearchQuery { vector: move v, limit: c.k }
+        if c.shape == "threshold" { q.min_cosine = 0.0; q.strict_cosine = j%2 == 0 }
+        if c.shape == "filtered" || c.shape == "disjoint" {
+            let ids: Vec<u64> = []
+            let offset = if c.shape == "filtered" { 0 } else { j }
+            for i in 0..c.n/c.width { ids.push(1+offset+i*c.width) }
+            ids.push(1+offset)
+            ids.push(c.n+1)
+            q.ids = .Some(move ids)
+        }
+        qs.push(move q)
+    }
+    let db = vein.Database.create(c.path)?
+    {
+        errdefer db.close_quiet()
+        let start: u64 = 0
+        while start < c.n {
+            let input = vein.Batch {}
+            for i in start..std.num.min(c.n, start+256) {
+                let v = vector_row(c, buf, i)?
+                input.vertices.push(vein.Vertex { id: i+1, kind: "Doc", props: "{\"vec\":${std.json.encode(v)}}" })
+            }
+            db.commit(input)?
+            start += 256
+        }
+        db.flush()?
+    }
+    db.close()?
+    qs
+}
+
+priv fn vector_options(cap: u64) -> vein.SearchBatchOptions {
+    vein.SearchBatchOptions { pending_limit: cap, budget: vein.QueryBudget {
+        max_examined: 32000000, max_buffered_rows: 1000000, max_bytes: 134217728,
+    } }
+}
+
+// One-query groups are constructed outside timing for the scalar controls.
+priv fn vector_repeat(mut db: vein.Database, mut index: vein.SearchIndex,
+    singles: Vec<Vec<vein.SearchQuery>>, mode: u64) -> vein.SearchBatchResult
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let a = vein.SearchBatchResult {}
+    for one in singles {
+        if mode == 1 || mode == 5 {
+            let b = db.search_batch(index, one, vector_options(0))?
+            a.hits.push(std.mem.replace(mut b.hits[0], []))
+            a.work.push(std.mem.replace(mut b.work[0], vein.SearchWork {}))
+            a.source_reads += b.source_reads
+            a.peak_bytes = std.num.max(a.peak_bytes,b.peak_bytes)
+            a.peak_pending = std.num.max(a.peak_pending,b.peak_pending)
+            a.pending_limit = b.pending_limit
+            a.ambiguous.push(b.ambiguous[0])
+        } else {
+            let policy = vein.SearchPolicy { mode: if mode == 0 { .BoundedExact } else { .Exact } }
+            let w = vein.SearchWork {}
+            a.hits.push(db.search_with_policy(mut index, one[0], policy, mut w)?)
+            a.source_reads += w.source_reads
+            a.work.push(move w)
+        }
+    }
+    a
+}
+
+priv fn vector_parity(truth: vein.SearchBatchResult, actual: vein.SearchBatchResult) fails { Failure } {
+    if truth.hits.len() != actual.hits.len() || truth.work.len() != actual.work.len() ||
+        actual.work.len() != actual.hits.len() { fail Failure.WrongResult }
+    for i in 0..truth.hits.len() {
+        if truth.work[i].qualified != actual.work[i].qualified ||
+            truth.hits[i].len() != actual.hits[i].len() { fail Failure.WrongResult }
+        for j in 0..truth.hits[i].len() {
+            let x = truth.hits[i][j]
+            let y = actual.hits[i][j]
+            if x.id != y.id || x.score != y.score || x.cosine != y.cosine || x.lexical != y.lexical {
+                fail Failure.WrongResult
+            }
+        }
+    }
+}
+
+priv fn vector_record(mut row: VectorSample, a: vein.SearchBatchResult, round: u64, elapsed: u64)
+    fails { Failure } {
+    let logical: u64 = 0
+    let ambiguous: u64 = 0
+    for w in a.work { logical += w.source_reads }
+    for count in a.ambiguous { ambiguous += count }
+    if round == 0 {
+        row.reads = a.source_reads
+        row.logical = logical
+        row.ambiguous = ambiguous
+        row.peak = a.peak_bytes
+        row.pending = a.peak_pending
+        row.target = a.pending_limit
+        for w in a.work { row.qualified.push(w.qualified) }
+    } else {
+        if row.reads != a.source_reads || row.logical != logical || row.ambiguous != ambiguous ||
+            row.peak != a.peak_bytes || row.pending != a.peak_pending || row.target != a.pending_limit {
+            fail Failure.WrongResult
+        }
+        row.ns.push(elapsed)
+    }
+}
+
+priv fn vector_trial(mut db: vein.Database, qs: Vec<vein.SearchQuery>, c: VectorCase, mut t: VectorTrial)
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let opts = vein.SearchOptions { kind: "Doc", vector_field: "vec", dimensions: c.dims, storage: .Flat }
+    let singles: Vec<Vec<vein.SearchQuery>> = []
+    for q in qs { singles.push([q.clone()]) }
+    let tick = std.perf.now_ns()
+    let flat = db.search_index(opts)?
+    t.flat_build = std.perf.now_ns()-tick
+    t.flat_bytes = flat.estimated_bytes()
+    tick = std.perf.now_ns()
+    let first = db.search_batch(flat,qs,vector_options(0))?
+    t.first_flat = std.perf.now_ns()-tick
+    opts.storage = .Packed
+    tick = std.perf.now_ns()
+    let packed = db.search_index(opts)?
+    t.packed_build = std.perf.now_ns()-tick
+    t.packed_bytes = packed.estimated_bytes()
+    tick = std.perf.now_ns()
+    let second = db.search_batch(packed,qs,vector_options(0))?
+    t.first_packed = std.perf.now_ns()-tick
+    if packed.len() != c.n || flat.len() != c.n { fail Failure.WrongResult }
+    let oracle = vector_repeat(mut db,mut flat,singles,3)?
+    vector_parity(oracle, first)?
+    vector_parity(oracle, second)?
+    tick = std.perf.now_ns()
+    let exhaustive = vector_repeat(mut db,mut packed,singles,3)?
+    t.exhaustive_ns = std.perf.now_ns()-tick
+    vector_parity(oracle, exhaustive)?
+    for mode in 0..8 { t.rows.push(VectorSample { mode }) }
+    for round in 0..9 {
+        for step in 0..8 {
+            let mode = (round+step+c.rotation)%8
+            tick = std.perf.now_ns()
+            let answer = if mode < 2 { vector_repeat(mut db,mut packed,singles,mode)? }
+                else if mode == 3 || mode == 5 { vector_repeat(mut db,mut flat,singles,mode)? }
+                else if mode == 4 { db.search_batch(flat,qs,vector_options(0))? }
+                else {
+                    let cap: u64 = if mode == 6 { 512 } else if mode == 7 { 2048 } else { 0 }
+                    db.search_batch(packed,qs,vector_options(cap))?
+                }
+            let elapsed = std.perf.now_ns()-tick
+            vector_parity(oracle,answer)?
+            vector_record(mut t.rows[mode],answer,round,elapsed)?
+        }
+    }
+    t.truth = oracle.hits.clone()
+    tick = std.perf.now_ns()
+    let encoded = std.json.encode(t.truth)
+    t.output_ns = std.perf.now_ns()-tick
+    if encoded.is_empty() { fail Failure.WrongResult }
+
+    // Replace one existing vector with the first query. Both refreshed
+    // projections must match a new exhaustive reference at this revision.
+    db.commit(vein.Batch { vertices: [vein.Vertex {
+        id: 1, kind: "Doc", props: "{\"vec\":${std.json.encode(qs[0].vector)}}",
+    }] })?
+    tick = std.perf.now_ns()
+    let _ = db.refresh_search(mut flat)?
+    let a = db.search_batch(flat,qs,vector_options(0))?
+    t.flat_refresh = std.perf.now_ns()-tick
+    tick = std.perf.now_ns()
+    let _ = db.refresh_search(mut packed)?
+    let b = db.search_batch(packed,qs,vector_options(0))?
+    t.packed_refresh = std.perf.now_ns()-tick
+    opts.storage = .Flat
+    tick = std.perf.now_ns()
+    let fresh = db.search_index(opts)?
+    let reference = vector_repeat(mut db,mut fresh,singles,3)?
+    t.rebuild_ns = std.perf.now_ns()-tick
+    vector_parity(reference,a)?
+    vector_parity(reference,b)?
+}
+
+priv fn vector_batch(spec: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let c = std.json.decode<VectorCase>(spec) catch { _ => fail Failure.Usage }
+    if c.n == 0 || c.n > 250000 || c.dims == 0 || c.dims > 1536 || c.width == 0 ||
+        c.width > 32 || c.k == 0 || c.k > 100 || c.seed > 100000000 || c.rotation > 7 ||
+        c.n*c.dims > 32000000 { fail Failure.Usage }
+    let t = VectorTrial {}
+    let start = std.perf.now_ns()
+    let qs = vector_seed(c)?
+    t.ingest_ns = std.perf.now_ns()-start
+    let at = std.perf.now_ns()
+    let db = vein.Database.open(c.path)?
+    {
+        errdefer db.close_quiet()
+        t.open_ns = std.perf.now_ns()-at
+        vector_trial(mut db,qs,c,mut t)?
+    }
+    db.close()?
+    std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+}
