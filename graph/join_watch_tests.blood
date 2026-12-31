@@ -263,3 +263,18 @@ test "join watch agrees with retained SELECT and fresh seeds after mixed pages" 
         }
     }
 }
+
+test "watched and ordinary SELECT enforce the same source kind bounds" {
+    let name = "X"
+    for _ in 0..10 { name = "$name$name" }
+    for kind in [name, "${name}X"] {
+        for sql in [
+            "SELECT Team.team, COUNT(*) FROM $kind JOIN Team ON owner = Team.id GROUP BY Team.team",
+            "SELECT ${kind}.team, COUNT(*) FROM Item JOIN $kind ON Item.owner = ${kind}.id GROUP BY ${kind}.team",
+        ] {
+            let stmt = Select.prepare(sql)?
+            assert (try join_shape(stmt)).is_ok() == (kind.len() == 1024)
+            assert (try plan_relations(stmt)).is_ok() == (kind.len() == 1024)
+        }
+    }
+}

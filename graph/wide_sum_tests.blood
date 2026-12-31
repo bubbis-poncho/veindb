@@ -45,3 +45,34 @@ test "group polls narrow final totals after retractions and preserve state on re
         assert s.total("x") == .Some(Aggregate { count: 3, sum: std.i64.MAX })
     }
 }
+
+test "terminal SQL overflow rejects every group before returning rows and removes spill state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wide-range")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let path = tmp.join("scratch")?
+        let sql = "SELECT sku, SUM(price) FROM Product GROUP BY sku"
+        let stmt = Select.prepare(sql)?
+        db.commit(Batch { vertices: [
+            product(1,"a",9,true), product(2,"z",std.i64.MAX,true), product(3,"z",1,true),
+        ] })?
+        let rejected = try { let _ = db.select(stmt,QueryBudget {})?; false }
+            catch { Error.TooLarge => true, e => fail e }
+        let h = db.as_of(db.revision()?)?
+        let past = try { let _ = h.select(stmt,QueryBudget {})?; false }
+            catch { Error.TooLarge => true, e => fail e }
+        let calls: u64 = 0
+        let spilled = try {
+            let _ = db.spill_each(path,sql,[],SpillBudget { max_page_rows: 1 },{ _ => false },{ _ =>
+                calls += 1
+                true
+            })?
+            false
+        } catch { Error.TooLarge => true, e => fail e }
+        assert rejected && past && spilled && calls == 0 && !std.sys.Fs.exists(path)?
+        db.commit(Batch { vertices: [product(4,"z",-1,true)] })?
+        check_spilled(mut db,path,sql,[])?
+    }
+}

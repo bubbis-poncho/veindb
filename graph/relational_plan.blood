@@ -83,13 +83,13 @@ priv fn ProjectionTerm.label(t: ProjectionTerm) -> str {
 }
 
 priv fn plan_relations(stmt: Select) -> RelationalPlan fails { Error } {
-    if stmt.terms.is_empty() { fail Error.InvalidRecord }
+    if stmt.kind.is_empty() || stmt.kind.len() > 1024 || stmt.terms.is_empty() { fail Error.InvalidRecord }
     let src = Sources {
         left: Query { kind: stmt.kind.clone(), columns: ["id"] },
         right: Query { kind: "", columns: ["id"] },
     }
     if stmt.join is .Some(j) {
-        if j.kind == stmt.kind || j.kind.is_empty() { fail Error.InvalidRecord }
+        if j.kind == stmt.kind || j.kind.is_empty() || j.kind.len() > 1024 { fail Error.InvalidRecord }
         src.right.kind = j.kind.clone()
         src.request(j.left)?
         src.request(j.right)?

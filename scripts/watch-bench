@@ -137,7 +137,7 @@ def report(path):
         for case in ("idle", "active", "join", "restart"):
             print(n, case, {k: median(median(r[k]) if isinstance(r[k], list) else r[k]
                                        for r in series(case)) for k in series(case)[0]
-                            if (k.endswith(("_ns", "_kib", "_bytes")) or k.startswith("shared_"))})
+                            if (k.endswith(("_ns", "_kib", "_bytes")) or (case == "active" and k.startswith("shared_")))})
     if misses:
         raise ValueError(f"Missed targets {misses}")
     print("Paired subscription targets passed")

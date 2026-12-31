@@ -36,6 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF" == refs/heads/ci/w11bench ]]; then
+            scripts/watch-bench-test
             exec scripts/watch-bench
           fi
           blood --frozen test
