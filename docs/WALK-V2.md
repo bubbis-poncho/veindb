@@ -11,6 +11,41 @@ The live path keeps a bounded buffer of complete adjacency pages. No setup call 
 - A database handle keeps one relation and direction. It drops the generation before lookup on a change of relation, direction or KV sequence, including changes by cascade, branch merge and ID reuse. Pinned snapshots use their own MVCC read path. Explicit projections are independent.
 - Up to 64 pages with 32,768 targets in total can be resident. The logical array payload is bounded by 64 × 257 × 4 + 32,768 × 8 = 327,936 bytes. The next insertion over budget replaces the generation. The vertex bitmaps require at most 2,048 additional bytes. Map metadata, allocator slack, the page being built and query output are additional. Applications that alternate labels or update between walks should expect more first-touch reads.
 
+## Building with sparse or dense IDs
+
+A projection keeps sorted 64-bit IDs, 32-bit row offsets and 32-bit target
+ordinals. During construction, a destination ID must resolve to an ordinal
+for each edge. Use `db.project` for automatic selection or choose the
+lookup strategy explicitly.
+
+```blood
+let p = db.project_with("Imports", .Out, vein.ProjectionOptions {
+    max_bytes: 8 * 1024 * 1024, lookup: .Auto,
+})?
+let retained = p.bytes()
+let temporary = p.build_directory_bytes()
+```
+
+The automatic path keeps direct indexing for IDs from zero through
+`n-1` and binary search for fewer than 8,192 vertices. For other sets,
+the builder removes the shared high bits and samples 128 positions. If
+at least 96 distinct prefixes occur, it uses the next 12 bits to narrow
+each destination search. Every hit still requires an exact ID match.
+
+`.Binary` disables the directory. Explicit `.Bits8`, `.Bits12` and
+`.Bits16` request 1,028, 16,388 and 262,148 temporary bytes respectively
+on nonempty, non-dense sets. Even a forced width yields to the budget.
+The builder can skip the directory or release it as edge storage grows.
+`build_directory_bytes()` records its largest allocation, including a
+directory released early. No table survives construction.
+
+`max_bytes` bounds logical array storage including that temporary table.
+The final array payload is `12 * vertices + 4 * edges + 4` bytes.
+Allocator capacity, the store and traversal scratch are separate. A
+projection that fits under `project_bounded` can still be built with the
+same limit. Directory selection leaves traversal order, public IDs, the
+store format and disk projections unchanged. See the [build comparisons](WAVES-15-17.md).
+
 ## Reusing a projection and output
 
 ```blood

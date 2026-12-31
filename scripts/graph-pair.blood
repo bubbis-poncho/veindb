@@ -92,7 +92,7 @@ priv fn qualify_graph(mut db: vein.Database, mode: str) needs { std.sys.Fs, std.
     fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     if mode == "history" {
         cochanges(mut db)?
-    } else if mode == "dense" || mode == "tenant" || mode == "spaced" || mode == "jitter" || mode == "stripes" {
+    } else if mode == "words" || mode == "dense" || mode == "tenant" || mode == "spaced" || mode == "jitter" || mode == "stripes" {
         let t = index_times(mut db,mode)?
         std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
     } else if mode == "imports" {

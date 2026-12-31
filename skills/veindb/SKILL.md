@@ -164,6 +164,14 @@ advances aligned Blood group subscriptions atomically. For packed vector
 search, [.BoundedExact](../../docs/PACKED_BOUNDS.md) can avoid fetching
 originals for proven losers. The default stays exhaustive.
 
+On main, bind both endpoint IDs in a [two-hop count](../../docs/PAIR.md)
+to limit work to those neighborhoods. Use `db.pattern_projected` with a
+current projection on the same handle. Use `watch_trails` for a count that
+advances at commit boundaries. For [dynamic walks](../../docs/dynamic.md),
+`refresh_bounded` accepts an expected walk count and a logical overlay cap.
+Inspect `last_refresh()` for reread work. [Projection construction](../../docs/WALK-V2.md)
+selects an optional temporary directory for well-spread sparse IDs.
+
 ### Transactions, Savepoints & Optimistic Concurrency
 ```blood
 // Exclusive linear transaction with savepoint

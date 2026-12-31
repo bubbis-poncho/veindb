@@ -50,6 +50,15 @@ current store. A direction or label mismatch, a pending overlay or a
 different query shape selects ordinary `pattern` execution. This API never
 builds or refreshes a projection implicitly.
 
+## Reading graph indexes
+
+The fast count and its watch seed use adjacency keys or a current projection
+for edge existence. They decode the vertices they need and skip edge
+properties. A damaged edge value could still have a valid key and contribute
+to a count even when a full scan would reject the value. Run `db.verify()?`
+or [scrub the store](SCRUB.md) to check data integrity. Use
+`pattern_until` for the general scan and its per-input cancellation points.
+
 ## Work and memory limits
 
 The primary plan reports the following `QueryStats` values.

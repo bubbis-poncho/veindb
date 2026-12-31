@@ -80,6 +80,16 @@ test "bound trail pages use delivered kinds and links across cascades, ID reuse 
         db.commit(Batch { vertices: [a.clone()], edges: [x.clone()] })?
         check_pair_watch(mut db, mut w, prefix)?
         assert w.count() == 1
+        // Deliver the cascade and relink together, one commit behind head.
+        db.remove(1, .Cascade)?
+        db.commit(Batch { vertices: [a.clone()], edges: [x.clone()] })?
+        let restored = db.revision()?
+        db.commit(Batch { unlinks: [x.clone()] })?
+        assert db.poll_trails(mut w, 2)? == 1 && w.revision() == restored
+        assert db.poll_trails(mut w, 1)? == 0 && w.retained_rows() == 1
+        db.commit(Batch { edges: [x.clone()] })?
+        check_pair_watch(mut db, mut w, prefix)?
+        assert w.count() == 1
         db.name_snapshot("pin")?
         db.branch("proposal", "pin")?
         db.revise_branch("proposal", BranchDelta { deleted: [hub.id] }, .Cascade)?

@@ -20,27 +20,56 @@ priv fn fixture_key(i: u64, shape: str) -> u64 {
     i*281474976710657 + 7
 }
 
-priv fn index_times(mut db: vein.Database, shape: str) -> IndexTimes
-    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
-    let n: u64 = 32768
-    for part in 0..32 {
+priv fn token_fixture(mut db: vein.Database) needs { std.sys.Fs }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let buf = std.sys.Fs.read("words.bin")?
+    if buf.len() != 8 + 36541*8 + 83541*16 { fail Failure.WrongResult }
+    let n = std.bytes.load_u64_be(buf,0)
+    if n != 36541 { fail Failure.WrongResult }
+    let at: u64 = 8
+    let end = at + n*8
+    while at < end {
         let batch = vein.Batch {}
-        for j in 0..1024 {
-            batch.vertices.push(vein.Vertex { id: fixture_key(part*1024+j,shape), kind: "File" })
+        while at < end && batch.vertices.len() < 1024 {
+            batch.vertices.push(vein.Vertex { id: std.bytes.load_u64_be(buf,at), kind: "Word" })
+            at += 8
         }
         db.commit(batch)?
     }
-    for part in 0..32 {
+    while at < buf.len() {
         let batch = vein.Batch {}
-        for j in 0..1024 {
-            let i = part*1024+j
-            let src = fixture_key(i,shape)
-            for k in 0..3 {
-                let key = (i*7919+71+k*1367)%n
-                batch.edges.push(vein.Edge { src, dst: fixture_key(key,shape), label: "Uses" })
-            }
+        while at < buf.len() && batch.edges.len() < 3072 {
+            batch.edges.push(vein.Edge { src: std.bytes.load_u64_be(buf,at),
+                label: "Uses", dst: std.bytes.load_u64_be(buf,at+8) })
+            at += 16
         }
         db.commit(batch)?
+    }
+}
+
+priv fn index_times(mut db: vein.Database, shape: str) -> IndexTimes
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    if shape == "words" { token_fixture(mut db)? } else {
+        let n: u64 = 32768
+        for part in 0..32 {
+            let batch = vein.Batch {}
+            for j in 0..1024 {
+                batch.vertices.push(vein.Vertex { id: fixture_key(part*1024+j,shape), kind: "File" })
+            }
+            db.commit(batch)?
+        }
+        for part in 0..32 {
+            let batch = vein.Batch {}
+            for j in 0..1024 {
+                let i = part*1024+j
+                let src = fixture_key(i,shape)
+                for k in 0..3 {
+                    let key = (i*7919+71+k*1367)%n
+                    batch.edges.push(vein.Edge { src, dst: fixture_key(key,shape), label: "Uses" })
+                }
+            }
+            db.commit(batch)?
+        }
     }
     db.flush()?
     let reference = db.project_with("Uses",.Out,vein.ProjectionOptions { lookup: .Binary })?

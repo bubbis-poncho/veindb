@@ -19,7 +19,7 @@ from history import make_source, REV
 
 PAIRS = ("small", "large", "fan", "wide", "reverse", "both", "same", "imports", "history")
 HUBS = dict(hub3=3, hub32=32, hub1024=1024, hub100k=100000, sparse=100000)
-INDEX = ("dense", "tenant", "spaced", "jitter", "stripes")
+INDEX = ("dense", "tenant", "spaced", "jitter", "stripes", "words")
 NAMES = ("scalar", "rows", "direct", "csr")
 MODES = ("auto", "plain", "bits8", "bits12", "bits16", "hashed")
 
@@ -51,6 +51,25 @@ def schedule():
                 yield case, rep, "new"
 
 
+def source_graph(root):
+    # File-scoped word pairs from the public revision. Stable sparse IDs
+    # keep the observed degree distribution without sorting words by file.
+    tokens, edges = {}, set()
+    for path in sorted(root.rglob("*.blood")):
+        name = path.relative_to(root).as_posix()
+        for line in path.read_text().splitlines():
+            ids = []
+            for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", line.split("//", 1)[0]):
+                key = name+"#"+word
+                if key not in tokens:
+                    tokens[key] = hashlib.sha256(key.encode()).digest()[:8]
+                ids.append(tokens[key])
+            edges.update(zip(ids, ids[1:]))
+    check(len(tokens) == len(set(tokens.values())), "duplicate token ID")
+    return (len(tokens).to_bytes(8, "big") + b"".join(sorted(tokens.values())) +
+            b"".join(a+b for a, b in sorted(edges)))
+
+
 def compile_engine(root, revision, history):
     root.mkdir()
     with tempfile.TemporaryFile() as f:
@@ -59,6 +78,10 @@ def compile_engine(root, revision, history):
         sp.run(["tar", "-xf", "-"], stdin=f, cwd=root, check=True)
     src = Path("scripts/graph-hub.blood").read_text()
     if revision == REV:
+        words = source_graph(root)
+        check(hashlib.sha256(words).hexdigest() == "56fad10c560cfbe68270474397cdc6b35af452f7fa4d26acda6147a54502eae0",
+              "archived token fixture")
+        (root.parent/"words.bin").write_bytes(words)
         src = src.replace("expected_walks: walks, max_overlay_bytes: 65536", "")
     else:
         src = src.replace("// other benchmarks", "qualify_graph(mut db,mode)?")
@@ -78,7 +101,7 @@ def compile_engine(root, revision, history):
 
 def execute(binary, case):
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as out:
-        with sp.Popen([binary, case, Path(tmp)/"store"], stdout=out) as child:
+        with sp.Popen([binary, case, Path(tmp)/"store"], stdout=out, cwd=binary.parent.parent) as child:
             _, status, usage = os.wait4(child.pid, 0)
             child.returncode = os.waitstatus_to_exitcode(status)
             check(child.returncode == 0, f"{case} exited {child.returncode}")
@@ -124,7 +147,7 @@ def validate(case, version, values, truth):
             check(all(numeric(t[k], 8, 1) for k in NAMES), f"{case} timing")
             check(t["watch"] == ([1, 9, 2, 48, 2, 4] if case == "imports" else []), "watch")
         elif case in INDEX:
-            check(t["payload"] == 786436, "CSR size")
+            check(t["payload"] == (772660 if case == "words" else 786436), "CSR size")
             check(t["directory"] == (0 if case in ("dense", "tenant") else 16388), "directory")
             check(all(numeric(t[k], 12, 1) for k in MODES), f"{case} timing")
         else:
