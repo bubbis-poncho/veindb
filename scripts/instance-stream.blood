@@ -47,3 +47,12 @@ pub fn Database.stream_control(mut db: Database, stmt: Select, budget: QueryBudg
     stats.returned = out.rows.len()
     QueryResult { columns: move plan.columns, rows: move out.rows, stats }
 }
+
+// Retain the ordinary ordered pair materialization for the reference run.
+pub fn Database.control_select(mut db: Database, stmt: Select, budget: QueryBudget)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.select_until(stmt,budget,{ _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+}
