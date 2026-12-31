@@ -163,7 +163,7 @@ priv fn trail_patch(w: TrailWatch, page: TrailPage) -> TrailState fails { Error 
         }
     }
     for id in page.roles.keys_view() {
-        if page.roles.lookup(id) is .Some(r) && r.any() { next.usage.charge(16, w.budget)? }
+        if page.roles.lookup(id) is .Some(r) && has_trail_roles(r) { next.usage.charge(16, w.budget)? }
     }
     for key in page.links.keys_view() {
         let .Some(link) = page.links.lookup(key) else { fail Error.Corrupt }
@@ -171,7 +171,7 @@ priv fn trail_patch(w: TrailWatch, page: TrailPage) -> TrailState fails { Error 
     }
     for id in next.buckets.keys_view() {
         let .Some(b) = next.buckets.lookup(id) else { fail Error.Corrupt }
-        if !b.any() { continue }
+        if !occupied_trail_bucket(b) { continue }
         next.usage.charge(32, w.budget)?
         if final_role(page,w,id).hub {
             next.total = next.total.checked_add(trail_product(b)?) catch { _ => fail Error.TooLarge }
@@ -197,10 +197,10 @@ pub fn Database.poll_trails(mut db: Database, mut w: TrailWatch, commits: u64) -
     trail_incident(mut page, w)?
     let next = trail_patch(w,page)?
     page.roles.for_each { id, r =>
-        if r.any() { w.state.roles.insert(id,r) } else { let _ = w.state.roles.remove(id) }
+        if has_trail_roles(r) { w.state.roles.insert(id,r) } else { let _ = w.state.roles.remove(id) }
     }
     next.buckets.for_each { id, b =>
-        if b.any() { w.state.buckets.insert(id,b) } else { let _ = w.state.buckets.remove(id) }
+        if occupied_trail_bucket(b) { w.state.buckets.insert(id,b) } else { let _ = w.state.buckets.remove(id) }
     }
     page.links.for_each { key, link => w.index.store(key,link) }
     w.state.usage = next.usage
