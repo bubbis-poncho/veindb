@@ -1,0 +1,52 @@
+name: VeinDB subscriptions
+on:
+  push:
+    branches: [ci/w11bench, ci/w11check]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veindb-subscriptions-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Subscription qualification
+    runs-on: docker-large
+    container:
+      image: poncho/runner-blood:clang16-node22
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Cache the pinned compiler archives
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: .blood/archives
+          key: veindb-blood-linux-x86_64-0.0.28-6722f48e-0.0.27-cf8ed842
+      - name: Verify Blood 0.0.28 and fetch the candidate lock
+        shell: bash
+        run: scripts/ci-blood candidate
+      - name: Validate subscriptions
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/ci/w11bench ]]; then
+            exec scripts/watch-bench
+          fi
+          blood --frozen test
+          blood --frozen check
+          blood --frozen lint
+      - name: Preserve paired measurements
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f watch.jsonl ]]; then
+            sha256sum watch.jsonl
+            gzip -cn watch.jsonl | base64 -w 1024 | sed 's/^/watch-data /'
+          fi

@@ -59,8 +59,10 @@ priv fn keep_change(mut log: WatchJournal, move entry: WatchEntry) {
         log.slots = []
         log.bytes = 0
     }
-    if log.slots.len() <= slot { log.slots.reserve(WATCH_SLOTS - log.slots.len()) }
-    while log.slots.len() <= slot { log.slots.push(WatchEntry {}) }
+    if log.slots.len() <= slot {
+        log.slots.reserve(slot + 1 - log.slots.len())
+        while log.slots.len() <= slot { log.slots.push(WatchEntry {}) }
+    }
     log.bytes += entry.bytes
     log.slots[slot] = move entry
 }

@@ -51,7 +51,7 @@ test "group inputs never reuse a filter decision or suppress missing field error
         let second = db.subscribe_bound(sql,[.Int(0)])?
         let lo = db.subscribe_bound(sql,[.Int(-10)])?
         let hi = db.subscribe_bound(sql,[.UInt(10)])?
-        let different = db.subscribe("SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE active = false GROUP BY sku")?
+        let different = db.subscribe_bound("SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE active = false GROUP BY sku",[])?
         db.commit(Batch { vertices: [product(1,"a",7,true),product(2,"a",-5,false)] })?
         assert db.poll(mut first,1)?.len() == 1
         assert db.poll(mut second,1)?.len() == 1
