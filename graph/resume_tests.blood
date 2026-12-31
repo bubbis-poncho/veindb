@@ -1,0 +1,287 @@
+namespace vein
+
+priv fn ack_refused(mut db: Database, watch: RowWatch, cp: RowCheckpoint, revision: u64)
+    -> bool needs { std.sys.Fs } {
+    let result: Option<()> = try db.ack_rows(watch, cp, revision)
+    result.is_none()
+}
+
+priv fn resume_refused(mut db: Database, cp: RowCheckpoint, q: Query, budget: QueryBudget)
+    -> bool needs { std.sys.Fs } {
+    let result: Option<RowWatch> = try db.resume_rows(cp, q, budget)
+    result.is_none()
+}
+
+test "resume restores a typed bound view and replays unacknowledged edits after reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("resume")?
+        defer tmp.close_quiet()
+        let source = tmp.join("source")?
+        let cp = RowCheckpoint { path: tmp.join("view")?, incarnation: "store-1", view: "current" }
+        let q = Query.prepare("SELECT value, active, missing FROM Item WHERE active=?")?.bind([.Bool(true)])?
+        let budget = QueryBudget {}
+        let db = Database.create(source)?
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [
+                Vertex { id: 2, kind: "Item", props: r#"{"value":-9223372036854775808,"active":true}"# },
+                Vertex { id: 1, kind: "Item", props: r#"{"value":"café","active":true}"# },
+                Vertex { id: 3, kind: "Item", props: r#"{"value":18446744073709551615,"active":true}"# },
+            ] })?
+            let w = db.watch(q, budget)?
+            db.ack_rows(w, cp, w.revision())?
+            assert db.revision()? == 2
+            db.remove(1, .Restrict)?
+            db.commit(Batch { vertices: [Vertex { id: 4, kind: "Other" }] })?
+            let changes = db.poll_rows(mut w, 1)?
+            assert changes.len() == 1 && changes[0].id == 1 && changes[0].after.is_none()
+        }
+        db.close()?
+        let reopened = Database.open(source)?
+        defer reopened.close_quiet()
+        let restored = reopened.resume_rows(cp, q, budget)?
+        assert restored.revision() == 2 && restored.ids().len() == 3
+        assert restored.row(1) == .Some([.Text("café"), .Bool(true), .Null])
+        assert restored.row(2) == .Some([.Int(std.i64.MIN), .Bool(true), .Null])
+        assert restored.row(3) == .Some([.UInt(std.u64.MAX), .Bool(true), .Null])
+        let delta = reopened.poll_rows(mut restored, 1)?
+        assert delta.len() == 1 && delta[0].id == 1 && delta[0].after.is_none()
+        assert delta[0].before == .Some([.Text("café"), .Bool(true), .Null])
+        assert restored.revision() == 3
+        reopened.ack_rows(restored, cp, 3)?
+        let next = reopened.resume_rows(cp, q, budget)?
+        assert next.revision() == 3 && next.ids().len() == 2 && next.row(1).is_none()
+        assert reopened.poll_rows(mut next, 1)?.is_empty()
+        assert next.revision() == 4 && next.logical_bytes() == 256
+        reopened.ack_rows(next, cp, 4)?
+        assert reopened.resume_rows(cp, q, budget)?.revision() == 4
+        assert reopened.revision()? == 4
+    }
+}
+
+test "ack requires the same incarnation, view, owner, bound query and monotone revision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("resume")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        let cp = RowCheckpoint { path: tmp.join("view")?, incarnation: "id", view: "watch" }
+        let stmt = Query.prepare("SELECT sku FROM Product WHERE price>=?")?
+        let q = stmt.bind([.UInt(4)])?
+        let budget = QueryBudget {}
+        let early = db.watch(q, budget)?
+        db.ack_rows(early, cp, 1)?
+        db.commit(Batch { vertices: [product(1,"a",7,true)] })?
+        let w = db.watch(q, budget)?
+        assert ack_refused(mut db, w, cp, 1)
+        db.ack_rows(w, cp, 2)?
+        let valid = std.sys.Fs.read(cp.path)?
+        assert ack_refused(mut db, early, cp, 1)
+        assert ack_refused(mut other, w, cp, 2)
+        assert resume_refused(mut other, cp, q, budget)
+        other.commit(Batch { vertices: [product(1,"b",9,true)] })?
+        assert resume_refused(mut other, cp, q, budget)
+        let other_watch = other.watch(q, budget)?
+        assert ack_refused(mut other, other_watch, cp, 2)
+        let bad = cp.clone()
+        bad.incarnation = "id2"
+        assert resume_refused(mut db, bad, q, budget)
+        assert ack_refused(mut db, w, bad, 2)
+        bad.incarnation = "id"
+        bad.view = "watch2"
+        assert resume_refused(mut db, bad, q, budget)
+        assert ack_refused(mut db, w, bad, 2)
+        bad.view = ""
+        assert ack_refused(mut db, w, bad, 2)
+        bad.view = "watch"
+        bad.incarnation = ""
+        assert resume_refused(mut db, bad, q, budget)
+        let queries: Vec<Query> = [
+            stmt.clone(), stmt.bind([.UInt(5)])?, stmt.bind([.Int(4)])?,
+            Query.prepare("SELECT sku FROM Product WHERE price>4")?,
+            Query.prepare("SELECT sku FROM Product WHERE price>=4 LIMIT 1")?,
+            Query.prepare("SELECT name FROM Product WHERE price>=4")?,
+            Query.prepare("SELECT sku FROM Product WHERE price>=4 ORDER BY sku")?,
+        ]
+        for query in queries { assert resume_refused(mut db, cp, query, budget) }
+        let changed = db.watch(stmt.bind([.UInt(5)])?, budget)?
+        assert ack_refused(mut db, changed, cp, 2)
+        assert std.sys.Fs.read(cp.path)? == valid
+        db.retain_from(2)?
+        assert resume_refused(mut db, cp, q, budget)
+        db.commit(Batch { vertices: [product(2,"zz",7,true)] })?
+        db.retain_from(3)?
+        assert resume_refused(mut db, cp, q, budget)
+        assert ack_refused(mut db, w, cp, 2)
+        assert std.sys.Fs.read(cp.path)? == valid
+    }
+}
+
+test "checkpoint budgets bound prior reads, state and replacement without partial publication" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("resume")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [product(1,"a",7,true), product(2,"b",8,true)] })?
+        let cp = RowCheckpoint { path: tmp.join("watch")?, incarnation: "id", view: "watch" }
+        let q = Query.prepare("SELECT sku FROM Product")?
+        let budget = QueryBudget {}
+        let w = db.watch(q, budget)?
+        db.ack_rows(w, cp, 2)?
+        let valid = std.sys.Fs.read(cp.path)?
+        let small: Vec<QueryBudget> = [
+            QueryBudget { max_buffered_rows: 1 }, QueryBudget { max_examined: 1 },
+            QueryBudget { max_bytes: w.logical_bytes() - 1 },
+        ]
+        for b in small { assert resume_refused(mut db, cp, q, b) }
+        cp.max_bytes = valid.len() - 1
+        assert resume_refused(mut db, cp, q, budget)
+        assert ack_refused(mut db, w, cp, 2)
+        cp.max_bytes = valid.len()
+        db.ack_rows(w, cp, 2)?
+        let restored = db.resume_rows(cp, q, QueryBudget {
+            max_examined: 2, max_buffered_rows: 2, max_bytes: w.logical_bytes(),
+        })?
+        db.commit(Batch { vertices: [product(1,"longer",7,true)] })?
+        let over: Option<Vec<RowDifference>> = try db.poll_rows(mut restored, 1)
+        assert over.is_none()
+        assert restored.revision() == 2 && restored.row(1) == .Some([.Text("a")])
+        assert db.poll_rows(mut w, 1)?.len() == 1
+        assert ack_refused(mut db, w, cp, 3)
+        assert std.sys.Fs.read(cp.path)? == valid
+        assert db.resume_rows(cp, q, budget)?.revision() == 2
+    }
+}
+
+test "truncated, foreign, malformed and checksum-invalid checkpoints are never overwritten" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("resume")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [product(1,"a",7,true), product(2,"b",8,true)] })?
+        let cp = RowCheckpoint { path: tmp.join("watch")?, incarnation: "id", view: "watch" }
+        let q = Query.prepare("SELECT sku FROM Product")?
+        let budget = QueryBudget {}
+        let w = db.watch(q, budget)?
+        assert resume_refused(mut db, cp, q, budget)
+        db.ack_rows(w, cp, 2)?
+        let valid = std.sys.Fs.read(cp.path)?
+        let first = 48 + std.bytes.load_u64_be(valid, 24)
+        let second = first + 8 + std.bytes.load_u64_be(valid, first)
+        let end = valid.len() - 8
+        for i in 0..13 {
+            let bad = std.bytes.Bytes.new()
+            bad.push_bytes(valid)
+            if i == 0 { bad.clear() }
+            else if i == 1 { bad.truncate(end) }
+            else if i == 2 { bad.set(end, bad.byte(end) ^ 1) }
+            else if i == 3 {
+                bad.clear()
+                bad.push_str("unrelated file")
+            } else {
+                if i == 4 { bad.put_u64_be(24, std.u64.MAX) }
+                if i == 5 { bad.put_u64_be(32, std.u64.MAX) }
+                if i == 6 { bad.put_u64_be(40, 128) }
+                if i == 7 { bad.put_u64_be(first, std.u64.MAX) }
+                if i == 8 { bad.put_u64_be(second + 8, 1) }
+                if i == 9 { bad.put_u64_be(second + 8, 0) }
+                if i == 10 { bad.put_u64_be(first + 17, std.u64.MAX) }
+                if i == 11 { bad.put_u64_be(32, 1) }
+                if i == 12 { bad.set(first + 16, 255) }
+                let sum = std.hash.xxh64(bad.view_of()[..end], 0)
+                bad.put_u64_be(end, sum)
+            }
+            let bytes = bad.into_vec()
+            std.sys.Fs.write(cp.path, bytes)?
+            assert resume_refused(mut db, cp, q, budget)
+            assert ack_refused(mut db, w, cp, 2)
+            assert std.sys.Fs.read(cp.path)? == bytes
+        }
+    }
+}
+
+test "ack refuses directories, dangling links and links to otherwise valid checkpoints" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let db = Database.create("/source")?
+            defer db.close_quiet()
+            let cp = RowCheckpoint { path: "/view", incarnation: "id", view: "watch" }
+            let q = Query.prepare("SELECT sku FROM Product")?
+            let budget = QueryBudget {}
+            let w = db.watch(q, budget)?
+            db.ack_rows(w, cp, 1)?
+            let saved = std.sys.Fs.read(cp.path)?
+            std.sys.Fs.symlink("/view", "/link")?
+            std.sys.Fs.symlink("/absent", "/dangling")?
+            std.sys.Fs.create_dir("/dir")?
+            for path in ["/link", "/dangling", "/dir"] {
+                cp.path = path.clone()
+                assert resume_refused(mut db, cp, q, budget)
+                assert ack_refused(mut db, w, cp, 1)
+            }
+            assert std.sys.Fs.read("/view")? == saved
+            assert std.sys.Fs.read_link("/link")? == "/view"
+            assert std.sys.Fs.read_link("/dangling")? == "/absent"
+        }
+    }
+}
+
+// Simulate a power cut on each side of each file mutation. Once acknowledged
+// the new complete view must survive. Otherwise either whole view is legal.
+priv fn resume_power_case(at: u64, before: bool, seed: u64)
+    -> u64 needs { std.sim.Disk, std.r#test.Asserts } fails { Error, kv.Error, std.sys.IoError } {
+    let cp = RowCheckpoint { path: "/view", incarnation: "id", view: "watch" }
+    let q = Query.prepare("SELECT sku FROM Product")?
+    let budget = QueryBudget {}
+    let acknowledged = false
+    let events: u64 = 0
+    provide { std.sys.SimFs } {
+        let db = Database.create("/source")?
+        {
+            errdefer db.close_quiet()
+            db.commit(Batch { vertices: [product(1,"a",7,true)] })?
+            let w = db.watch(q, budget)?
+            db.ack_rows(w, cp, 2)?
+            db.commit(Batch { vertices: [product(1,"b",8,true)] })?
+            assert db.poll_rows(mut w, 1)?.len() == 1
+            let _ = std.sim.Disk.run(.Cut { at, before })?
+            acknowledged = !ack_refused(mut db, w, cp, 3)
+            let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { fail Error.InvalidRecord }
+            events = edges
+            assert hit == (at != 0)
+            if at == 0 { assert acknowledged && events > 0 }
+            let _ = std.sim.Disk.run(.CutCrash { seed })?
+        }
+        db.close_quiet()
+    }
+    provide { std.sys.SimFs } {
+        let db = Database.open("/source")?
+        defer db.close_quiet()
+        let w = db.resume_rows(cp, q, budget)?
+        assert w.ids().len() == 1 && db.revision()? == 3
+        if w.revision() == 2 {
+            assert !acknowledged && w.row(1) == .Some([.Text("a")])
+            assert db.poll_rows(mut w, 1)?.len() == 1
+        }
+        assert w.revision() == 3 && w.row(1) == .Some([.Text("b")])
+    }
+    events
+}
+
+test "power loss at each checkpoint replacement mutation leaves a complete recoverable view" {
+    let edges: u64 = 0
+    provide { std.sim.SimDisk } { edges = resume_power_case(0, false, 1)? }
+    for at in 1..=edges {
+        for before in [true, false] {
+            for seed in 0..2 {
+                provide { std.sim.SimDisk } {
+                    let _ = resume_power_case(at, before, seed)?
+                }
+            }
+        }
+    }
+}

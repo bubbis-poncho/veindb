@@ -1,0 +1,187 @@
+namespace vein
+
+/// One application-owned, single-writer sidecar. Rotate incarnation on
+/// replacement, fork or restore of the source store. See docs/RESUME.md.
+pub struct RowCheckpoint {
+    pub path: str,
+    pub incarnation: str,
+    pub view: str,
+    pub max_bytes: u64 = 67108864,
+}
+
+priv fn resume_string(mut out: std.bytes.Bytes, s: str, limit: u64) fails { Error } {
+    if limit - out.len() < 8 || s.len() > limit - out.len() - 8 { fail Error.TooLarge }
+    out.push_u64_be(s.len())
+    out.push_str(s)
+}
+
+priv fn resume_op(op: Compare) -> u64 {
+    match op {
+        .Eq => 0
+        .Ne => 1
+        .Lt => 2
+        .Le => 3
+        .Gt => 4
+        .Ge => 5
+        .IsNull => 6
+        .IsNotNull => 7
+    }
+}
+
+// Bound each temporary typed frame before building it. The ordinal is
+// the comparison operator in a predicate and the source ID in a row.
+priv fn resume_fits(cells: Vec<SqlValue>, limit: u64) fails { Error } {
+    if limit < 8 { fail Error.TooLarge }
+    let left = limit - 8
+    for cell in cells {
+        let cost: u64 = if cell is .Null || cell is .Bool(_) { 1 } else { 9 + text_bytes(cell) }
+        if cost > left { fail Error.TooLarge }
+        left -= cost
+    }
+}
+
+// Store a length-delimited binding, compared byte for byte. Budget and
+// file location may change. Predicate order and signedness are significant.
+priv fn resume_binding(cp: RowCheckpoint, q: Query) -> std.bytes.Bytes fails { Error } {
+    if cp.path.is_empty() || cp.incarnation.is_empty() || cp.view.is_empty() ||
+       q.kind.is_empty() || q.kind.len() > 1024 || q.columns.is_empty() ||
+       !q.order_by.is_empty() || q.descending || q.limit != std.u64.MAX { fail Error.InvalidRecord }
+    if cp.max_bytes < 56 { fail Error.TooLarge }
+    let limit = cp.max_bytes - 56
+    let out = std.bytes.Bytes.new()
+    resume_string(mut out, cp.incarnation, limit)?
+    resume_string(mut out, cp.view, limit)?
+    resume_string(mut out, q.kind, limit)?
+    if limit - out.len() < 8 { fail Error.TooLarge }
+    out.push_u64_be(q.columns.len())
+    for name in q.columns { resume_string(mut out, name, limit)? }
+    if limit - out.len() < 8 { fail Error.TooLarge }
+    out.push_u64_be(q.predicates.len())
+    for p in q.predicates {
+        if p.value is .Param { fail Error.InvalidRecord }
+        resume_string(mut out, p.field, limit)?
+        if text_bytes(p.value) > limit - out.len() { fail Error.TooLarge }
+        let values: Vec<SqlValue> = [p.value.clone()]
+        resume_fits(values, limit - out.len())?
+        out.push_bytes(spill_encode(values, resume_op(p.op))?)
+    }
+    out
+}
+
+// The journal witness supplements the application's persistent incarnation
+// ID. It also detects replacement of this revision by a retention snapshot.
+priv fn resume_witness(mut db: Database, owner: u64, revision: u64)
+    -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    if revision == 0 { fail Error.Conflict }
+    let _ = watch_end(mut db, owner, revision, 1)?
+    let .Some(event) = db.raw.get(journal_key(revision))? else { fail Error.Corrupt }
+    std.hash.xxh64(event, revision)
+}
+
+priv fn resume_payload(w: RowWatch, binding: [u8], witness: u64, cap: u64)
+    -> std.bytes.Bytes fails { Error } {
+    let left = cap - 56 - binding.len()
+    if w.rows.len() > w.budget.max_examined || w.rows.len() > left / (16 + w.query.columns.len()) {
+        fail Error.TooLarge
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("VRW00001")
+    out.push_u64_be(w.revision)
+    out.push_u64_be(witness)
+    out.push_u64_be(binding.len())
+    out.push_u64_be(w.rows.len())
+    out.push_u64_be(w.bytes)
+    out.push_bytes(binding)
+    let ids = w.ids().to_vec()
+    ids.sort()
+    for id in ids {
+        let .Some(row) = w.rows.get_view(id) else { fail Error.Corrupt }
+        if left < 8 { fail Error.TooLarge }
+        resume_fits(row, left - 8)?
+        let frame = spill_encode(row, id)?
+        left -= 8 + frame.len()
+        out.push_u64_be(frame.len())
+        out.push_bytes(frame)
+    }
+    let checksum = std.hash.xxh64(out, 0)
+    out.push_u64_be(checksum)
+    out
+}
+
+// Never allocate from an unverified count, length or declared logical size.
+// A frame cannot exceed its logical row charge, even for text-only rows.
+// Validation during acknowledgment only holds one decoded row at a time.
+priv fn resume_scan(mut db: Database, data: [u8], binding: [u8], width: u64, budget: QueryBudget,
+    mut rows: Map<u64, Vec<SqlValue>>, restore: bool)
+    -> (u64, u64) needs { std.sys.Fs } fails { Error, kv.Error } {
+    if data.len() < 56 || !std.bytes.eq(data[..8], b"VRW00001") { fail Error.Corrupt }
+    let end = data.len() - 8
+    if std.bytes.load_u64_be(data, end) != std.hash.xxh64(data[..end], 0) { fail Error.Corrupt }
+    let revision = std.bytes.load_u64_be(data, 8)
+    let size = std.bytes.load_u64_be(data, 24)
+    let count = std.bytes.load_u64_be(data, 32)
+    let logical = std.bytes.load_u64_be(data, 40)
+    if size > end - 48 { fail Error.Corrupt }
+    let pos = 48 + size
+    if !std.bytes.eq(binding, data[48..pos]) { fail Error.Conflict }
+    if count > (end - pos) / (16 + width) || count > logical / 32 / (width + 1) { fail Error.Corrupt }
+    if count > budget.max_examined || count > budget.max_buffered_rows || logical > budget.max_bytes {
+        fail Error.TooLarge
+    }
+    let owner = db.instance
+    let witness = resume_witness(mut db, owner, revision)?
+    if witness != std.bytes.load_u64_be(data, 16) { fail Error.Conflict }
+    let total: u64 = 0
+    let prev: u64 = 0
+    for i in 0..count {
+        if end - pos < 8 { fail Error.Corrupt }
+        let n = std.bytes.load_u64_be(data, pos)
+        pos += 8
+        if n < 8 + width || n > end - pos || n > logical - total { fail Error.Corrupt }
+        let id = std.bytes.load_u64_be(data, pos)
+        if i > 0 && id <= prev { fail Error.Corrupt }
+        prev = id
+        let cells = spill_decode(data[pos..pos+n], width)?
+        let cost = watched_bytes(cells)
+        if cost > logical - total { fail Error.Corrupt }
+        total += cost
+        if restore { rows.insert(id, move cells) }
+        pos += n
+    }
+    if pos != end || total != logical { fail Error.Corrupt }
+    (revision, total)
+}
+
+priv fn resume_check_prior(mut db: Database, cp: RowCheckpoint, binding: [u8], w: RowWatch)
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(cp.path, cp.max_bytes) catch { e => {
+        if e.kind is .NotFound { return }
+        fail e
+    } }
+    let empty: Map<u64, Vec<SqlValue>> = Map.new()
+    let (prior, _) = resume_scan(mut db, data, binding, w.query.columns.len(), w.budget, mut empty, false)?
+    if prior > w.revision { fail Error.Conflict }
+}
+
+/// Durably acknowledge this exact delivered revision. An existing checkpoint
+/// must be valid and at or before the supplied revision.
+pub fn Database.ack_rows(mut db: Database, watch: RowWatch, checkpoint: RowCheckpoint, revision: u64)
+    needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    if watch.revision != revision { fail Error.Conflict }
+    let binding = resume_binding(checkpoint, watch.query)?
+    let witness = resume_witness(mut db, watch.owner, revision)?
+    resume_check_prior(mut db, checkpoint, binding, watch)?
+    let payload = resume_payload(watch, binding, witness, checkpoint.max_bytes)?
+    std.sys.Fs.write_durable(checkpoint.path, payload, .Stable)?
+}
+
+/// Restore the acknowledged view on this handle. Call poll_rows with a
+/// bounded commit count to replay revisions after the checkpoint.
+pub fn Database.resume_rows(mut db: Database, checkpoint: RowCheckpoint, query: Query, budget: QueryBudget)
+    -> RowWatch needs { std.sys.Fs } fails { Error, kv.Error, std.sys.IoError } {
+    let binding = resume_binding(checkpoint, query)?
+    let data = std.sys.Fs.read_regular_bounded_nofollow(checkpoint.path, checkpoint.max_bytes)?
+    let rows: Map<u64, Vec<SqlValue>> = Map.new()
+    let (revision, bytes) = resume_scan(mut db, data, binding, query.columns.len(), budget, mut rows, true)?
+    RowWatch { owner: db.instance, revision, query: query.clone(), budget, rows, bytes }
+}
