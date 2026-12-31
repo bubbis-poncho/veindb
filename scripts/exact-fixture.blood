@@ -10,6 +10,8 @@ priv struct Trials {
     flat_bytes: u64 = 0,
     seed_ns: u64 = 0,
     edit_ns: u64 = 0,
+    spill_ns: u64 = 0,
+    spill_bytes: u64 = 0,
     reference: Vec<u64> = [],
     candidate: Vec<u64> = [],
     flat: Vec<u64> = [],
@@ -17,8 +19,8 @@ priv struct Trials {
     eligible: Vec<u64> = [],
 }
 
-priv fn count_trial(mut db: vein.Database, mode: str, mut t: Trials)
-    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+priv fn count_trial(mut db: vein.Database, mode: str, scratch: str, mut t: Trials)
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     let large = mode == "large"
     let n: u64 = if large { 10000 } else { 1024 }
     let keys: u64 = if large { 1 } else if mode == "unique" { n } else { 16 }
@@ -32,7 +34,8 @@ priv fn count_trial(mut db: vein.Database, mode: str, mut t: Trials)
         batch.vertices.push(vein.Vertex { id: i+1+n, kind: "B", props: "{\"k\":$k}" })
     }
     db.commit(batch)?
-    let stmt = vein.Select.prepare("SELECT COUNT(*) AS n FROM A JOIN B ON A.k = B.k")?
+    let sql = "SELECT COUNT(*) AS n FROM A JOIN B ON A.k = B.k"
+    let stmt = vein.Select.prepare(sql)?
     for i in 0..13 {
         for j in 0..2 {
             let fast = (i+j)%2 == 0
@@ -51,6 +54,23 @@ priv fn count_trial(mut db: vein.Database, mode: str, mut t: Trials)
                 if fast { t.candidate.push(elapsed) } else { t.reference.push(elapsed) }
             }
         }
+    }
+    // Independent disk-backed executor, outside every paired timing.
+    // The 100-million-pair case exceeds its default max_matches.
+    if !large {
+        let rows: Vec<Vec<vein.SqlValue>> = []
+        let start = std.perf.now_ns()
+        let report = db.spill_each(scratch,sql,[],vein.SpillBudget {},{ _ => false },{ row =>
+            rows.push(row.clone())
+            true
+        }) catch {
+            vein.QueryCancelled { .. } => fail Failure.WrongResult
+            _ => ?
+        }
+        t.spill_ns = std.perf.now_ns()-start
+        t.spill_bytes = report.written_bytes
+        if rows != [[.UInt(t.expected)]] || report.stats.matched != t.expected ||
+            std.sys.Fs.exists(scratch)? { fail Failure.WrongResult }
     }
     let begin = std.perf.now_ns()
     let w = db.watch_count_join(stmt,vein.QueryBudget { max_buffered_rows: n*2+10 })?
@@ -273,7 +293,7 @@ pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
         {
             errdefer db.close_quiet()
             if mode == "duplicates" || mode == "unique" || mode == "large" {
-                count_trial(mut db,mode,mut t)?
+                count_trial(mut db,mode,"${args[1]}-spill",mut t)?
             } else if mode == "trails" { trail_trial(mut db,mut t)? }
             else if mode == "groups" {
                 group_trial(mut db,args[2]=="reverse",if args[3]=="100000" { 100000 } else { 1000000 },mut t)?

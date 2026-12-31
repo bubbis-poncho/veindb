@@ -115,6 +115,7 @@ def replay(path):
             print(name, "median ns", median(fast), "logical bytes", row["state_bytes"], "poll ns", row["edit_ns"])
             if name in ("duplicates", "unique"):
                 require(len(ref) == 12, "missing control")
+                require(positive([row["spill_ns"], row["spill_bytes"]]), "missing spill")
                 ratio = median(a/b for a, b in zip(ref, fast))
                 print(name, "reference / candidate", ratio)
                 require(ratio >= (2 if name == "duplicates" else 1/1.05), "join timing gate")
@@ -131,7 +132,9 @@ def replay(path):
             if name == "identical":
                 require(row["reads"] == row["eligible"], "unsafe tie pruning")
             else:
-                require(sum(row["reads"]) < sum(row["eligible"]) and median(fast) < median(ref), "no search gain")
+                for i in (0, 1):
+                    require(sum(row["reads"][i::2]) < sum(row["eligible"][i::2])
+                            and median(fast[i::2]) < median(ref[i::2]), "no search gain")
             print(name, "median ns (packed exact, bounded, flat)", median(ref), median(fast), median(flat),
                   "reads", sum(row["reads"]), "/", sum(row["eligible"]))
     for n, ratios in cohorts.items():

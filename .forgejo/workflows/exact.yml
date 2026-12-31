@@ -32,7 +32,7 @@ jobs:
         run: scripts/ci-blood candidate
       - name: Native paired comparisons and differential checks
         shell: bash
-        run: scripts/exact-bench
+        run: scripts/exact-bench-test && scripts/exact-bench
       - name: Preserve paired measurements
         if: always()
         shell: bash
