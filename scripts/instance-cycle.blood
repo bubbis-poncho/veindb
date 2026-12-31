@@ -1,0 +1,76 @@
+namespace pilot
+
+@derive(std.Json)
+priv struct CycleTime {
+    slot: u64,
+    plan: u64,
+    ns: u64,
+    build_ns: u64,
+    rows: u64,
+    examined: u64,
+    inputs: u64,
+    candidates: u64,
+    probes: u64,
+    duplicates: u64,
+    peak: u64,
+    input_bytes: u64,
+    hash_bytes: u64,
+    sort_bytes: u64,
+    dedup_bytes: u64,
+    spill_bytes: u64,
+}
+
+priv fn cycle_trial(mut db: vein.Database, mode: str, folder: str)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, vein.Error, kv.Error, std.sys.IoError, vein.QueryCancelled } {
+    let buf = std.sys.Fs.read("$mode.bin")?
+    let n = std.bytes.load_u64_be(buf,0)
+    let m = std.bytes.load_u64_be(buf,8)
+    let tags = ["R","S","T","U"]
+    let batch = vein.Batch {}
+    for i in 0..n { batch.vertices.push(vein.Vertex { id: i, kind: "Node" }) }
+    for i in 0..m {
+        let at = 16+i*24
+        batch.edges.push(vein.Edge { src: std.bytes.load_u64_be(buf,at+8),
+            label: tags[std.bytes.load_u64_be(buf,at)].clone(), dst: std.bytes.load_u64_be(buf,at+16) })
+    }
+    db.commit(batch)?
+    db.flush()?
+    let offset = 16+24*m
+    let plans: Vec<vein.CyclePlan> = [.Auto,.Expand,.Intersect,.Group,.ProbeB,.ProbeD,.Auto]
+    // Rotate all six in-memory choices. Run disk once per fresh database.
+    for step in 0..7 {
+        let slot = if step == 6 { 6 } else { (step+std.bytes.load_u64_be(buf,offset))%6 }
+        let query = vein.CycleQuery { ab: "R", cb: "S", cd: "T", ad: "U", plan: plans[slot] }
+        let budget = vein.CycleBudget { max_examined: 10000000 }
+        let at = offset+8
+        let valid = true
+        let start = std.perf.now_ns()
+        let stats = if slot == 6 {
+            db.cycle_spill_each("$folder-spill",query,budget,{ _ => false },{ a,c =>
+                if at+16 > buf.len() || a != std.bytes.load_u64_be(buf,at) ||
+                    c != std.bytes.load_u64_be(buf,at+8) { valid = false }
+                at += 16
+                valid
+            })?
+        } else {
+            db.cycle_each(query,budget,{ _ => false },{ a,c =>
+                if at+16 > buf.len() || a != std.bytes.load_u64_be(buf,at) ||
+                    c != std.bytes.load_u64_be(buf,at+8) { valid = false }
+                at += 16
+                valid
+            })?
+        }
+        let elapsed = std.perf.now_ns()-start
+        if !valid || at != buf.len() || stats.stopped || stats.returned != stats.distinct_pairs ||
+            stats.returned*16 != at-offset-8 || stats.peak_bytes > budget.max_bytes { fail Failure.WrongResult }
+        let chosen: u64 = 0
+        for i in 1..6 { if stats.plan == plans[i] { chosen = i } }
+        let t = CycleTime { slot, plan: chosen, ns: elapsed, build_ns: stats.build_ns,
+            rows: stats.returned, examined: stats.examined, inputs: stats.inputs,
+            candidates: stats.candidates, probes: stats.probes, duplicates: stats.duplicates,
+            peak: stats.peak_bytes, input_bytes: stats.input_bytes, hash_bytes: stats.hash_bytes,
+            sort_bytes: stats.sort_bytes, dedup_bytes: stats.dedup_bytes, spill_bytes: stats.spill_bytes }
+        std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+    }
+}
