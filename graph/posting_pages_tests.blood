@@ -1,0 +1,129 @@
+namespace vein
+
+priv fn page_doc(id: u64, body: str) -> Vertex {
+    Vertex { id, kind: "PageDoc", props: "{\"body\":\"$body\"}" }
+}
+
+priv fn page_schema() -> Catalog {
+    Catalog { version: 1, indexes: [
+        Index { name: "pages", kind: "PageDoc", fields: ["body"], full_text: true },
+    ] }
+}
+
+priv fn same_word_hits(expected: Vec<SearchHit>, actual: Vec<SearchHit>) {
+    assert expected.len() == actual.len()
+    for i in 0..expected.len() {
+        assert expected[i].id == actual[i].id
+        assert expected[i].score == actual[i].score
+        assert expected[i].lexical == actual[i].lexical && actual[i].cosine == 0.0
+    }
+}
+
+priv fn compare_word_pages(mut db: Database) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let reference = db.word_index("pages")?
+    // Two 128-document pages, three bytes per row except absolute ID 128.
+    // The last encoded key ends in FF, so resuming at ID 256 needs a carry.
+    let cap = 128 + posting_prefix("pages", "hot")?.len() + 2 * 64 + 256 * 3
+    for q in [
+        SearchQuery { text: "HOT hot", limit: 1 },
+        SearchQuery { text: "hot", limit: 10 },
+        SearchQuery { text: "hot", limit: 500 },
+        SearchQuery { text: "hot", limit: 20,
+            ids: .Some([std.u64.MAX, 255, 0, 256, 511, 127, 128, 128, 255, 129, 1, 383, 384]) },
+        SearchQuery { text: "hot", ids: .Some([127, 0, 127]) },
+        SearchQuery { text: "hot", ids: .Some([std.u64.MAX, std.u64.MAX]) },
+        SearchQuery { text: "hot", ids: .Some([]) },
+    ] {
+        let expected = reference.search(q)?
+        same_word_hits(expected, single_word(mut db, "pages", "hot", q, 0)?)
+        same_word_hits(expected, single_word(mut db, "pages", "hot", q, cap)?)
+        same_word_hits(expected, db.search_postings("pages", q)?)
+        same_word_hits(expected, db.search_postings("pages", q)?)
+    }
+}
+
+test "cached and streamed word pages agree across boundary keys, replacements and deletes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("word-pages")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        db.migrate(page_schema())?
+        let batch = Batch {}
+        for id in 0..384 {
+            let body = if id < 128 { "hot" } else if id < 256 { "hot one two" } else { "hot hot hot" }
+            batch.vertices.push(page_doc(id, body))
+        }
+        batch.vertices.push(page_doc(std.u64.MAX, "hot hot hot hot"))
+        batch.vertices.push(page_doc(511, "cold"))
+        db.commit(batch)?
+        db.flush()?
+        let cold = single_word(mut db, "pages", "hot", SearchQuery { text: "hot" }, 1)?
+        assert cold[0].id == std.u64.MAX && db.words.lists.is_empty()
+        compare_word_pages(mut db)?
+        assert db.words.lists.len() == 1 && db.words.lists[0].df == 385
+        assert db.words.lists[0].pages.len() == 4 && db.words.lists[0].pages[1].last == 255
+        let seq = db.words.sequence
+        db.commit(Batch { vertices: [
+            page_doc(128, "cold"), page_doc(511, "hot hot hot hot hot"), page_doc(127, "hot extra"),
+        ] })?
+        compare_word_pages(mut db)?
+        assert db.words.sequence != seq && db.words.lists[0].df == 385
+        db.remove(std.u64.MAX, .Restrict)?
+        db.remove(255, .Restrict)?
+        compare_word_pages(mut db)?
+        assert db.words.lists[0].df == 383
+    }
+}
+
+test "single word reader preserves validation and skips only unindexable query terms" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("word-limits")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        db.migrate(page_schema())?
+        let bytes = std.bytes.Bytes.new()
+        for _ in 0..65517 { bytes.push_byte('a') }
+        let exact = std.text.from_utf8(bytes.into_vec())?
+        let over = "${exact}a"
+        db.commit(Batch { vertices: [page_doc(5, exact)] })?
+        let refused: Option<()> = try db.commit(Batch { vertices: [page_doc(5, over)] })
+        assert refused.is_none()
+        let reference = db.word_index("pages")?
+        for text in [exact.clone(), over.clone(), "$over $exact"] {
+            let q = SearchQuery { text: text.clone() }
+            same_word_hits(reference.search(q)?, db.search_postings("pages", q)?)
+        }
+        let absent: Option<Vec<SearchHit>> = try db.search_postings("unknown", SearchQuery { text: over.clone() })
+        assert absent.is_none()
+        for q in [
+            SearchQuery { text: "hot", limit: 0 },
+            SearchQuery { text: "hot", mode: .Fuzzy },
+            SearchQuery { text: "hot", ef: 5 },
+            SearchQuery { text: "hot", vector: [1.0] },
+            SearchQuery { text: "hot", text_weight: 1.5 },
+            SearchQuery { text: over.clone(), strict_cosine: true },
+        ] {
+            let denied: Option<Vec<SearchHit>> = try db.search_postings("pages", q)
+            assert denied.is_none()
+        }
+    }
+}
+
+test "a malformed posting beyond the cache cap rejects the entire search" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("word-damage")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("db")?)?
+        defer db.close_quiet()
+        db.migrate(page_schema())?
+        db.commit(Batch { vertices: [page_doc(0, "hot"), page_doc(1, "hot"), page_doc(2, "hot")] })?
+        let key = posting_prefix("pages", "hot")?
+        key.push_u64_be(2)
+        db.raw.put(key, count_pair(0, 1))?
+        let q = SearchQuery { text: "hot", ids: .Some([0]), limit: 1 }
+        let bad: Option<Vec<SearchHit>> = try single_word(mut db, "pages", "hot", q, 145)
+        assert bad.is_none() && db.words.lists.is_empty()
+    }
+}

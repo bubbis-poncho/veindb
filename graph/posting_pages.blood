@@ -2,6 +2,7 @@ namespace vein
 
 // A read cache for the existing X postings. No derived file, new key or
 // invalidation record is required. Pages restart at an absolute document ID.
+@derive(Copy)
 priv struct WordPage {
     first: u64,
     last: u64,
@@ -51,7 +52,10 @@ priv fn word_score(idf: f64, avg: f64, frequency: u64, length: u64) -> f64 {
     idf * tf * 2.2 / (tf + 1.2 * normalized)
 }
 
-priv fn rank_word(list: WordList, totals: Corpus, q: SearchQuery) -> Vec<SearchHit> {
+// Even if only a prefix fits, df counts every validated posting, so both
+// the cached pages and the streaming suffix have the same corpus-wide IDF.
+priv fn rank_word(raw: StorageEngine, list: WordList, totals: Corpus, q: SearchQuery, tail: u64 = 0)
+    -> Vec<SearchHit> needs { std.sys.Fs } fails { Error, kv.Error } {
     let out: Vec<SearchHit> = []
     if list.df == 0 { return out }
     let df = list.df.to_f64()
@@ -91,29 +95,66 @@ priv fn rank_word(list: WordList, totals: Corpus, q: SearchQuery) -> Vec<SearchH
             top_hit(mut out, SearchHit { id, score, lexical: score, cosine: 0.0 }, q.limit)
         }
     }
+    if tail > 0 {
+        // The first pass counted the suffix without retaining it. Resume
+        // strictly after the last encoded key, even across trailing FF bytes.
+        let lo = std.bytes.Bytes.new()
+        lo.push_bytes(list.prefix)
+        let hi = prefix_end(lo)?
+        if !list.pages.is_empty() {
+            let last = list.pages[list.pages.len() - 1].last
+            // All suffix entries were already validated and counted.
+            if !allowed.is_empty() && allowed[allowed.len() - 1] <= last { return out }
+            lo.push_u64_be(last)
+            lo = prefix_end(lo)?
+        }
+        let remaining = tail
+        let corrupt = false
+        let _ = raw.scan_each_while(.Some(lo.view_of()), .Some(hi.view_of()), { key, data =>
+            if remaining == 0 || key.len() != list.prefix.len() + 8 || data.len() != 16 {
+                corrupt = true
+            } else {
+                remaining -= 1
+                let id = std.bytes.load_u64_be(key, list.prefix.len())
+                let tf = std.bytes.load_u64_be(data, 0)
+                let length = std.bytes.load_u64_be(data, 8)
+                if tf == 0 || tf > length || length > totals.tokens { corrupt = true }
+                else {
+                    while a < allowed.len() && allowed[a] < id { a += 1 }
+                    if allowed.is_empty() || (a < allowed.len() && allowed[a] == id) {
+                        let score = word_score(idf, avg, tf, length)
+                        top_hit(mut out, SearchHit { id, score, lexical: score, cosine: 0.0 }, q.limit)
+                    }
+                }
+            }
+            !corrupt
+        })?
+        if corrupt || remaining != 0 { fail Error.Corrupt }
+    }
     out
 }
 
-// A capped cache avoids pinning the whole vocabulary. A list too large
-// for the cache uses the general reader. No partial result is returned.
-priv fn single_word(mut db: Database, name: str, word: str, q: SearchQuery)
-    -> Option<Vec<SearchHit>> needs { std.sys.Fs } fails { Error, kv.Error } {
+// A capped cache avoids pinning the whole vocabulary. An oversized
+// single term never falls back to the materialized multi-term reader.
+priv fn single_word(mut db: Database, name: str, word: str, q: SearchQuery, cap: u64 = 4194304)
+    -> Vec<SearchHit> needs { std.sys.Fs } fails { Error, kv.Error } {
     let c = db.catalog()?
     let valid = for ix in c.indexes {
         if ix.name == name && ix.full_text && ix.fields.len() == 1 { break true }
     } else { false }
     if !valid { fail Error.InvalidRecord }
     let totals = read_corpus(mut db, name)?
-    if word.len() > 65522 - name.len() { return .Some([]) }
+    if word.len() > posting_limit(name) { return [] }
     let prefix = posting_prefix(name, word)?.into_vec()
     let sequence = db.raw.stats().next_seq
     if db.words.sequence != sequence { db.words = WordPages { sequence } }
     for list in db.words.lists {
-        if list.prefix == prefix { return .Some(rank_word(list, totals, q)) }
+        if list.prefix == prefix && list.weight() <= cap { return rank_word(db.raw, list, totals, q)? }
     }
     let list = WordList { prefix: prefix.clone() }
     let corrupt = false
-    let cap: u64 = 4194304
+    let tail: u64 = 0
+    let full = list.weight() > cap
     let _ = db.raw.scan_prefix_each_while(prefix, { key, data =>
         if key.len() != prefix.len() + 8 || data.len() != 16 || list.df >= totals.docs {
             corrupt = true
@@ -121,18 +162,24 @@ priv fn single_word(mut db: Database, name: str, word: str, q: SearchQuery)
             let tf = std.bytes.load_u64_be(data, 0)
             let length = std.bytes.load_u64_be(data, 8)
             if tf == 0 || tf > length || length > totals.tokens { corrupt = true }
-            else { list.append(std.bytes.load_u64_be(key, prefix.len()), tf, length) }
+            else if full {
+                tail += 1
+                list.df += 1
+            } else {
+                list.append(std.bytes.load_u64_be(key, prefix.len()), tf, length)
+                full = list.weight() > cap
+            }
         }
-        !corrupt && list.weight() <= cap
+        !corrupt
     })?
     if corrupt { fail Error.Corrupt }
     let bytes = list.weight()
-    if bytes > cap { return .None }
-    let result = rank_word(list, totals, q)
+    let result = rank_word(db.raw, list, totals, q, tail)?
+    if full { return result }
     if list.df != 0 {
         if db.words.bytes + bytes > cap || db.words.lists.len() >= 16 { db.words = WordPages { sequence } }
         db.words.bytes += bytes
         db.words.lists.push(move list)
     }
-    .Some(move result)
+    result
 }
