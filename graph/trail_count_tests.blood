@@ -22,6 +22,12 @@ test "fixed two-arm count scans one edge per worker even above the default row c
         assert work.is_none() && rows.is_none()
         let stopped: Option<QueryResult> = try db.pattern_until(p,QueryBudget {},{ stats => stats.examined == 1002 })
         assert stopped.is_none()
+        let w = db.watch_trails(p, QueryBudget {})?
+        assert w.count() == 999000 && w.logical_bytes() == 1001 * 16 + 32 + 1000 * 96
+        db.commit(Batch { unlinks: [batch.edges[0].clone()] })?
+        assert db.poll_trails(mut w, 1)? == 999 * 998
+        db.remove(0,.Cascade)?
+        assert db.poll_trails(mut w, 1)? == 0 && w.logical_bytes() == 1000 * 16
     }
 }
 

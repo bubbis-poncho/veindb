@@ -130,3 +130,34 @@ test "trail watch budget failure and conflict never partially publish" {
         assert stale.is_none() && w.revision() == end
     }
 }
+
+test "trail watch can retry malformed and over-budget pages at a different boundary" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-retry")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let p = Pattern.prepare("MATCH (a:P)-[x:L]->(h:H)<-[:L]-(b:P) WHERE x.age > 1 RETURN COUNT(*)")?
+        let e = Edge { src: 1, dst: 0, label: "L", props: r#"{"age":2}"# }
+        db.commit(Batch {
+            vertices: [Vertex { id: 1, kind: "P" }, Vertex { id: 0, kind: "H" }, Vertex { id: 2, kind: "P" }],
+            edges: [e.clone(), Edge { src: 2, dst: 0, label: "L" }],
+        })?
+        let w = db.watch_trails(p, QueryBudget { max_examined: 5 })?
+        assert w.count() == 1
+        let rev = w.revision()
+        let bytes = w.logical_bytes()
+        let bad = e.clone()
+        bad.props = r#"{"age":[1]}"#
+        db.commit(Batch { edges: [bad] })?
+        let malformed: Option<u64> = try db.poll_trails(mut w,1)
+        assert malformed.is_none() && w.revision() == rev && w.logical_bytes() == bytes
+        db.commit(Batch { edges: [e] })?
+        assert db.poll_trails(mut w,2)? == 1
+        for i in 0..6 { db.commit(Batch { vertices: [Vertex { id: i+10, kind: "Other" }] })? }
+        let excess: Option<u64> = try db.poll_trails(mut w,6)
+        assert excess.is_none() && w.count() == 1 && w.revision() == rev+2
+        assert db.poll_trails(mut w,5)? == 1 && w.revision() == rev+7
+        assert db.poll_trails(mut w,1)? == 1 && w.revision() == db.revision()?
+    }
+}
