@@ -27,7 +27,7 @@ priv fn historical_select(h: Historical, stmt: Select, budget: QueryBudget, vali
     if stmt.membership is .Some(m) {
         subset = historical_source(h, m.source, valid, budget, mut stats)?
     }
-    finish_select(stmt, move plan, left, right, move subset, budget, stats, { _ => false }) catch {
+    finish_select(stmt, move plan, left, right, move subset, budget, stats, true, { _ => false }) catch {
         QueryCancelled { .. } => fail Error.Corrupt
         _ => ?
     }

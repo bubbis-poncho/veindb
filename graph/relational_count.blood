@@ -1,0 +1,39 @@
+namespace vein
+
+// A global COUNT(*) needs the multiplicity of each matching key. Keep all
+// other projections, grouping, membership and ordering on the general path.
+priv fn scalar_join_count(stmt: Select) -> bool {
+    stmt.join.is_some() && stmt.membership.is_none() && stmt.group_by.is_empty() &&
+        stmt.order_by.is_empty() && !stmt.descending && stmt.limit == std.u64.MAX &&
+        stmt.terms.len() == 1 && stmt.terms[0].op == .Count && stmt.terms[0].field == "*"
+}
+
+priv fn count_pairs(move plan: RelationalPlan, left: Vec<Vec<SqlValue>>, right: Vec<Vec<SqlValue>>,
+    budget: QueryBudget, before: QueryStats) -> QueryResult fails { Error } {
+    if budget.max_buffered_rows == 0 || budget.max_bytes < 32 { fail Error.TooLarge }
+    let stats = before
+    let counts: Map<str, u64> = Map.new()
+    let remaining = budget.max_bytes
+    for row in right {
+        let value = row[plan.right_key]
+        if value is .Null { continue }
+        let key = sql_hash_key(value)
+        let n = counts.lookup(key) ?? 0
+        if n == 0 {
+            // Logical payload per entry is the encoded key and a u64.
+            let bytes = 8 + key.len()
+            if counts.len() == budget.max_buffered_rows || bytes > remaining { fail Error.TooLarge }
+            remaining -= bytes
+        }
+        // Each increment consumes one previously uncounted input row.
+        counts.insert(move key, n + 1)
+    }
+    for row in left {
+        let value = row[plan.left_key]
+        if value is .Null { continue }
+        let n = counts.lookup(sql_hash_key(value)) ?? 0
+        stats.matched = stats.matched.checked_add(n) catch { _ => fail Error.TooLarge }
+    }
+    stats.returned = 1
+    QueryResult { columns: move plan.columns, rows: [[.UInt(stats.matched)]], stats }
+}
