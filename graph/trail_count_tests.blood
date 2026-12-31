@@ -1,0 +1,77 @@
+namespace vein
+
+test "fixed two-arm count scans one edge per worker even above the default row cap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-count")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch { vertices: [Vertex { id: 0, kind: "Org" }] }
+        for i in 1..=1000 {
+            batch.vertices.push(Vertex { id: i, kind: "Person" })
+            batch.edges.push(Edge { src: i, dst: 0, label: "Works" })
+        }
+        db.commit(batch)?
+        let q = "MATCH (a:Person)-[:Works]->(o:Org)<-[:Works]-(b:Person) RETURN COUNT(*) AS n"
+        let result = db.read(q, [], QueryBudget {})?
+        assert result.columns == ["n"] && result.rows[0][0] == .UInt(999000)
+        assert result.stats.examined == 2001 && result.stats.returned == 1 && result.stats.matched == 999000
+        let p = Pattern.prepare(q)?
+        let work: Option<QueryResult> = try db.pattern(p, QueryBudget { max_examined: 2000 })
+        let rows: Option<QueryResult> = try db.pattern(p, QueryBudget { max_buffered_rows: 1001 })
+        assert work.is_none() && rows.is_none()
+        let stopped: Option<QueryResult> = try db.pattern_until(p,QueryBudget {},{ stats => stats.examined == 1002 })
+        assert stopped.is_none()
+    }
+}
+
+test "exact trail counts match enumeration on every orientation with loops, distinct labels and predicates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-shapes")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..5 {
+            batch.vertices.push(Vertex { id: i, kind: "P", props: "{\"score\":$i}" })
+            for j in 0..5 {
+                batch.edges.push(Edge { src: i, dst: j, label: "L", props: "{\"age\":${i+j}}" })
+                if j%2 == 0 { batch.edges.push(Edge { src: i, dst: j, label: "K", props: "{\"age\":$j}" }) }
+            }
+        }
+        db.commit(batch)?
+        let budget = QueryBudget {}
+        for first in ["-[x:L]->","<-[x:L]-"] {
+            for second in ["-[y:L]->","<-[y:L]-","-[y:K]->","<-[y:K]-"] {
+                let pattern = "MATCH p = (a:P)${first}(o:P)${second}(b:P)"
+                for filters in ["", " WHERE a.score >= 1 AND b.score <= 3 AND o.id <= 2 AND x.age > 1 AND y.age < 4 AND length(p)=2", " WHERE a.id>100"] {
+                    let prefix = "$pattern$filters RETURN "
+                    let rows = db.read("${prefix}a.id, b.id", [], budget)?
+                    let counted = db.read("${prefix}count(*)", [], budget)?
+                    assert counted.rows.len() == 1 && counted.rows[0][0] == .UInt(rows.rows.len())
+                }
+            }
+        }
+        let bound = r#"MATCH (a:P)-[:L]->(count:P)<-[:L]-(b:P) WHERE a.id >= $v AND b.id <= $v RETURN COUNT(*)"#
+        // Three left and right IDs overlap at 2 in each of five hubs.
+        assert db.read(bound, [.UInt(2)], budget)?.rows[0][0] == .UInt(40)
+        assert db.read("MATCH (a:P)-[:L]->(count:P) RETURN count.id", [], budget)?.rows.len() == 25
+        for bad in [
+            "MATCH (a:P)-[:L]->(b:P) RETURN COUNT(*)",
+            "MATCH (a:P)-[:L*1..2]->(b:P)-[:L]->(c:P) RETURN COUNT(*)",
+            "MATCH (a:P)-[:L]->(b:P)-[:L]->(c:P) RETURN COUNT(*), c.id",
+            "MATCH (a:P)-[:L]->(b:P)-[:L]->(c:P) RETURN COUNT(*) LIMIT 1",
+        ] {
+            let result: Option<QueryResult> = try db.read(bad, [], budget)
+            assert result.is_none()
+        }
+    }
+}
+
+test "trail products check the final cardinality" {
+    let n: u64 = 4294967296
+    let fit = TrailBucket { left: n, right: n, shared: 1 }
+    assert trail_product(fit)? == std.u64.MAX
+    let huge = TrailBucket { left: n, right: n }
+    assert (try trail_product(huge)).is_err()
+}

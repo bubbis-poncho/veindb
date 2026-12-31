@@ -135,6 +135,15 @@ priv fn match_plan(p: Pattern) -> MatchPlan fails { Error } {
             plan.filters.push(MatchFilter { field, predicate: filter.clone() })
         }
     }
+    if p.fields.len() == 1 && p.fields[0] == "COUNT(*)" {
+        if plan.segments.len() != 2 || !p.order_by.is_empty() || p.descending ||
+            p.limit != std.u64.MAX { fail Error.InvalidRecord }
+        for step in plan.segments {
+            if step.min_hops != 1 || step.max_hops != 1 { fail Error.InvalidRecord }
+        }
+        // Only this scalar plan has no projected fields.
+        return plan
+    }
     for i in 0..p.fields.len() {
         let field = match_field(p, plan, p.fields[i])?
         plan.fields.push(field)
@@ -332,6 +341,11 @@ pub fn Database.pattern_until(mut db: Database, p: Pattern, budget: QueryBudget,
     -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     let plan = match_plan(p)?
     let stats = QueryStats { plan: .Scan }
+    if plan.fields.is_empty() {
+        let state = seed_trails(db, plan, budget, mut stats, cancel, { _ => false })?
+        stats.returned = 1
+        return QueryResult { columns: p.columns.clone(), rows: [[.UInt(state.total)]], stats }
+    }
     let roots = relation_source(mut db, plan.root, budget, mut stats, true, cancel)?
     let state = MatchState { stats, remaining: budget.max_bytes }
     for row in roots {

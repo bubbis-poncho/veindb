@@ -1,0 +1,132 @@
+namespace vein
+
+priv fn check_trail_watch(mut db: Database, mut w: TrailWatch, prefix: str)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let rows = db.read("$prefix RETURN a.id, h.id, b.id", [], QueryBudget {})?
+    let q = Pattern.prepare("$prefix RETURN COUNT(*)")?
+    let n = db.poll_trails(mut w, std.u64.MAX)?
+    assert w.revision() == db.revision()? && n == w.count()
+    assert n == rows.rows.len()
+    let fresh = db.watch_trails(q, QueryBudget {})?
+    assert fresh.count() == n && fresh.logical_bytes() == w.logical_bytes()
+    assert db.poll_trails(mut w, 1)? == n
+}
+
+test "trail watch follows edge, endpoint and hub edits, implicit deletion and branch merge" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-watch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let prefix = "MATCH (a:P)-[x:L]->(h:H)<-[y:L]-(b:P) WHERE a.age >= 2 AND b.age <= 3 AND h.on=true AND x.age >= 2 AND y.age <= 3"
+        let p = Pattern.prepare("$prefix RETURN COUNT(*)")?
+        let w = db.watch_trails(p, QueryBudget {})?
+        let org = Vertex { id: std.u64.MAX, kind: "H", props: r#"{"on":true}"# }
+        let batch = Batch { vertices: [org.clone()] }
+        for i in 0..5 {
+            batch.vertices.push(Vertex { id: i, kind: "P", props: "{\"age\":$i}" })
+            batch.edges.push(Edge { src: i, dst: org.id, label: "L", props: "{\"age\":$i}" })
+        }
+        db.commit(batch)?
+        check_trail_watch(mut db, mut w, prefix)?
+        assert w.count() == 10
+        db.commit(Batch {
+            vertices: [Vertex { id: 0, kind: "P", props: r#"{"age":4}"# }],
+            edges: [Edge { src: 0, dst: org.id, label: "L", props: r#"{"age":4}"# }],
+            unlinks: [batch.edges[1].clone()],
+        })?
+        db.commit(Batch { vertices: [Vertex { id: org.id, kind: "H" }] })?
+        assert db.poll_trails(mut w, 1)? == 6 && w.revision()+1 == db.revision()?
+        check_trail_watch(mut db, mut w, prefix)?
+        assert w.count() == 0
+        db.commit(Batch { vertices: [org.clone()] })?
+        check_trail_watch(mut db, mut w, prefix)?
+        assert w.count() == 6
+        db.remove(2, .Cascade)?
+        db.commit(Batch { vertices: [batch.vertices[3].clone()] })?
+        check_trail_watch(mut db, mut w, prefix)?
+        assert w.count() == 2
+        db.remove(org.id, .Cascade)?
+        db.commit(Batch { vertices: [org.clone()], edges: [batch.edges[2].clone(), batch.edges[3].clone()] })?
+        check_trail_watch(mut db, mut w, prefix)?
+        assert w.count() == 2
+        db.name_snapshot("pin")?
+        db.branch("proposal", "pin")?
+        db.revise_branch("proposal", BranchDelta { deleted: [3] }, .Cascade)?
+        assert db.poll_trails(mut w, 1)? == 2
+        db.merge("proposal")?
+        check_trail_watch(mut db, mut w, prefix)?
+        assert w.count() == 0
+    }
+}
+
+test "trail watch counts every shared link once over mixed self-loops and repeated edits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-edits")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..6 { batch.vertices.push(Vertex { id: i, kind: "P" }) }
+        db.commit(batch)?
+        let patterns = [
+            "MATCH (a:P)-[:L]->(h:P)-[:L]->(b:P)",
+            "MATCH (a:P)<-[:L]-(h:P)-[:K]->(b:P)",
+            "MATCH (a:P)<-[:L]-(h:P)-[:L]->(b:P)",
+            "MATCH (a:P)-[:K]->(h:P)<-[:L]-(b:P)",
+        ]
+        let watches: Vec<TrailWatch> = []
+        for prefix in patterns {
+            let p = Pattern.prepare("$prefix RETURN COUNT(*)")?
+            watches.push(db.watch_trails(p, QueryBudget {})?)
+        }
+        for i in 0..36 {
+            let edge = Edge { src: i/6, dst: i%6, label: "L" }
+            let second = Edge { src: i%6, dst: i/6, label: "K" }
+            db.commit(Batch { edges: [edge.clone(), second] })?
+            if i%4 == 2 { db.commit(Batch { unlinks: [edge.clone()] })? }
+            if i%6 == 5 {
+                for j in 0..patterns.len() { check_trail_watch(mut db, mut watches[j], patterns[j])? }
+            }
+        }
+        db.commit_with(Batch {}, [2,3], .Cascade)?
+        for j in 0..patterns.len() { check_trail_watch(mut db, mut watches[j], patterns[j])? }
+    }
+}
+
+test "trail watch budget failure and conflict never partially publish" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trail-budget")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        let p = Pattern.prepare("MATCH (a:P)-[:L]->(h:P)<-[:L]-(b:P) RETURN COUNT(*)")?
+        let e = Edge { src: 1, dst: 2, label: "L" }
+        db.commit(Batch {
+            vertices: [Vertex { id: 1, kind: "P" }, Vertex { id: 2, kind: "P" }],
+            edges: [e.clone()],
+        })?
+        let budget = QueryBudget { max_buffered_rows: 4, max_bytes: 160, max_examined: 3 }
+        let w = db.watch_trails(p, budget)?
+        let rev = w.revision()
+        assert w.count() == 0 && w.logical_bytes() == 160
+        let tiny: Option<TrailWatch> = try db.watch_trails(p, QueryBudget { max_bytes: 159 })
+        assert tiny.is_none()
+        let invalid: Option<u64> = try db.poll_trails(mut w, 0)
+        let foreign: Option<u64> = try other.poll_trails(mut w, 1)
+        assert invalid.is_none() && foreign.is_none()
+        let loop_edge = Edge { src: 2, dst: 2, label: "L" }
+        db.commit(Batch { edges: [loop_edge.clone()] })?
+        let excess: Option<u64> = try db.poll_trails(mut w, 1)
+        assert excess.is_none() && w.revision() == rev && w.logical_bytes() == 160 && w.count() == 0
+        db.commit(Batch { unlinks: [e] })?
+        assert db.poll_trails(mut w, 2)? == 0 && w.logical_bytes() == 160
+        let end = w.revision()
+        db.commit(Batch { vertices: [Vertex { id: 1, kind: "P" }] })?
+        db.retain_from(db.revision()?)?
+        let stale: Option<u64> = try db.poll_trails(mut w, 1)
+        assert stale.is_none() && w.revision() == end
+    }
+}

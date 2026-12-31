@@ -1,0 +1,181 @@
+namespace vein
+
+// A fixed two-step trail has three independent vertex predicates and two
+// independent edge predicates. Keep the roles separate even for equal kinds.
+@derive(Copy)
+priv struct TrailRoles { left: bool = false, hub: bool = false, right: bool = false }
+
+priv fn TrailRoles.any(r: TrailRoles) -> bool { r.left || r.hub || r.right }
+
+priv fn trail_roles(plan: MatchPlan, v: Vertex) -> TrailRoles fails { Error } {
+    let r = TrailRoles {
+        left: v.kind == plan.root.kind,
+        hub: v.kind == plan.segments[0].end_kind,
+        right: v.kind == plan.segments[1].end_kind,
+    }
+    for p in plan.root.predicates {
+        if r.left { r.left = satisfies(sql_field(v, p.field)?, p) }
+    }
+    for filter in plan.filters {
+        let f = filter.field
+        if f.owner == .Length {
+            if !satisfies(.UInt(2), filter.predicate) { r.right = false }
+        } else if f.owner == .End {
+            if f.segment == 0 && r.hub {
+                r.hub = satisfies(sql_field(v, f.key)?, filter.predicate)
+            } else if f.segment == 1 && r.right {
+                r.right = satisfies(sql_field(v, f.key)?, filter.predicate)
+            }
+        }
+    }
+    r
+}
+
+// Hubs identify the endpoints of the stored edge that serve as the middle
+// vertex on each arm. An ineligible arm never contributes to its bucket.
+@derive(Copy)
+priv struct TrailLink {
+    src: u64,
+    dst: u64,
+    first: bool,
+    left: bool,
+    right: bool,
+}
+
+priv fn trail_link(plan: MatchPlan, e: Edge, present: bool) -> TrailLink fails { Error } {
+    let first = e.label == plan.segments[0].label
+    let link = TrailLink { src: e.src, dst: e.dst, first,
+        left: present && first, right: present && e.label == plan.segments[1].label }
+    for filter in plan.filters {
+        let f = filter.field
+        if f.owner != .Link { continue }
+        if !(if f.segment == 0 { link.left } else { link.right }) { continue }
+        let dummy = Vertex { id: 0, kind: "" }
+        if !satisfies(match_value(f, dummy, dummy, e, 2)?, filter.predicate) {
+            if f.segment == 0 { link.left = false } else { link.right = false }
+        }
+    }
+    link
+}
+
+@derive(Copy)
+priv struct TrailBucket { left: u64 = 0, right: u64 = 0, shared: u64 = 0 }
+
+priv fn TrailBucket.any(b: TrailBucket) -> bool { b.left != 0 || b.right != 0 }
+
+priv fn trail_product(b: TrailBucket) -> u64 fails { Error } {
+    if b.left == 0 { return 0 }
+    // L*R-shared. Subtract the forbidden diagonal before the last addition
+    // so even a representable answer near MAX never overflows in transit.
+    let rest = (b.left - 1).checked_mul(b.right) catch { _ => fail Error.TooLarge }
+    rest.checked_add(b.right - b.shared) catch { _ => fail Error.TooLarge }
+}
+
+priv fn adjust_trail(mut buckets: Map<u64, TrailBucket>, prior: Map<u64, TrailBucket>,
+    id: u64, left: bool, right: bool, add: bool) {
+    let b = buckets.lookup(id) ?? (prior.lookup(id) ?? TrailBucket {})
+    if add {
+        if left { b.left += 1 }
+        if right { b.right += 1 }
+        if left && right { b.shared += 1 }
+    } else {
+        if left { b.left -= 1 }
+        if right { b.right -= 1 }
+        if left && right { b.shared -= 1 }
+    }
+    buckets.insert(id, b)
+}
+
+priv fn fold_trail(mut buckets: Map<u64, TrailBucket>, prior: Map<u64, TrailBucket>,
+    plan: MatchPlan, e: TrailLink, src: TrailRoles, dst: TrailRoles, add: bool) {
+    let a = plan.segments[0].direction == .Out
+    let b = plan.segments[1].direction == .In
+    let left_hub = if a { e.dst } else { e.src }
+    let right_hub = if b { e.dst } else { e.src }
+    let left = e.left && (if a { src.left } else { dst.left })
+    let right = e.right && (if b { src.right } else { dst.right })
+    // Only the very same stored link in the very same bucket can be reused.
+    // This includes self-loops even for two consecutive forward traversals.
+    if left && right && left_hub == right_hub {
+        adjust_trail(mut buckets, prior, left_hub, true, true, add)
+    } else {
+        if left { adjust_trail(mut buckets, prior, left_hub, true, false, add) }
+        if right { adjust_trail(mut buckets, prior, right_hub, false, true, add) }
+    }
+}
+
+@derive(Copy)
+priv struct TrailUsage { rows: u64 = 0, bytes: u64 = 0 }
+
+priv fn TrailUsage.charge(mut state: TrailUsage, bytes: u64, budget: QueryBudget) fails { Error } {
+    if state.rows == budget.max_buffered_rows || bytes > budget.max_bytes - state.bytes {
+        fail Error.TooLarge
+    }
+    state.rows += 1
+    state.bytes += bytes
+}
+
+priv struct TrailState {
+    roles: Map<u64, TrailRoles> = Map.new(),
+    buckets: Map<u64, TrailBucket> = Map.new(),
+    usage: TrailUsage = TrailUsage {},
+    total: u64 = 0,
+}
+
+// The scalar plan needs no adjacency materialization. A watch additionally
+// keeps incident links, even for endpoints which currently fail a predicate.
+priv fn seed_trails(db: Database, plan: MatchPlan, budget: QueryBudget, mut stats: QueryStats,
+    cancel: (QueryStats) -> bool, keep: (TrailLink) -> bool)
+    -> TrailState needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    if budget.max_buffered_rows == 0 || budget.max_bytes < 32 { fail Error.TooLarge }
+    let state = TrailState {}
+    let empty: Map<u64, TrailBucket> = Map.new()
+    let fault: Option<Error> = .None
+    let stopped = false
+    for part in 0..3 {
+        if part == 2 && plan.segments[1].label == plan.segments[0].label { break }
+        let prefix = std.bytes.Bytes.new()
+        if part == 0 { prefix.push_str("V") }
+        else { prefix = relation(plan.segments[part-1].label,.Out)? }
+        let _ = db.raw.scan_prefix_each_while(prefix, { key, data =>
+            let result = try {
+                if stats.examined == budget.max_examined { fail Error.TooLarge }
+                stats.examined += 1
+                stopped = cancel(stats)
+                if !stopped && part == 0 {
+                    if key.len() != 9 { fail Error.Corrupt }
+                    let v = decode_vertex(data, std.bytes.load_u64_be(key, 1))?
+                    let r = trail_roles(plan, v)?
+                    if r.any() {
+                        state.usage.charge(16, budget)?
+                        state.roles.insert(v.id, r)
+                    }
+                } else if !stopped {
+                    let e = trail_link(plan, decode_edge(key, data)?, true)?
+                    if e.left || e.right {
+                        if keep(e) { state.usage.charge(96, budget)? }
+                        let src = state.roles.lookup(e.src) ?? TrailRoles {}
+                        let dst = state.roles.lookup(e.dst) ?? TrailRoles {}
+                        let n = state.buckets.len()
+                        fold_trail(mut state.buckets, empty, plan, e, src, dst, true)
+                        for _ in n..state.buckets.len() { state.usage.charge(32, budget)? }
+                    }
+                }
+            }
+            if result is .Err(e) { fault = .Some(e) }
+            fault.is_none() && !stopped
+        })?
+        if fault is .Some(e) { fail e }
+        if stopped { fail QueryCancelled { stats } }
+    }
+    for id in state.buckets.keys_view() {
+        relation_poll(stats,cancel)?
+        if state.roles.lookup(id) is .Some(r) && r.hub {
+            let .Some(bucket) = state.buckets.lookup(id) else { fail Error.Corrupt }
+            stats.matched = stats.matched.checked_add(trail_product(bucket)?) catch { _ => fail Error.TooLarge }
+        }
+    }
+    relation_poll(stats,cancel)?
+    state.total = stats.matched
+    state
+}
