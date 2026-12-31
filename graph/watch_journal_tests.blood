@@ -20,11 +20,12 @@ test "watch journal shares decoding across plans without sharing cursors or bypa
         assert slow.row(1) == .Some([.UInt(70)]) && db.watch_log.hits == WATCH_SLOTS
         assert db.changes(start,69)?.len() == 69 && db.watch_log.hits == WATCH_SLOTS
         db.retain_from(69)?
+        assert db.watch_log.slots.is_empty() && db.watch_log.bytes == 0
         let stale: Option<Vec<RowDifference>> = try db.poll_rows(mut lag,69)
         assert stale.is_none() && lag.revision() == start
         db.commit(Batch { vertices: [product(1,"b",10,true)] })?
         assert db.poll_rows(mut slow,1)?.len() == 1 && db.poll(mut fast,1)?.len() == 2
-        assert db.watch_log.hits == WATCH_SLOTS + 1
+        assert db.watch_log.hits == 1
     }
 }
 

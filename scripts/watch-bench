@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import platform
+import re
 from statistics import median
 import subprocess as sp
 import sys
@@ -91,7 +92,8 @@ def report(path):
     header, *rows = [json.loads(s) for s in path.read_text().splitlines()]
     if (header["base"] != BASE or header["sources"] != {k: digest(v) for k, v in SOURCES.items()}
             or header["lock"] != digest(Path("package.lock").read_bytes())
-            or "0.0.28" not in header["compiler"]):
+            or not re.fullmatch("[0-9a-f]{40}", header["head"]) or header["head"] == BASE
+            or not header["compiler"].startswith("blood 0.0.28")):
         raise ValueError("wrong fixture, base, lock or toolchain")
     print(header)
     data = {}
@@ -127,9 +129,15 @@ def report(path):
             pairs = list(zip(series(case, "base"), series(case)))
             gate(case+" write head/base", [b["write_ns"]/a["write_ns"] for a, b in pairs],
                  1.02 if case == "idle" else 1.10, True)
+        pairs = list(zip(series("active", "base"), series("active")))
+        for engine in ("base", "head"):
+            print(n, engine, "active lag ns", median(r["lag_ns"] for r in series("active", engine)),
+                  "peak KiB", median(r["rss_kib"] for r in series("active", engine)))
         for field in ("matching", "unrelated"):
             for slot, followers in enumerate((1, 8, 32)):
                 ratios = [fan(a, field, slot)/fan(b, field, slot) for a, b in pairs]
+                print(n, field, followers, "cold ns", [median(fan(r, field, slot) for r in series("active", e))
+                                                     for e in ("base", "head")])
                 gate(f"{field} {followers} base/head", ratios, (1/1.10, 0, 3)[slot])
         for kind in ("sparse", "hot"):
             gate(kind+" fresh/poll", [r[kind+"_fresh_ns"]/r[kind+"_ns"] for r in series("join")],

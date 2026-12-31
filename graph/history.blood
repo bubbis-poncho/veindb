@@ -342,6 +342,8 @@ pub fn Database.retain_from(mut db: Database, revision: u64) needs { std.sys.Fs 
     point.push_u64_be(revision)
     batch.put(b"F", point)
     db.raw.write_batch(batch)?
+    // Release cached payloads from the discarded prefix and rewritten floor.
+    db.watch_log = WatchJournal {}
 }
 
 priv fn stage_checkpoint(mut db: Database, revision: u64, mut batch: kv.WriteBatch)
