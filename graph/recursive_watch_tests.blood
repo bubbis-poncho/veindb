@@ -1,0 +1,261 @@
+namespace vein
+
+// Test-only experiment. One fixed-size relation, one root, membership only.
+// The fixture starts with a newly created empty database at revision one.
+@derive(std.Eq)
+priv struct ReachTrial {
+    owner: u64,
+    revision: u64 = 1,
+    root: u64 = 0,
+    live: u64 = 0,
+    reached: u64 = 0,
+    arcs: Vec<u64> = Vec.filled<u64>(64, 0),
+}
+
+@derive(Copy)
+priv struct ReachWork {
+    left: u64,
+    edits: u64 = 0,
+    cascade_rows: u64 = 0,
+    expanded: u64 = 0,
+    rederived: bool = false,
+    added: u64 = 0,
+    removed: u64 = 0,
+}
+
+priv fn ReachWork.spend(mut work: ReachWork, n: u64) fails { Error } {
+    if work.left < n { fail .TooLarge }
+    work.left -= n
+}
+
+priv fn reach_bit(id: u64) -> u64 fails { Error } {
+    if id >= 64 { fail .TooLarge }
+    1 << id
+}
+
+// Stage adjacency before expanding the frontier. In an insertion batch an
+// edge can precede the edge that first makes its source reachable.
+priv fn reach_edits(mut state: ReachTrial, event: Change, mut work: ReachWork) -> u64 fails { Error } {
+    let deleted = event.deleted_ids()
+    work.edits = deleted.len() + event.batch.vertices.len() + event.batch.edges.len() + event.batch.unlinks.len()
+    work.spend(work.edits)?
+    for id in deleted {
+        let bit = reach_bit(id)?
+        if (state.reached & bit) != 0 { work.rederived = true }
+        state.live = state.live & ~bit
+        // A cascade can leave incident edges implicit in the journal.
+        work.spend(64)?
+        work.cascade_rows += 64
+        state.arcs[id] = 0
+        for row in mut state.arcs { row = row & ~bit }
+    }
+    for v in event.batch.vertices { state.live = state.live | reach_bit(v.id)? }
+    for edge in event.batch.unlinks {
+        if edge.label != "Imports" { continue }
+        let src = reach_bit(edge.src)?
+        let dst = reach_bit(edge.dst)?
+        if (state.reached & src) != 0 && (state.arcs[edge.src] & dst) != 0 {
+            work.rederived = true
+        }
+        state.arcs[edge.src] = state.arcs[edge.src] & ~dst
+    }
+    let seeds: u64 = 0
+    for edge in event.batch.edges {
+        if edge.label != "Imports" { continue }
+        let src = reach_bit(edge.src)?
+        let dst = reach_bit(edge.dst)?
+        state.arcs[edge.src] = state.arcs[edge.src] | dst
+        if (state.reached & src) != 0 { seeds = seeds | dst }
+    }
+    state.revision = event.revision
+    seeds
+}
+
+// Advance one whole commit, or just change the selected root. Stage the
+// fixed 64 words so a failed poll leaves the published state untouched.
+priv fn reach_step(mut db: Database, mut prior: ReachTrial, root: u64, budget: u64)
+    -> ReachWork needs { std.sys.Fs } fails { Error, kv.Error } {
+    if prior.owner != db.projection_owner() { fail .Conflict }
+    let root_bit = reach_bit(root)?
+    let work = ReachWork { left: budget, rederived: root != prior.root }
+    let next = prior.clone()
+    next.root = root
+    let seeds: u64 = 0
+    for event in db.changes(prior.revision, 1)? {
+        seeds = reach_edits(mut next, event, mut work)?
+    }
+    if work.rederived {
+        next.reached = 0
+        seeds = 0
+    }
+    let pending = (seeds | (root_bit & next.live)) & ~next.reached
+    while pending != 0 {
+        work.spend(1)?
+        work.expanded += 1
+        let id = pending.trailing_zeros()
+        pending = pending & (pending - 1)
+        next.reached = next.reached | (1 << id)
+        pending = pending | (next.arcs[id] & ~next.reached)
+    }
+    work.added = next.reached & ~prior.reached
+    work.removed = prior.reached & ~next.reached
+    prior = move next
+    work
+}
+
+// The reference walk reads the live store, independent of the trial's
+// journal replay and bitsets. An absent root defines an empty result.
+priv fn reach_reference(mut db: Database, state: ReachTrial) -> u64
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    assert db.revision()? == state.revision
+    let fresh = if db.vertex(state.root)?.is_some() {
+        db.walk([state.root], "Imports", .Out, 64, 64)?
+    } else { Walk {} }
+    assert !fresh.truncated
+    let expected: u64 = 0
+    for row in fresh.rows { expected = expected | reach_bit(row.id)? }
+    assert expected == state.reached && expected.popcount() == fresh.rows.len()
+    fresh.rows.len()
+}
+
+test "reachability expands new vertices and rederives a disconnected cycle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("reach-cycle")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let state = ReachTrial { owner: db.projection_owner() }
+        let batch = Batch { edges: [imports(32,33), imports(33,34), imports(34,32), imports(34,35)] }
+        for i in 0..64 { batch.vertices.push(Vertex { id: i, kind: "File" }) }
+        for i in 0..31 { batch.edges.push(imports(i, i + 1)) }
+        db.commit(batch)?
+        let seed = reach_step(mut db, mut state, 0, 256)?
+        assert seed.edits == 99 && seed.expanded == 32 && reach_reference(mut db, state)? == 32
+
+        db.commit(Batch { edges: [imports(31,32)] })?
+        let extend = reach_step(mut db, mut state, 0, 5)?
+        assert !extend.rederived && extend.expanded == 4 && extend.added.popcount() == 4
+        assert reach_reference(mut db, state)? == 36
+        db.commit(Batch { edges: [imports(0,34)] })?
+        let redundant = reach_step(mut db, mut state, 0, 1)?
+        assert redundant.expanded == 0 && redundant.added == 0 && reach_reference(mut db, state)? == 36
+
+        db.commit(Batch { unlinks: [imports(31,32)] })?
+        let alternate = reach_step(mut db, mut state, 0, 37)?
+        assert alternate.rederived && alternate.expanded == 36 && alternate.removed == 0
+        assert reach_reference(mut db, state)? == 36
+        let old = state.reached
+        db.commit(Batch { unlinks: [imports(0,34)] })?
+        let cut = reach_step(mut db, mut state, 0, 33)?
+        assert cut.rederived && cut.expanded == 32 && cut.removed.popcount() == 4
+        assert reach_reference(mut db, state)? == 32
+        // Counterexample to deletion by local support counts. Every old
+        // member still has a predecessor in the old set, or is the root.
+        let supported = reach_bit(0)?
+        for id in 0..64 {
+            if (old & reach_bit(id)?) != 0 { supported = supported | state.arcs[id] }
+        }
+        assert (old & ~supported) == 0 && old != state.reached
+
+        let changed = reach_step(mut db, mut state, 33, 4)?
+        assert changed.edits == 0 && changed.rederived && changed.expanded == 4
+        assert changed.added.popcount() == 4 && changed.removed.popcount() == 32
+        assert reach_reference(mut db, state)? == 4
+        db.remove(33, .Cascade)?
+        let gone = reach_step(mut db, mut state, 33, 65)?
+        assert gone.cascade_rows == 64 && gone.removed.popcount() == 4
+        assert reach_reference(mut db, state)? == 0
+        db.commit(Batch { vertices: [Vertex { id: 33, kind: "File" }], edges: [imports(33,63)] })?
+        let reused = reach_step(mut db, mut state, 33, 4)?
+        assert reused.expanded == 2 && reach_reference(mut db, state)? == 2
+    }
+}
+
+test "reachability refuses partial work, foreign handles, lost history and out of domain IDs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("reach-bound")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        let state = ReachTrial { owner: db.projection_owner() }
+        let empty = state.clone()
+        db.commit(Batch { vertices: [named(0,"a"), named(1,"b"), named(2,"c")],
+            edges: [imports(1,2), imports(0,1), imports(2,2)] })?
+        let low = try { let _ = reach_step(mut db, mut state, 0, 8)?; false }
+            catch { Error.TooLarge => true, e => fail e }
+        assert low && state == empty
+        let foreign = try { let _ = reach_step(mut other, mut state, 0, 9)?; false }
+            catch { Error.Conflict => true, e => fail e }
+        assert foreign && state == empty
+        let retried = reach_step(mut db, mut state, 0, 9)?
+        assert retried.left == 0 && retried.expanded == 3 && reach_reference(mut db, state)? == 3
+        let prior = state.clone()
+        let root = try { let _ = reach_step(mut db, mut state, 64, 9)?; false }
+            catch { Error.TooLarge => true, e => fail e }
+        assert root && state == prior
+        db.remove(1, .Cascade)?
+        let short = try { let _ = reach_step(mut db, mut state, 0, 64)?; false }
+            catch { Error.TooLarge => true, e => fail e }
+        assert short && state == prior
+        let removed = reach_step(mut db, mut state, 0, 66)?
+        assert removed.removed.popcount() == 2 && reach_reference(mut db, state)? == 1
+        let current = state.clone()
+        db.commit(Batch { vertices: [named(64,"large")] })?
+        let large = try { let _ = reach_step(mut db, mut state, 0, 1000)?; false }
+            catch { Error.TooLarge => true, e => fail e }
+        assert large && state == current
+        db.retain_from(db.revision()?)?
+        let gap = try { let _ = reach_step(mut db, mut state, 0, 1000)?; false }
+            catch { Error.Conflict => true, e => fail e }
+        assert gap && state == current
+    }
+}
+
+test "64 mixed rewires and root switches match independent walks at every revision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("reach-mixed")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let state = ReachTrial { owner: db.projection_owner() }
+        let ring = Batch {}
+        for id in 0..16 {
+            ring.vertices.push(Vertex { id, kind: "File" })
+            ring.edges.push(imports(id, (id + 1) % 16))
+        }
+        db.commit(ring)?
+        let _ = reach_step(mut db, mut state, 0, 48)?
+        assert reach_reference(mut db, state)? == 16
+        let expanded: u64 = 0
+        let visits: u64 = 0
+        let restarts: u64 = 0
+        let additions: u64 = 0
+        let removals: u64 = 0
+        for step in 0..64 {
+            let src = (step * 7) % 16
+            let a = (src + 1) % 16
+            let b = (src + 5) % 16
+            let forward = (step / 16) % 2 == 0
+            let old = if forward { a } else { b }
+            let next = if forward { b } else { a }
+            db.commit(Batch {
+                edges: [imports(src,next), Edge { src, dst: old, label: "Other" }],
+                unlinks: [imports(src,old)],
+            })?
+            let before = state.reached
+            let work = reach_step(mut db, mut state, (step / 5) % 16, 19)?
+            let count = reach_reference(mut db, state)?
+            assert work.edits == 3 && work.expanded <= count
+            assert work.added == (state.reached & ~before) && work.removed == (before & ~state.reached)
+            if work.rederived { restarts += 1 }
+            expanded += work.expanded
+            visits += count
+            additions += work.added.popcount()
+            removals += work.removed.popcount()
+        }
+        assert expanded == 366 && visits == 497 && restarts == 41
+        assert additions == 108 && removals == 108
+    }
+}
