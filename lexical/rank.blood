@@ -22,7 +22,7 @@ priv struct Collector {
 }
 
 priv fn consider(index: Index, row: IndexedDoc, plan: RankPlan, query: Query,
-    mut result: Collector) fails { Error } {
+    mut result: Collector, accept: (u64) -> bool) fails { Error } {
     charge(mut result.candidates, 1)?
     for term in plan.negative {
         for part in row.values { if part.terms.contains(term) { return } }
@@ -59,6 +59,7 @@ priv fn consider(index: Index, row: IndexedDoc, plan: RankPlan, query: Query,
         } else { false }
         if !matched { return }
     }
+    if !accept(row.id) { return }
     if result.heap.len() == query.limit { let _ = result.heap.replace_top(hit) }
     else {
         charge(mut result.left, 96)?
@@ -66,7 +67,7 @@ priv fn consider(index: Index, row: IndexedDoc, plan: RankPlan, query: Query,
     }
 }
 
-priv fn collect(index: Index, query: Query, plan: RankPlan, mut result: Collector) fails { Error } {
+priv fn collect(index: Index, query: Query, plan: RankPlan, mut result: Collector, accept: (u64) -> bool) fails { Error } {
     if plan.visits == 0 { return }
     let allowed: Set<u64> = Set.new()
     if query.ids is .Some(ids) {
@@ -77,7 +78,7 @@ priv fn collect(index: Index, query: Query, plan: RankPlan, mut result: Collecto
         if allowed.len() <= plan.visits {
             if allowed.len() > query.max_postings { fail .TooLarge }
             for id in allowed.items_view() {
-                if index.docs.get_view(id) is .Some(row) { consider(index, row, plan, query, mut result)? }
+                if index.docs.get_view(id) is .Some(row) { consider(index, row, plan, query, mut result, accept)? }
             }
             return
         }
@@ -98,7 +99,7 @@ priv fn collect(index: Index, query: Query, plan: RankPlan, mut result: Collecto
                     charge(mut result.left, 32)?
                 }
                 let .Some(row) = index.docs.get_view(id) else { fail .Invalid }
-                consider(index, row, plan, query, mut result)?
+                consider(index, row, plan, query, mut result, accept)?
             }
         }
     }
@@ -123,9 +124,15 @@ priv fn add_snippets(index: Index, terms: Vec<str>, max_bytes: u64, mut hit: Hit
 /// Exact per-field BM25. Bare terms use Any or All across fields, exclusions
 /// apply to the entire document and each phrase must fit within one field.
 pub fn Index.search(index: Index, query: Query) -> Vec<Hit> fails { Error } {
+    index.search_where(query, { _ => true })?
+}
+
+/// The predicate may be skipped for nonmatches and noncompetitive hits.
+/// Its answer must be stable for the duration of a search.
+pub fn Index.search_where(index: Index, query: Query, accept: (u64) -> bool) -> Vec<Hit> fails { Error } {
     let result = Collector { candidates: query.max_candidates, left: query.max_bytes }
     let plan = rank_plan(index, query, mut result.left)?
-    collect(index, query, plan, mut result)?
+    collect(index, query, plan, mut result, accept)?
     let out: Vec<Hit> = []
     let left = result.left
     for winner in result.heap.into_sorted_vec() {

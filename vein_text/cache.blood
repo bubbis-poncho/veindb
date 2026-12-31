@@ -137,48 +137,46 @@ priv fn accepts(row: vein.Vertex, filters: Vec<Equals>) -> bool fails { vein.Err
     true
 }
 
-priv fn eligible(mut db: vein.Database, request: Request) -> Vec<u64>
-    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
-    let ids: Vec<u64> = []
-    let cap = request.query.max_bytes / 8
-    if request.query.ids is .Some(source) {
-        if source.len() > request.config.max_examined { fail vein.Error.TooLarge }
-        for id in source {
-            if db.vertex(id)? is .Some(row) && row.kind == request.config.kind && accepts(row, request.filters)? {
-                if ids.len() >= cap { fail vein.Error.TooLarge }
-                ids.push(id)
-            }
-        }
-    } else {
-        let fault: Option<vein.Error> = .None
-        db.visit_vertices(request.config.max_examined, { row =>
-            if row.kind == request.config.kind {
-                match try accepts(row, request.filters) {
-                    .Err(e) => { fault = .Some(e) }
-                    .Ok(ok) => {
-                        if ok {
-                            if ids.len() >= cap { fault = .Some(.TooLarge) }
-                            else { ids.push(row.id) }
-                        }
-                    }
-                }
-            }
-            fault.is_none()
-        })?
-        if fault is .Some(e) { fail e }
-    }
-    ids
-}
-
 pub fn search(mut db: vein.Database, mut cache: Cache, request: Request) -> Vec<lexical.Hit>
     needs { std.sys.Fs } fails { vein.Error, kv.Error } {
     ready(mut db, mut cache, request.config)?
     if request.filters.is_empty() {
         return cache.indexes[0].search(request.query) catch { e => fail translate(e) }
     }
-    let q = request.query.clone()
-    let ids = eligible(mut db, request)?
-    q.max_bytes -= ids.len() * 8
-    q.ids = .Some(move ids)
-    cache.indexes[0].search(q) catch { e => fail translate(e) }
+    let fault: Option<vein.Error> = .None
+    let storage: Option<kv.Error> = .None
+    let left = request.config.max_examined
+    let results = try cache.indexes[0].search_where(request.query, { id =>
+        let pass = false
+        if fault.is_none() && storage.is_none() {
+            if left == 0 { fault = .Some(.TooLarge) }
+            else {
+                left -= 1
+                try {
+                    let .Some(row) = db.vertex(id)? else { fail vein.Error.Corrupt }
+                    pass = accepts(row, request.filters)?
+                } catch {
+                    kv.Error.NotFound => { storage = .Some(.NotFound) }
+                    kv.Error.Locked => { storage = .Some(.Locked) }
+                    kv.Error.Corrupt => { storage = .Some(.Corrupt) }
+                    kv.Error.CommitUnknown => { storage = .Some(.CommitUnknown) }
+                    kv.Error.Poisoned => { storage = .Some(.Poisoned) }
+                    kv.Error.Exhausted => { storage = .Some(.Exhausted) }
+                    kv.Error.Io => { storage = .Some(.Io) }
+                    kv.Error.KeyOutOfOrder => { storage = .Some(.KeyOutOfOrder) }
+                    kv.Error.KeyTooLarge => { storage = .Some(.KeyTooLarge) }
+                    kv.Error.InvalidOption => { storage = .Some(.InvalidOption) }
+                    kv.Error.Usage => { storage = .Some(.Usage) }
+                    e => { fault = .Some(e) }
+                }
+            }
+        }
+        pass
+    })
+    if storage is .Some(e) { fail e }
+    if fault is .Some(e) { fail e }
+    match results {
+        .Ok(hits) => hits
+        .Err(e) => fail translate(e)
+    }
 }
