@@ -20,7 +20,7 @@ pub struct CycleBudget {
     pub max_spill_bytes: u64 = 1073741824,
 }
 
-@derive(Copy, std.Eq, std.Show)
+@derive(std.Eq, std.Show)
 pub struct CycleStats {
     pub plan: CyclePlan,
     pub examined: u64 = 0,
@@ -139,8 +139,8 @@ priv fn cycle_score(left: Map<u64, Vec<u64>>, right: Map<u64, Vec<u64>>,
         cycle_tick(mut w, cancel)?
         if right.get_view(id) is .Some(r) {
             let l = left.get_view(id) ?? fail Error.Corrupt
-            let n = l.len().checked_mul(r.len()) catch { _ => return std.u64.MAX }
-            total = total.checked_add(n) catch { _ => return std.u64.MAX }
+            if l.len() != 0 && r.len() > (std.u64.MAX-total)/l.len() { return std.u64.MAX }
+            total += l.len() * r.len()
         }
     }
     total
@@ -152,7 +152,7 @@ priv fn cycle_choose(ab: CycleArm, cb: CycleArm, cd: CycleArm, ad: CycleArm,
     let d = cycle_score(ad.reverse, cd.reverse, mut w, cancel)?
     let u = cycle_score(ab.forward, ad.forward, mut w, cancel)?
     let v = cycle_score(cb.forward, cd.forward, mut w, cancel)?
-    let group = u.checked_add(v) catch { _ => std.u64.MAX }
+    let group = u + std.num.min(std.u64.MAX-u, v)
     w.stats.score_b = b
     w.stats.score_d = d
     w.stats.score_group = group
@@ -207,14 +207,14 @@ pub fn Database.cycle_each(db: Database, q: CycleQuery, budget: CycleBudget,
     cycle_poll(w.stats, cancel)?
     let pairs = cycle_results(db.raw, q, mut w, cancel)?
     let ordered = cycle_sorted(move pairs, mut w, cancel)?
-    cycle_poll(w.stats, cancel)?
+    if ordered.is_empty() { cycle_poll(w.stats, cancel)? }
     for p in ordered {
+        cycle_poll(w.stats, cancel)?
         w.stats.returned += 1
         if !each(p.x, p.y) {
             w.stats.stopped = true
             break
         }
-        if w.stats.returned % 64 == 0 { cycle_poll(w.stats, cancel)? }
     }
     w.stats
 }

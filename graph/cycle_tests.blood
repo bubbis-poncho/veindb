@@ -98,3 +98,110 @@ test "disk cycles stream more results than fit in RAM and clean up exclusive scr
         assert exists && std.sys.Fs.exists(path)?
     }
 }
+
+// Literal evaluation of a two-vertex database, allowing the same named
+// relationship to occupy multiple positions. No projection or index.
+priv fn cycle_present(mask: u64, src: u64, dst: u64) -> bool {
+    mask / (1u64 << (src*2 + dst)) % 2 == 1
+}
+
+priv fn cycle_literal(mask: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for a in 0..2 {
+        for c in 0..2 {
+            let yes = false
+            for b in 0..2 {
+                for d in 0..2 {
+                    if cycle_present(mask, a, b) && cycle_present(mask, c, b) &&
+                        cycle_present(mask, a, d) && cycle_present(mask, c, d) { yes = true }
+                }
+            }
+            if yes { ids.push(a); ids.push(c) }
+        }
+    }
+    ids
+}
+
+test "all two-vertex relations agree with literal four-variable enumeration across revisions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cycle-literal")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [Vertex { id: 0, kind: "P" }, Vertex { id: 1, kind: "P" }] })?
+        let plans: Vec<CyclePlan> = [.Auto, .Expand, .Intersect, .Group, .ProbeB, .ProbeD]
+        for mask in 0..16 {
+            if mask > 0 {
+                let edit = Batch {}
+                for src in 0..2 {
+                    for dst in 0..2 {
+                        let edge = Edge { src, dst, label: "L" }
+                        if cycle_present(mask, src, dst) { edit.edges.push(edge) }
+                        else if cycle_present(mask-1, src, dst) { edit.unlinks.push(edge) }
+                    }
+                }
+                db.commit(edit)?
+            }
+            let expected = cycle_literal(mask)
+            for plan in plans {
+                let q = CycleQuery { ab: "L", cb: "L", cd: "L", ad: "L", plan }
+                let actual: Vec<u64> = []
+                let r = db.cycle_each(q, CycleBudget {}, { _ => false }, { a, c =>
+                    actual.push(a)
+                    actual.push(c)
+                    true
+                })?
+                assert actual == expected && r.returned*2 == expected.len()
+            }
+        }
+    }
+}
+
+test "cycle selection tolerates skew, missed probes, cancellation and repeated IDs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cycle-skew")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        // 130 sources and targets share two common corners. Other labels
+        // supply no constraints. A,C output has 16,900 ordered pairs.
+        let batch = Batch { vertices: [Vertex { id: 0, kind: "B" }, Vertex { id: 1, kind: "D" }] }
+        for i in 0..130 {
+            let id = (i+1)*4294967311
+            batch.vertices.push(Vertex { id, kind: "A" })
+            for label in ["R","S"] { batch.edges.push(Edge { src: id, dst: 0, label: label.clone() }) }
+            for label in ["T","U"] { batch.edges.push(Edge { src: id, dst: 1, label: label.clone() }) }
+        }
+        db.commit(batch)?
+        let q = cycle_query(.Auto)
+        let budget = CycleBudget {}
+        let n: u64 = 0
+        let valid = true
+        let r = db.cycle_each(q, budget, { _ => false }, { a, c =>
+            if a != (n/130+1)*4294967311 || c != (n%130+1)*4294967311 { valid = false }
+            n += 1
+            true
+        })?
+        assert valid && n == 16900 && r.plan == .Group && r.returned == 16900
+        assert r.score_group == 260 && r.score_b == 16900 && r.score_d == 16900
+        let early = db.cycle_each(q, budget, { _ => false }, { _, _ => false })?
+        assert early.stopped && early.returned == 1 && early.distinct_pairs == n
+        for phase in 0..4 {
+            let delivered: u64 = 0
+            let cancelled = try {
+                let _ = db.cycle_each(q, budget, { s =>
+                    if phase == 0 { s.examined == 64 }
+                    else if phase == 1 { s.examined >= 1024 }
+                    else if phase == 2 { s.matched > 0 }
+                    else { s.returned == 3 }
+                }, { _, _ => delivered += 1; true })?
+                false
+            } catch { QueryCancelled { stats } => stats.returned == delivered, e => fail e }
+            assert cancelled
+            if phase == 3 { assert delivered == 3 } else { assert delivered == 0 }
+        }
+        let absent = CycleQuery { ab: "R", cb: "S", cd: "T", ad: "missing" }
+        let empty = db.cycle_each(absent, budget, { _ => false }, { _, _ => false })?
+        assert empty.plan == .ProbeD && empty.distinct_pairs == 0 && !empty.stopped
+    }
+}
