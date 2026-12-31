@@ -310,7 +310,7 @@ priv fn project_until(plan: RelationalPlan, data: Relation, budget: QueryBudget,
 /// table has its own output budget, all scans share one examined-row limit.
 pub fn Database.select(mut db: Database, stmt: Select, budget: QueryBudget) -> QueryResult
     needs { std.sys.Fs } fails { Error, kv.Error } {
-    db.select_until(stmt,budget,{ _ => false }) catch {
+    db.run_select(stmt, budget, true, { _ => false }) catch {
         QueryCancelled { .. } => fail Error.Corrupt
         _ => ?
     }
@@ -318,6 +318,13 @@ pub fn Database.select(mut db: Database, stmt: Select, budget: QueryBudget) -> Q
 
 pub fn Database.select_until(mut db: Database, stmt: Select, budget: QueryBudget, cancel: (QueryStats) -> bool)
     -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    // Callbacks can stop at an exact logical pair number. Keep those
+    // per-match observations even when a shortcut would give the same total.
+    db.run_select(stmt, budget, false, cancel)?
+}
+
+priv fn Database.run_select(mut db: Database, stmt: Select, budget: QueryBudget, allow_count: bool,
+    cancel: (QueryStats) -> bool) -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     for pred in stmt.predicates { if pred.value is .Param { fail Error.InvalidRecord } }
     let plan = plan_relations(stmt)?
     let stats = QueryStats { plan: .Scan }
@@ -330,14 +337,18 @@ pub fn Database.select_until(mut db: Database, stmt: Select, budget: QueryBudget
     if stmt.membership is .Some(m) {
         subset = relation_source(mut db, m.source, budget, mut stats, false, cancel)?
     }
-    finish_select(stmt, move plan, left, right, move subset, budget, stats, cancel)?
+    finish_select(stmt, move plan, left, right, move subset, budget, stats, allow_count, cancel)?
 }
 
 // A historical scan must never probe the live indexes. Once the inputs have
 // been selected, both read paths use identical joins, grouping and ranking.
 priv fn finish_select(stmt: Select, move plan: RelationalPlan, left: Vec<Vec<SqlValue>>,
     right: Vec<Vec<SqlValue>>, move subset: Vec<Vec<SqlValue>>, budget: QueryBudget,
-    before: QueryStats, cancel: (QueryStats) -> bool) -> QueryResult fails { Error, QueryCancelled } {
+    before: QueryStats, allow_count: bool, cancel: (QueryStats) -> bool)
+    -> QueryResult fails { Error, QueryCancelled } {
+    if allow_count && scalar_join_count(stmt) {
+        return count_pairs(move plan, left, right, budget, before)?
+    }
     let stats = before
     let members: Set<str> = Set.new()
     for row in move subset {

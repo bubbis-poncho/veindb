@@ -1,0 +1,93 @@
+namespace vein
+
+priv fn count_join_stmt() -> Select fails { Error } {
+    Select.prepare("SELECT COUNT(*) AS n FROM A JOIN B ON B.k = A.k")?
+}
+
+priv fn count_join_vertex(id: u64, kind: str, k: str, active: bool = true) -> Vertex {
+    Vertex { id, kind: kind.clone(), props: "{\"k\":$k,\"active\":$active}" }
+}
+
+priv fn assert_count_too_large(mut db: Database, stmt: Select, budget: QueryBudget)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let _ = db.select(stmt, budget) catch {
+        Error.TooLarge => return
+        _ => ?
+    }
+    fail Error.Corrupt
+}
+
+test "scalar join counts logical pairs at current and historical revisions within input budgets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("count-join")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let stmt = count_join_stmt()?
+        let budget = QueryBudget { max_buffered_rows: 101, max_bytes: 101 * 64, max_examined: 404 }
+        assert db.select(stmt, budget)?.rows == [[.UInt(0)]]
+        assert_count_too_large(mut db, stmt, QueryBudget { max_bytes: 31 })?
+        assert_count_too_large(mut db, stmt, QueryBudget { max_buffered_rows: 0 })?
+        let batch = Batch {}
+        for i in 0..101 {
+            batch.vertices.push(count_join_vertex(i, "A", "1"))
+            batch.vertices.push(count_join_vertex(i+101, "B", "1"))
+        }
+        db.commit(batch)?
+        let rev = db.revision()?
+        let answer = db.select(stmt, budget)?
+        assert answer.columns == ["n"] && answer.rows == [[.UInt(10201)]]
+        assert answer.stats.matched == 10201 && answer.stats.returned == 1 && answer.stats.examined == 404
+        assert_count_too_large(mut db, stmt, QueryBudget { max_buffered_rows: 100 })?
+        assert_count_too_large(mut db, stmt, QueryBudget { max_examined: 403 })?
+        assert_count_too_large(mut db, stmt, QueryBudget { max_bytes: 101 * 64 - 1 })?
+        let seen: u64 = 0
+        let stopped: Option<QueryResult> = try db.select_until(stmt,budget,{ s =>
+            seen = s.matched
+            seen == 3
+        })
+        assert stopped.is_none() && seen == 3
+        let other = Select.prepare("SELECT COUNT(A.k) FROM A JOIN B ON A.k = B.k")?
+        assert_count_too_large(mut db, other, budget)?
+        db.remove(0, .Restrict)?
+        assert db.select(stmt, budget)?.rows == [[.UInt(10100)]]
+        let image = db.as_of(rev)?
+        assert image.select(stmt, budget)?.rows == answer.rows
+    }
+}
+
+test "two ten-thousand-row inputs give one hundred million matches with one key" {
+    let stmt = count_join_stmt()?
+    let rows: Vec<Vec<SqlValue>> = []
+    for i in 0..10000 { rows.push([.UInt(i),.Int(1)]) }
+    let result = count_pairs(plan_relations(stmt)?, rows, rows, QueryBudget {}, QueryStats { plan: .Scan })?
+    assert result.rows == [[.UInt(100000000)]]
+    assert result.stats.matched == 100000000
+}
+
+test "count joins preserve indexed probes on 64 distinct keys and scan on 65" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("count-index")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..65 {
+            batch.vertices.push(count_join_vertex(i, "A", "$i"))
+            batch.vertices.push(count_join_vertex(i+65, "B", "$i"))
+            batch.vertices.push(count_join_vertex(i+130, "B", "$i"))
+        }
+        db.commit(batch)?
+        db.migrate(Catalog { version: 1, indexes: [Index { name: "bk", kind: "B", fields: ["k"] }] })?
+        let stmt = Select.prepare("SELECT COUNT(*) FROM A JOIN B ON A.k=B.k WHERE A.id < ?")?
+        for n in [64u64,65] {
+            let bound = stmt.bind([.UInt(n)])?
+            let counted = db.select(bound, QueryBudget {})?
+            let materialized = db.select_until(bound, QueryBudget {}, { _ => false })?
+            assert counted.stats == materialized.stats && counted.rows == materialized.rows
+            assert counted.stats.matched == 2 * n
+            if n == 64 { assert counted.stats.examined == 195 + 128 }
+            else { assert counted.stats.examined == 195 * 2 }
+        }
+    }
+}
