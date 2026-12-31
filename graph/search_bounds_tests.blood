@@ -1,0 +1,179 @@
+namespace vein
+
+// Compare the authoritative per-ID fetch path, including every qualified
+// vector before final limit, against both the packed and flat scans.
+priv fn compare_bounds(mut db: Database, mut packed: SearchIndex, flat: SearchIndex, q: SearchQuery)
+    -> SearchWork needs { std.sys.Fs } fails { Error, kv.Error } {
+    let source = SearchWork {}
+    let oracle = SearchWork {}
+    let bounded = SearchWork {}
+    let expected = flat.search_analyze(q, mut source)?
+    let exact = db.search_with_policy(mut packed, q, SearchPolicy {}, mut oracle)?
+    let actual = db.search_with_policy(mut packed, q, SearchPolicy { mode: .BoundedExact }, mut bounded)?
+    if actual.len() != expected.len() || exact.len() != expected.len() ||
+       bounded.qualified != source.qualified || bounded.qualified != oracle.qualified ||
+       bounded.strategy != .BoundedExact || bounded.visited != 0 || bounded.audited ||
+       bounded.source_reads + bounded.pruned != oracle.source_reads ||
+       bounded.bounded + bounded.source_reads != bounded.cosines ||
+       oracle.cosines != oracle.source_reads || oracle.pruned != 0 ||
+       bounded.id_probes != oracle.id_probes || bounded.scanned_nodes != oracle.scanned_nodes {
+        fail Error.Corrupt
+    }
+    for i in 0..actual.len() {
+        if actual[i].id != expected[i].id || actual[i].id != exact[i].id ||
+           actual[i].score != expected[i].score || actual[i].cosine != exact[i].cosine ||
+           actual[i].score != actual[i].cosine || actual[i].lexical != 0.0 { fail Error.Corrupt }
+    }
+    bounded
+}
+
+test "packed bounds preserve ties and both threshold decisions even below kth" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-bound-ties")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Doc", props: r#"{"vec":[1,0]}"# },
+            Vertex { id: 2, kind: "Doc", props: r#"{"vec":[1,0.001]}"# },
+            Vertex { id: 3, kind: "Doc", props: r#"{"vec":[0,1]}"# },
+            Vertex { id: 4, kind: "Doc", props: r#"{"vec":[-1,0]}"# },
+            Vertex { id: 5, kind: "Doc", props: r#"{"vec":[1,0]}"# },
+            Vertex { id: 6, kind: "Doc", props: r#"{"text":"no vector"}"# },
+        ] })?
+        let flat = db.search_index(search_config(.Flat))?
+        let packed = db.search_index(search_config(.Packed))?
+        let q = SearchQuery { vector: [1.0,0.0], limit: 1, ids: .Some([2,5,1,1,6,9,3,4]) }
+        let all = compare_bounds(mut db, mut packed, flat, q)?
+        assert all.id_probes == 7 && all.qualified == 5 && all.pruned == 2 && all.source_reads == 3
+        q.min_cosine = 0.0
+        let inclusive = compare_bounds(mut db, mut packed, flat, q)?
+        assert inclusive.qualified == 4 && inclusive.source_reads == 4
+        q.strict_cosine = true
+        assert compare_bounds(mut db, mut packed, flat, q)?.qualified == 3
+        q.min_cosine = 1.0
+        let empty = compare_bounds(mut db, mut packed, flat, q)?
+        assert empty.qualified == 0 && empty.pruned == 5
+        q.strict_cosine = false
+        assert compare_bounds(mut db, mut packed, flat, q)?.qualified == 2
+        q.ids = .Some([])
+        assert compare_bounds(mut db, mut packed, flat, q)?.cosines == 0
+        q.ids = .None
+        q.min_cosine = -1.0
+        q.limit = 10
+        assert compare_bounds(mut db, mut packed, flat, q)?.source_reads == 5
+        q.limit = 1
+        for i in 0..packed.graph.nodes.len() { packed.graph.nodes[i].residual = -1.0 }
+        let missing = compare_bounds(mut db, mut packed, flat, q)?
+        assert missing.bounded == 0 && missing.source_reads == 5
+        let fallback = SearchWork {}
+        let hits = db.search_with_policy(mut flat, q, SearchPolicy { mode: .BoundedExact }, mut fallback)?
+        assert hits[0].id == 1 && fallback.strategy == .Exhaustive && fallback.source_reads == 0
+    }
+}
+
+test "bounded exact agrees with flat and packed exhaustive across scales and real score cutoffs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-bound-random")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for id in 0..96 {
+            let vec = std.json.encode(fixture_vector(id))
+            batch.vertices.push(Vertex { id, kind: "Sample", props: "{\"v\":$vec}" })
+        }
+        batch.vertices.push(Vertex { id: 96, kind: "Sample", props: r#"{"v":[1e300,1e-300,1,0,0,0,0,0]}"# })
+        batch.vertices.push(Vertex { id: 97, kind: "Sample", props: r#"{"v":[1e-300,-1e-300,0,0,0,0,0,0]}"# })
+        db.commit(batch)?
+        let opts = SearchOptions { kind: "Sample", vector_field: "v", dimensions: 8 }
+        let flat = db.search_index(opts)?
+        for hnsw in [false,true] {
+            opts.storage = if hnsw { .HnswPacked } else { .Packed }
+            let packed = db.search_index(opts)?
+            let avoided: u64 = 0
+            for seed in 128..144 {
+                let q = SearchQuery { vector: fixture_vector(seed), limit: 5 }
+                let cutoff = flat.search(q)?[4].score
+                avoided += compare_bounds(mut db, mut packed, flat, q)?.pruned
+                q.min_cosine = cutoff
+                let _ = compare_bounds(mut db, mut packed, flat, q)?
+                q.strict_cosine = true
+                let _ = compare_bounds(mut db, mut packed, flat, q)?
+                q.ids = .Some([2,8,90,90,40,0,96,97,777])
+                let _ = compare_bounds(mut db, mut packed, flat, q)?
+            }
+            assert avoided > 0
+            let bytes = packed.estimated_bytes()
+            let denied: Option<SearchIndex> = try db.search_index_bounded(opts, QueryBudget { max_bytes: bytes-1 })
+            assert denied.is_none()
+            assert db.search_index_bounded(opts, QueryBudget { max_bytes: bytes })?.estimated_bytes() == bytes
+        }
+    }
+}
+
+test "bounded exact repacks restored topology and follows replacements, retirement and rebuild" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-bound-reopen")?
+        defer tmp.close_quiet()
+        let path = tmp.join("source")?
+        let cache = SearchCache.new("rank", .HnswPacked, SearchCachePolicy { topology_dir: tmp.path().clone() })
+        let policy = SearchPolicy { mode: .BoundedExact }
+        let q = SearchQuery { vector: [1.0,0.0], limit: 1 }
+        let work = SearchWork {}
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            cache_seed(mut db)?
+            assert db.cached_search_with_policy(mut cache, q, policy, mut work)?[0].id == 2
+            assert work.bounded == 4 && work.pruned > 0 && cache.stats().topology_builds == 1
+        }
+        db.close()?
+        let fresh = Database.open(path)?
+        defer fresh.close_quiet()
+        let foreign: Option<Vec<SearchHit>> = try fresh.search_with_policy(mut cache.entries[0], q, policy, mut work)
+        assert foreign.is_none()
+        assert fresh.cached_search_with_policy(mut cache, q, policy, mut work)?[0].id == 2
+        assert work.bounded == 4 && work.pruned > 0 && cache.stats().topology_hits == 1
+        fresh.remove(2, .Restrict)?
+        fresh.commit(Batch { vertices: [
+            Vertex { id: 3, kind: "Doc", props: r#"{"vec":[1,0]}"# },
+            Vertex { id: 7, kind: "Doc", props: r#"{"vec":[1,0.001]}"# },
+        ] })?
+        let stale: Option<Vec<SearchHit>> = try fresh.search_with_policy(mut cache.entries[0], q, policy, mut work)
+        assert stale.is_none()
+        assert fresh.cached_search_with_policy(mut cache, q, policy, mut work)?[0].id == 3
+        assert work.bounded == 4 && work.scanned_nodes == 6 && cache.stats().refreshes == 1
+        let flat = fresh.search_index(search_config(.Flat))?
+        let _ = compare_bounds(mut fresh, mut cache.entries[0], flat, q)?
+        q.ids = .Some([1,2,3,4,7])
+        let _ = compare_bounds(mut fresh, mut cache.entries[0], flat, q)?
+        assert fresh.refresh_search(mut cache.entries[0])?.rebuilt_graph
+        assert compare_bounds(mut fresh, mut cache.entries[0], flat, q)?.bounded == 4
+    }
+}
+
+test "packed error bound includes cancellation at the dimension ceiling and falls back above it" {
+    let n = MAX_BOUNDED_DIMENSIONS
+    let x = Vec.filled<f64>(n, 1.0)
+    let q = Vec.filled<f64>(n, -1.0)
+    for i in 0..n {
+        if i % 2 == 0 { q[i] = 1.0 }
+        if i % 3 == 0 { x[i] = 0.001 }
+    }
+    let row = unit_vector(x)?
+    let unit = unit_vector(q)?
+    let node = VectorNode { slot: 0 }
+    pack_search_vector(mut node, row)
+    let guard = packed_guard(n)
+    let squares: f64 = 0.0
+    for v in unit { squares += v * v }
+    let radius = upper_norm(squares, guard) * node.residual + 4.0 * guard
+    let exact = exact_cosine(row, unit)
+    assert node.residual > 0.0 && radius < 2.0
+    assert (cosine(node, unit) - exact).abs() <= radius
+    x.push(1.0)
+    let large = VectorNode { slot: 0 }
+    pack_search_vector(mut large, unit_vector(x)?)
+    assert large.residual < 0.0
+}

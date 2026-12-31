@@ -41,11 +41,12 @@ let hits = db.search_with_policy(mut index,
     vein.SearchQuery { vector: [0.7, 0.1, 0.2], limit: 5 }, policy, mut work)?
 ```
 
-Pass a vector-only query with `ef = 0`. The policy selects the beam. A foreign or stale projection fails with `Conflict`. An ID filter, unlinked storage or a result limit larger than the beam budget uses exhaustive full-precision scoring. The database recovers original vectors for packed candidates before applying cosine thresholds. An exhaustive packed query can require a database lookup for each eligible vector.
+Pass a vector-only query with `ef = 0`. A foreign or stale projection fails with `Conflict`. For approximate modes the policy selects the beam. An ID filter, unlinked storage or a result limit larger than the beam budget makes those modes use exhaustive full-precision scoring. The database recovers original vectors before returning packed candidates. An exhaustive packed query can require a database lookup for each eligible vector.
 
 | Mode | Initial live beam | Behavior |
 |---|---:|---|
 | `.Exact` (default) | — | Exhaustive full-precision scoring |
+| [`.BoundedExact`](PACKED_BOUNDS.md) | — | Full-precision results with conservative pruning on packed indexes, including ID filters |
 | `.Fast` | 32 | Explicit best effort without audits |
 | `.Auto` | 64 | Audited, adaptive beam |
 | `.Balanced` | 128 | Audited, larger starting beam |
@@ -53,7 +54,7 @@ Pass a vector-only query with `ef = 0`. The policy selects the beam. A foreign o
 
 The initial beam is at least the requested limit and at most `max_ef` (1–65,536). This bound covers live graph candidates. Retired routing slots, the recent tail, graph traversal and exact audits add work. An audited mode checks its first query and then every `audit_every` calls against exhaustive full-precision results. When recall falls below `min_recall`, it doubles the beam up to the cap and remembers it. A remaining miss returns the exact answer and keeps exhaustive scoring for that calibration. A successful refresh to another revision or a change to the graph policy, result limit or threshold starts a new calibration. The next refresh consolidates buffered nodes after rejection. Sampling cannot guarantee the quality of each unaudited result.
 
-`SearchWork` exposes the delivered `strategy`, `fallback` reason, final `effective_ef` including retired slots, expanded nodes (`visited`), `candidates`, `reranked`, `expansions` and `cosines`. Work includes retries and audits. Read `recall` only when `audited` is true. It measures the final approximate shortlist before any exact fallback.
+`SearchWork` exposes the delivered `strategy`, `fallback` reason, final `effective_ef` including retired slots, expanded nodes (`visited`), `candidates`, `reranked`, `expansions` and `cosines`. Work includes retries and audits. Check `source_reads` for the number of original vectors fetched. In bounded exact scoring, `bounded` counts packed intervals evaluated and `pruned` counts lookups avoided. Read `recall` only when `audited` is true. It measures the final approximate shortlist before any exact fallback.
 
 ## Reusing a declared search index
 

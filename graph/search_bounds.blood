@@ -1,0 +1,95 @@
+namespace vein
+
+// Absolute roundoff allowance 256 * dimensions^2 * 2^-52. See
+// docs/PACKED_BOUNDS.md for the component, accumulation and sqrt bounds.
+priv const MAX_BOUNDED_DIMENSIONS: u64 = 65536
+
+priv fn packed_guard(dimensions: u64) -> f64 {
+    (dimensions * dimensions).to_f64() / 17592186044416.0
+}
+
+priv fn upper_norm(squares: f64, guard: f64) -> f64 {
+    (squares + guard).sqrt() + guard
+}
+
+// Both packed builds and topology restores derive the bound from the
+// actual normalized f64s, before discarding them. No sidecar data is trusted.
+priv fn pack_search_vector(mut node: VectorNode, unit: Vec<f64>) {
+    pack_vector(mut node, unit)
+    if unit.len() > MAX_BOUNDED_DIMENSIONS { return }
+    let squares: f64 = 0.0
+    for i in 0..unit.len() {
+        let decoded = (node.packed[i].to_f64() - 128.0) * node.gain
+        let delta = unit[i] - decoded
+        squares += delta * delta
+    }
+    node.residual = upper_norm(squares, packed_guard(unit.len()))
+}
+
+@derive(Copy)
+priv struct QueryNorm { upper: f64, guard: f64 }
+
+// Cauchy-Schwarz bounds the change in dot product. Clamping to [-1,1]
+// cannot increase the error. Count every qualified row, even a sure loser.
+priv fn skip_bounded(node: VectorNode, q: SearchQuery, unit: Vec<f64>, norm: QueryNorm,
+    hits: Vec<SearchHit>, mut work: SearchWork) -> bool {
+    if node.residual <= 0.0 || !node.residual.is_finite() || node.packed.len() != unit.len() ||
+       node.gain <= 0.0 || !node.gain.is_finite() {
+        return false
+    }
+    let radius = node.residual * norm.upper + 4.0 * norm.guard
+    if !radius.is_finite() || radius >= 2.0 { return false }
+    let score = cosine(node, unit)
+    work.cosines += 1
+    work.bounded += 1
+    let upper = std.num.min(1.0, score + radius)
+    if upper < q.min_cosine || (q.strict_cosine && upper == q.min_cosine) { return true }
+    if hits.len() < q.limit || upper >= hits[q.limit - 1].score { return false }
+    let lower = std.num.max(-1.0, score - radius)
+    if lower < q.min_cosine || (q.strict_cosine && lower == q.min_cosine) { return false }
+    work.qualified += 1
+    true
+}
+
+priv fn bounded_hit(mut db: Database, index: SearchIndex, node: VectorNode, q: SearchQuery,
+    unit: Vec<f64>, norm: QueryNorm, mut hits: Vec<SearchHit>, mut work: SearchWork)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if skip_bounded(node, q, unit, norm, hits, mut work) {
+        work.pruned += 1
+        return
+    }
+    let id = index.docs[node.slot].id
+    work.source_reads += 1
+    policy_hit(mut hits, q, id, authoritative_cosine(mut db, index, id, unit)?, mut work)
+}
+
+priv fn policy_bounded(mut db: Database, index: SearchIndex, q: SearchQuery, unit: Vec<f64>,
+    mut work: SearchWork) -> Vec<SearchHit> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let storage = index.options.storage
+    if (storage != .Packed && storage != .HnswPacked) || unit.len() > MAX_BOUNDED_DIMENSIONS {
+        return policy_exact(mut db, index, q, unit, mut work)?
+    }
+    let squares: f64 = 0.0
+    for x in unit { squares += x * x }
+    let guard = packed_guard(unit.len())
+    let norm = QueryNorm { upper: upper_norm(squares, guard), guard }
+    work.strategy = .BoundedExact
+    let hits: Vec<SearchHit> = []
+    if q.ids is .Some(ids) {
+        let seen: Set<u64> = Set.new()
+        for id in ids {
+            if !seen.insert(id) { continue }
+            work.id_probes += 1
+            let .Some(slot) = index.by_id.lookup(id) else { continue }
+            let .Some(n) = index.docs[slot].vector else { continue }
+            bounded_hit(mut db, index, index.graph.nodes[n], q, unit, norm, mut hits, mut work)?
+        }
+    } else {
+        for node in index.graph.nodes {
+            work.scanned_nodes += 1
+            if node.retired { continue }
+            bounded_hit(mut db, index, node, q, unit, norm, mut hits, mut work)?
+        }
+    }
+    hits
+}
