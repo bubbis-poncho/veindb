@@ -135,8 +135,10 @@ def replay(path):
                 for i in (0, 1):
                     require(sum(row["reads"][i::2]) < sum(row["eligible"][i::2])
                             and median(fast[i::2]) < median(ref[i::2]), "no search gain")
-            print(name, "median ns (packed exact, bounded, flat)", median(ref), median(fast), median(flat),
-                  "reads", sum(row["reads"]), "/", sum(row["eligible"]))
+            for i, scope in enumerate(("all", "filtered")):
+                print(name, scope, "median ns (packed exact, bounded, flat)",
+                      median(ref[i::2]), median(fast[i::2]), median(flat[i::2]),
+                      "reads", sum(row["reads"][i::2]), "/", sum(row["eligible"][i::2]))
     for n, ratios in cohorts.items():
         print("groups", n, "median paired ratio", median(ratios))
         require(median(ratios) > 1, "no coordinated polling gain")

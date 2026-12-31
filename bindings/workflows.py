@@ -392,4 +392,4 @@ if __name__ == "__main__":
         join_api(Store(sys.argv[1], Path(work) / "join"))
         lexical_api(Store(sys.argv[1], Path(work) / "lexical"))
         exercise(Store(sys.argv[1], Path(work) / "notes"), Store(sys.argv[1], Path(work) / "other"))
-    print("Lexical and branch search, conflict, retention, memory and six live modes passed")
+    print("Lexical, vector and branch search, conflict, retention, memory and eight live modes passed")

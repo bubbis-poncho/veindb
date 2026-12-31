@@ -80,7 +80,9 @@ The four varying datasets required 2,320 of 147,456 full record reads, a 98.43% 
 
 ### G · Verification and reproduction
 
-The normal CI gate runs the core and example tests, type checking, lint, smoke tests, binding workflows, profile sizes, feature consumers and LLVM exclusions. Forgejo also checks selective work, capacity and descriptor limits. The benchmark validator has 13 independent tests, including rejection of missing measurements, altered scores, unsafe tie pruning, wrong state and timing regressions. Use the CI checks on the merge commit for the final integration result.
+Forgejo candidate run 156 at `3004d61` passed 355 core tests and 25 example tests with no skips or refusals, type checking, lint, smoke tests, all five binding workflows, profile sizes, feature consumers and LLVM exclusions. It also checked selective work, capacity and descriptor limits. The minimal CI image ran the Python examples from the unpacked wheel. The benchmark validator passed 13 tests, including rejection of missing measurements, altered scores, unsafe tie pruning, wrong state and timing regressions.
+
+The final reporting changes split filtered and unfiltered replay output and corrected the Python summary to include all eight tested watch modes. See the [CI history](https://github.com/bubbis-poncho/veindb/actions/workflows/ci.yml) for the checks on the merged revision.
 
 Replay the published measurements from the repository root at this qualification revision.
 
