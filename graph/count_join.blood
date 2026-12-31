@@ -1,0 +1,170 @@
+namespace vein
+
+priv struct CountJoinRow { left: bool, key: str }
+
+@derive(Copy)
+priv struct CountJoinBucket { left: u64 = 0, right: u64 = 0 }
+
+priv struct CountJoinState {
+    rows: Map<u64, CountJoinRow> = Map.new(),
+    buckets: Map<str, CountJoinBucket> = Map.new(),
+    bytes: u64 = 0,
+    pairs: u64 = 0,
+}
+
+/// A global COUNT(*) over two filtered sources. A non-NULL key participates
+/// even while the other side has no rows. The watch belongs to its writer.
+pub struct CountJoinWatch {
+    priv owner: u64,
+    priv revision: u64,
+    priv plan: RelationalPlan,
+    priv budget: QueryBudget,
+    priv data: CountJoinState,
+}
+
+pub fn CountJoinWatch.count(w: CountJoinWatch) -> u64 { w.data.pairs }
+pub fn CountJoinWatch.revision(w: CountJoinWatch) -> u64 { w.revision }
+pub fn CountJoinWatch.logical_bytes(w: CountJoinWatch) -> u64 { w.data.bytes }
+pub fn CountJoinWatch.retained_rows(w: CountJoinWatch) -> u64 { w.data.rows.len() }
+pub fn CountJoinWatch.distinct_keys(w: CountJoinWatch) -> u64 { w.data.buckets.len() }
+
+priv fn CountJoinState.project(mut out: CountJoinState, plan: RelationalPlan, v: Vertex,
+    budget: QueryBudget) fails { Error } {
+    let left = v.kind == plan.sources.left.kind
+    let value = if left {
+        if !join_matches(v, plan.sources.left)? { return }
+        sql_field(v, plan.sources.left.columns[plan.left_key])?
+    } else {
+        if v.kind != plan.sources.right.kind || !join_matches(v, plan.sources.right)? { return }
+        sql_field(v, plan.sources.right.columns[plan.right_key])?
+    }
+    if value is .Null { return }
+    if out.rows.len() == budget.max_buffered_rows { fail Error.TooLarge }
+    let key = sql_hash_key(value)
+    charge_join(mut out.bytes, 16 + key.len(), budget.max_bytes)?
+    out.rows.insert(v.id, CountJoinRow { left, key: move key })
+}
+
+priv fn CountJoinBucket.product(bucket: CountJoinBucket) -> u64 fails { Error } {
+    bucket.left.checked_mul(bucket.right) catch { _ => fail Error.TooLarge }
+}
+
+priv fn count_join_edit(mut buckets: Map<str,CountJoinBucket>, base: CountJoinState, row: CountJoinRow,
+    add: bool) {
+    // All removals precede additions. Both counts are bounded by the
+    // number of retained IDs, including during a complete key replacement.
+    let pair = buckets.lookup(row.key) ?? (base.buckets.lookup(row.key) ?? CountJoinBucket {})
+    if row.left {
+        if add { pair.left += 1 } else { pair.left -= 1 }
+    } else {
+        if add { pair.right += 1 } else { pair.right -= 1 }
+    }
+    buckets.insert(row.key.clone(), pair)
+}
+
+// Replace entire key products. Separating retractions from additions handles
+// simultaneous edits to both sides and avoids overflowing a transient total.
+priv fn CountJoinState.repair(mut out: CountJoinState, base: CountJoinState, changed: Set<u64>,
+    budget: QueryBudget) fails { Error } {
+    let bytes = base.bytes
+    let rows = base.rows.len()
+    for id in changed.items_view() {
+        if base.rows.get_view(id) is .Some(old) {
+            rows -= 1
+            bytes -= 16 + old.key.len()
+            count_join_edit(mut out.buckets, base, old, false)
+        }
+    }
+    if rows > budget.max_buffered_rows - out.rows.len() { fail Error.TooLarge }
+    for id in out.rows.keys_view() {
+        let .Some(row) = out.rows.get_view(id) else { fail Error.Corrupt }
+        count_join_edit(mut out.buckets, base, row, true)
+    }
+    out.pairs = base.pairs
+    for key in out.buckets.keys_view() {
+        if base.buckets.lookup(key) is .Some(old) {
+            bytes -= 16 + key.len()
+            out.pairs -= old.product()?
+        }
+    }
+    charge_join(mut out.bytes, bytes, budget.max_bytes)?
+    for key in out.buckets.keys_view() {
+        let .Some(now) = out.buckets.lookup(key) else { fail Error.Corrupt }
+        if now.left == 0 && now.right == 0 { continue }
+        charge_join(mut out.bytes, 16 + key.len(), budget.max_bytes)?
+        out.pairs = out.pairs.checked_add(now.product()?) catch { _ => fail Error.TooLarge }
+    }
+}
+
+/// Seed both key populations in one scan. This watch accepts the same
+/// plain scalar equijoin count as the non-cancellable SELECT shortcut.
+pub fn Database.watch_count_join(mut db: Database, stmt: Select, budget: QueryBudget) -> CountJoinWatch
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if !scalar_join_count(stmt) { fail Error.InvalidRecord }
+    for p in stmt.predicates { if p.value is .Param { fail Error.InvalidRecord } }
+    let plan = plan_relations(stmt)?
+    let data = CountJoinState {}
+    let remaining = budget.max_examined
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, bytes =>
+        if remaining == 0 { fault = .Some(.TooLarge) }
+        else if k.len() != 9 { fault = .Some(.Corrupt) }
+        else {
+            remaining -= 1
+            let result = try {
+                let v = decode_vertex(bytes, std.bytes.load_u64_be(k, 1))?
+                data.project(plan, v, budget)?
+            }
+            if result is .Err(e) { fault = .Some(e) }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    data.repair(CountJoinState {}, Set.new(), budget)?
+    CountJoinWatch { owner: db.instance, revision: db.revision()?, plan: move plan, budget, data: move data }
+}
+
+priv struct CountJoinPage {
+    remaining: u64,
+    changed: Set<u64> = Set.new(),
+    next: CountJoinState = CountJoinState {},
+}
+
+priv fn CountJoinPage.first(mut page: CountJoinPage, id: u64) -> bool fails { Error } {
+    if page.remaining == 0 { fail Error.TooLarge }
+    page.remaining -= 1
+    page.changed.insert(id)
+}
+
+priv fn CountJoinPage.stage(mut page: CountJoinPage, w: CountJoinWatch, event: Change) fails { Error } {
+    for id in event.deleted_ids() { let _ = page.first(id)? }
+    for v in event.batch.vertices {
+        if page.first(v.id)? { page.next.project(w.plan, v, w.budget)? }
+    }
+}
+
+/// Return the exact count at the delivered boundary, including unchanged
+/// totals. A failed poll leaves both cursor and retained state untouched.
+pub fn Database.poll_count_join(mut db: Database, mut w: CountJoinWatch, commits: u64) -> u64
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let end = watch_end(mut db, w.owner, w.revision, commits)?
+    let page = CountJoinPage { remaining: w.budget.max_examined }
+    let pos = end
+    while pos > w.revision {
+        pos -= 1
+        let cached = watch_change(mut db, pos + 1)?
+        page.stage(w, cached.event)?
+        keep_change(mut db.watch_log, move cached)
+    }
+    page.next.repair(w.data, page.changed, w.budget)?
+    for id in page.changed.items_view() { let _ = w.data.rows.remove(id) }
+    page.next.rows.for_each { id, row => w.data.rows.insert(id, row.clone()) }
+    page.next.buckets.for_each { key, bucket =>
+        if bucket.left == 0 && bucket.right == 0 { let _ = w.data.buckets.remove(key) }
+        else { w.data.buckets.insert(key.clone(), bucket) }
+    }
+    w.data.bytes = page.next.bytes
+    w.data.pairs = page.next.pairs
+    w.revision = end
+    w.data.pairs
+}

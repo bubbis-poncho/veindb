@@ -1,0 +1,176 @@
+namespace vein
+
+test "duplicate count watch replaces both sides of a key simultaneously" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("count-watch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let stmt = count_join_stmt()?
+        let batch = Batch {}
+        for i in 0..1000 {
+            batch.vertices.push(count_join_vertex(i, "A", "1"))
+            batch.vertices.push(count_join_vertex(i+1000, "B", "1"))
+        }
+        db.commit(batch)?
+        let w = db.watch_count_join(stmt, QueryBudget {})?
+        assert w.count() == 1000000 && w.retained_rows() == 2000 && w.distinct_keys() == 1
+        db.commit(Batch { vertices: [
+            count_join_vertex(0, "A", "2"), count_join_vertex(1000, "B", "2"),
+        ] })?
+        assert db.poll_count_join(mut w, 1)? == 998002
+        assert w.revision() == db.revision()? && w.distinct_keys() == 2
+        assert db.select(stmt, QueryBudget {})?.rows == [[.UInt(w.count())]]
+    }
+}
+
+priv fn verify_count_page(mut db: Database, mut watch: CountJoinWatch, stmt: Select, commits: u64)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let count = db.poll_count_join(mut watch, commits)?
+    assert count == watch.count()
+    let h = db.as_of(watch.revision())?
+    let answer = h.select(stmt, QueryBudget {})?
+    assert answer.rows == [[.UInt(count)]] && answer.stats.matched == count
+    if watch.revision() == db.revision()? {
+        let baseline = db.select_until(stmt, QueryBudget {}, { _ => false })?
+        assert baseline.rows == answer.rows
+        let now = db.watch_count_join(stmt, QueryBudget {})?
+        assert now.count() == count && now.retained_rows() == watch.retained_rows()
+        assert now.logical_bytes() == watch.logical_bytes() && now.distinct_keys() == watch.distinct_keys()
+    }
+}
+
+test "filtered count watches follow mixed keys, repeated edits, changes of kind and merged deletes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("count-watch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let stmt = Select.prepare("SELECT COUNT(*) AS n FROM A JOIN B ON A.k=B.k WHERE A.active=? AND B.active=?")?.bind([.Bool(true), .Bool(true)])?
+        let w = db.watch_count_join(stmt, QueryBudget {})?
+        assert w.count() == 0
+        db.commit(Batch { vertices: [
+            count_join_vertex(0, "A", "true"), count_join_vertex(1, "B", "1"),
+            count_join_vertex(2, "A", "\"1\""), count_join_vertex(3, "B", "true"),
+            count_join_vertex(4, "A", "null"), count_join_vertex(5, "B", "null"),
+            count_join_vertex(6, "A", "1", false), count_join_vertex(7, "B", "\"1\"", false),
+        ] })?
+        verify_count_page(mut db, mut w, stmt, 1)?
+        assert w.count() == 1 && w.distinct_keys() == 3 && w.retained_rows() == 4
+        db.name_snapshot("pin")?
+        db.branch("proposal", "pin")?
+        db.revise_branch("proposal", BranchDelta { deleted: [0], batch: Batch { vertices: [
+            count_join_vertex(1, "B", "\"1\""), count_join_vertex(6, "A", "\"1\""),
+        ] } }, .Restrict)?
+        assert db.poll_count_join(mut w, 1)? == 1
+        db.merge("proposal")?
+        verify_count_page(mut db, mut w, stmt, 1)?
+        assert w.count() == 2
+        let keys = ["null", "true", "3", "\"3\"", "-7", "\"多\"", "18446744073709551615"]
+        for page in 0..16 {
+            for j in 0..3 {
+                let step = page * 3 + j
+                let id = (step * 5) % 17
+                let kind = if step % 3 == 0 { "Other" } else if step % 2 == 0 { "A" } else { "B" }
+                db.commit(Batch { vertices: [
+                    count_join_vertex(id, kind, keys[step % keys.len()], step % 4 != 0),
+                    count_join_vertex(17, "A", keys[(step+3) % keys.len()]),
+                    count_join_vertex(18, "B", keys[(step+3) % keys.len()]),
+                ] })?
+            }
+            verify_count_page(mut db, mut w, stmt, 1)?
+            verify_count_page(mut db, mut w, stmt, 2)?
+        }
+    }
+}
+
+priv fn count_failure(mut db: Database, mut w: CountJoinWatch, commits: u64)
+    -> Error needs { std.sys.Fs } fails { Error, kv.Error } {
+    let before = w.revision()
+    let bytes = w.logical_bytes()
+    let rows = w.retained_rows()
+    let keys = w.distinct_keys()
+    let pairs = w.count()
+    let failure = Error.Corrupt
+    let _ = db.poll_count_join(mut w, commits) catch {
+        Error.Conflict => { failure = .Conflict; 0 }
+        Error.InvalidLimit => { failure = .InvalidLimit; 0 }
+        Error.TooLarge => { failure = .TooLarge; 0 }
+        Error.InvalidRecord => { failure = .InvalidRecord; 0 }
+        e => fail e
+    }
+    assert before == w.revision() && bytes == w.logical_bytes() && rows == w.retained_rows()
+    assert keys == w.distinct_keys() && pairs == w.count()
+    failure
+}
+
+test "count watch fails atomically on work, bytes, rows, malformed inputs and stale owners" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("count-watch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        let stmt = count_join_stmt()?
+        let pair = Batch { vertices: [count_join_vertex(0, "A", "1"), count_join_vertex(1, "B", "1")] }
+        db.commit(pair)?
+        let exact = QueryBudget { max_buffered_rows: 2, max_bytes: 63, max_examined: 2 }
+        let watch = db.watch_count_join(stmt, exact)?
+        assert watch.logical_bytes() == 63 && watch.count() == 1
+        for small in [
+            QueryBudget { max_buffered_rows: 1 }, QueryBudget { max_bytes: 62 }, QueryBudget { max_examined: 1 },
+        ] {
+            let refused: Option<CountJoinWatch> = try db.watch_count_join(stmt, small)
+            assert refused.is_none()
+        }
+        assert count_failure(mut db, mut watch, 0)? == .InvalidLimit
+        assert count_failure(mut other, mut watch, 1)? == .Conflict
+        db.commit(Batch { vertices: [count_join_vertex(0, "A", "[]")] })?
+        assert count_failure(mut db, mut watch, 1)? == .InvalidRecord
+        db.commit(Batch { vertices: [count_join_vertex(0, "A", "1")] })?
+        verify_count_page(mut db, mut watch, stmt, 2)?
+        db.commit(Batch { vertices: [count_join_vertex(0, "A", "2")] })?
+        assert count_failure(mut db, mut watch, 1)? == .TooLarge
+        db.commit(Batch { vertices: [count_join_vertex(1, "B", "2")] })?
+        verify_count_page(mut db, mut watch, stmt, 2)?
+        db.commit(Batch { vertices: [count_join_vertex(2, "A", "2")] })?
+        assert count_failure(mut db, mut watch, 1)? == .TooLarge
+        db.remove(2, .Restrict)?
+        db.remove(1, .Restrict)?
+        assert count_failure(mut db, mut watch, 3)? == .TooLarge
+        verify_count_page(mut db, mut watch, stmt, 2)?
+        verify_count_page(mut db, mut watch, stmt, 1)?
+        assert watch.count() == 0 && watch.distinct_keys() == 1 && watch.retained_rows() == 1
+        db.remove(0, .Restrict)?
+        let head = db.revision()?
+        db.retain_from(head)?
+        assert count_failure(mut db, mut watch, 1)? == .Conflict
+    }
+}
+
+test "watch rejects unsupported statements and checked products reject overflow" {
+    let wide = CountJoinBucket { left: std.u64.MAX, right: 2 }
+    assert (try wide.product()).is_err()
+    let pending = CountJoinState {}
+    pending.buckets.insert("large", CountJoinBucket { left: std.u64.MAX, right: 1 })
+    pending.buckets.insert("small", CountJoinBucket { left: 1, right: 1 })
+    assert (try pending.repair(CountJoinState {}, Set.new(), QueryBudget {})).is_err()
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("count-watch")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        for sql in [
+            "SELECT COUNT(*) FROM A", "SELECT COUNT(A.k) FROM A JOIN B ON A.k=B.k",
+            "SELECT COUNT(*) FROM A JOIN B ON A.k=B.k WHERE A.k=?",
+            "SELECT COUNT(*) FROM A JOIN B ON A.k=B.k GROUP BY B.k",
+            "SELECT COUNT(*) FROM A JOIN B ON A.k=B.k LIMIT 1",
+            "SELECT COUNT(*) FROM A JOIN B ON A.k=B.k WHERE A.k IN (SELECT k FROM C)",
+        ] {
+            let stmt = Select.prepare(sql)?
+            let refused: Option<CountJoinWatch> = try db.watch_count_join(stmt, QueryBudget {})
+            assert refused.is_none()
+        }
+    }
+}
