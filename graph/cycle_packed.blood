@@ -204,7 +204,7 @@ priv fn cycle_packed_results(raw: StorageEngine, q: CycleQuery, mode: PackedMode
 
 // Work and payload failures precede delivery. Ranks increase with the
 // original C IDs, so lowest-bit-first replay needs no per-pair buffer.
-priv fn Database.cycle_packed(db: Database, q: CycleQuery, mode: PackedMode, budget: CycleBudget,
+priv fn cycle_packed(db: Database, q: CycleQuery, mode: PackedMode, budget: CycleBudget,
     cancel: (QueryStats) -> bool, each: (u64, u64) -> bool)
     -> CycleStats needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     let w = CycleWork { budget, stats: CycleStats { plan: .Packed } }

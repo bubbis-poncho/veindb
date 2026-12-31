@@ -69,7 +69,7 @@ test "packed projections match all pairs of two-vertex relations and repeated la
             assert actual == expected && r.returned*2 == expected.len()
             for mode in modes {
                 actual.clear()
-                let result = db.cycle_packed(both,mode,CycleBudget {},{ _ => false },{ a,c =>
+                let result = cycle_packed(db, both,mode,CycleBudget {},{ _ => false },{ a,c =>
                     actual.push(a)
                     actual.push(c)
                     true
@@ -175,7 +175,7 @@ test "packed cycles sort unsigned ranks, deduplicate witnesses and clear row scr
             }
             for mode in modes {
                 actual.clear()
-                let other = db.cycle_packed(q,mode,CycleBudget {},{ _ => false },{ a,c =>
+                let other = cycle_packed(db, q,mode,CycleBudget {},{ _ => false },{ a,c =>
                     actual.push(a)
                     actual.push(c)
                     true

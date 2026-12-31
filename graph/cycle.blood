@@ -228,7 +228,7 @@ priv fn cycle_sorted(move pairs: Set<CyclePair>, mut w: CycleWork, cancel: (Quer
 pub fn Database.cycle_each(db: Database, q: CycleQuery, budget: CycleBudget,
     cancel: (QueryStats) -> bool, each: (u64, u64) -> bool)
     -> CycleStats needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
-    if q.plan == .Packed { return db.cycle_packed(q, .Standard, budget, cancel, each) }
+    if q.plan == .Packed { return cycle_packed(db, q, .Standard, budget, cancel, each)? }
     let w = CycleWork { budget, stats: CycleStats { plan: q.plan } }
     cycle_poll(w.stats, cancel)?
     let pairs = cycle_results(db.raw, q, mut w, cancel)?

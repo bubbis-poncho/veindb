@@ -112,7 +112,7 @@ def packed_helpers():
     # Check every helper as well as both public entry points.
     helpers = {m.decode() for path in (ROOT / "graph").glob("cycle_packed*.blood")
                if not path.stem.endswith("_tests") for m in PRIVATE.findall(path.read_bytes())}
-    check("Database.cycle_packed" in helpers, "missing packed cycle implementation")
+    check("cycle_packed" in helpers, "missing packed cycle implementation")
     return helpers
 
 
