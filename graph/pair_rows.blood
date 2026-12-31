@@ -18,7 +18,7 @@ priv fn pair_rows(mut db: Database, p: Pattern, plan: MatchPlan, pair: PairShape
             else { rows.push([.UInt(hub)]); true }
         })?
     }
-    meter.page(0,stats)
+    meter.peak = std.num.max(meter.peak, meter.page_bytes + rows.len()*32)
     stats.returned = rows.len()
     let observation = QueryObservation { operator: .PairRows, distinct_keys: rows.len(),
         witnesses: rows.len(), peak_bytes: meter.peak, examined: stats.examined }
