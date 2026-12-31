@@ -1,0 +1,70 @@
+namespace vein
+
+priv fn pair_endpoints(mut db: Database, plan: MatchPlan, pair: PairShape,
+    budget: QueryBudget, mut stats: QueryStats) -> bool needs { std.sys.Fs } fails { Error, kv.Error } {
+    if budget.max_buffered_rows == 0 || budget.max_bytes < 32 { fail Error.TooLarge }
+    if !pair_kind(mut db, pair.a, plan.root.kind, budget, mut stats)? { return false }
+    if !pair_kind(mut db, pair.b, plan.segments[1].end_kind, budget, mut stats)? { return false }
+    // Both arms would always use the same stored relationship.
+    !(pair.left == pair.right && pair_reuses(plan, pair, pair.a))
+}
+
+priv fn pair_result(p: Pattern, stats: QueryStats) -> QueryResult {
+    let result = stats
+    result.returned = 1
+    QueryResult { columns: p.columns.clone(), rows: [[.UInt(result.matched)]], stats: result }
+}
+
+// Each target ordinal read costs one unit, including the final unmatched
+// one. Hold the larger ordinal until the other cursor catches up.
+priv fn pair_csr(mut db: Database, plan: MatchPlan, pair: PairShape, base: Projection,
+    budget: QueryBudget, mut stats: QueryStats) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(a) = locate(base.ids, pair.a) else { fail Error.Corrupt }
+    let .Some(b) = locate(base.ids, pair.b) else { fail Error.Corrupt }
+    let i = base.offsets[a].to_u64()
+    let j = base.offsets[b].to_u64()
+    let end_a = base.offsets[a + 1].to_u64()
+    let end_b = base.offsets[b + 1].to_u64()
+    if i == end_a || j == end_b { return }
+    pair_charge(budget, mut stats)?
+    let x = base.targets[i]
+    pair_charge(budget, mut stats)?
+    let y = base.targets[j]
+    loop {
+        if x == y {
+            let hub = base.ids[x.to_u64()]
+            pair_hit(mut db, plan, pair, hub, budget, mut stats, { _, _ => true })?
+        }
+        let next_a = x <= y
+        let next_b = y <= x
+        if next_a { i += 1 }
+        if next_b { j += 1 }
+        if i == end_a || j == end_b { return }
+        if next_a {
+            pair_charge(budget, mut stats)?
+            x = base.targets[i]
+        }
+        if next_b {
+            pair_charge(budget, mut stats)?
+            y = base.targets[j]
+        }
+    }
+}
+
+/// Reuse sorted rows of a current, unmodified baseline for a matching
+/// two-endpoint COUNT(*). Other plans use the ordinary pattern executor.
+/// A foreign or stale projection fails with Error.Conflict.
+pub fn Database.pattern_projected(mut db: Database, p: Pattern, projection: DynamicProjection,
+    budget: QueryBudget) -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    if db.instance != projection.owner || db.revision()? != projection.version { fail Error.Conflict }
+    let plan = match_plan(p)?
+    let .Some(pair) = pair_shape(plan) else { return db.pattern(p, budget)? }
+    if projection.dir != pair.left || projection.dir != pair.right ||
+        projection.label != plan.segments[0].label || projection.label != plan.segments[1].label ||
+        !projection_clean(projection) { return db.pattern(p, budget)? }
+    let stats = QueryStats { plan: .Primary }
+    if pair_endpoints(mut db, plan, pair, budget, mut stats)? {
+        pair_csr(mut db, plan, pair, projection.base, budget, mut stats)?
+    }
+    pair_result(p, stats)
+}

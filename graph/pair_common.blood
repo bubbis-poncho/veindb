@@ -1,0 +1,136 @@
+namespace vein
+
+// A page retains IDs only. Release the storage iterator before point reads
+// and resume strictly after its last key, even for the maximum u64 ID.
+priv struct PairCursor {
+    start: std.bytes.Bytes,
+    end: std.bytes.Bytes,
+    width: u64,
+    ids: Vec<u64> = [],
+    at: u64 = 0,
+    done: bool = false,
+}
+
+priv fn pair_cursor(label: str, dir: Direction, id: u64) -> PairCursor fails { Error } {
+    let start = relation(label, dir)?
+    start.push_u64_be(id)
+    let end = prefix_end(start)?
+    let width = start.len()
+    PairCursor { start, end, width }
+}
+
+priv fn pair_charge(budget: QueryBudget, mut stats: QueryStats) fails { Error } {
+    if stats.examined >= budget.max_examined { fail Error.TooLarge }
+    stats.examined += 1
+}
+
+priv fn pair_page(raw: StorageEngine, mut c: PairCursor, cap: u64,
+    budget: QueryBudget, mut stats: QueryStats) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let width = c.width
+    let ids = std.mem.replace(mut c.ids, [])
+    ids.clear()
+    let next = std.bytes.Bytes.new()
+    let fault: Option<Error> = .None
+    let _ = raw.scan_each_while(.Some(c.start.view_of()), .Some(c.end.view_of()), { k, _ =>
+        if stats.examined >= budget.max_examined { fault = .Some(.TooLarge) }
+        else if k.len() != width + 8 { fault = .Some(.Corrupt) }
+        else {
+            stats.examined += 1
+            ids.push(std.bytes.load_u64_be(k, width))
+            if ids.len() == cap {
+                next.push_bytes(k)
+                next.push_byte(0)
+            }
+        }
+        fault.is_none() && ids.len() < cap
+    })?
+    if fault is .Some(e) { fail e }
+    c.start = move next
+    c.at = 0
+    c.done = ids.len() < cap
+    c.ids = move ids
+}
+
+priv fn pair_kind(mut db: Database, id: u64, kind: str, budget: QueryBudget, mut stats: QueryStats)
+    -> bool needs { std.sys.Fs } fails { Error, kv.Error } {
+    pair_charge(budget, mut stats)?
+    let .Some(v) = db.vertex(id)? else { return false }
+    v.kind == kind
+}
+
+// Scalar queries consume each common ID immediately. Watches also need
+// currently ineligible hubs, whose kind may change in a later revision.
+priv fn pair_hit(mut db: Database, plan: MatchPlan, pair: PairShape, hub: u64, budget: QueryBudget,
+    mut stats: QueryStats, onmatch: (u64, bool) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if pair_reuses(plan, pair, hub) { return }
+    let eligible = pair_kind(mut db, hub, plan.segments[0].end_kind, budget, mut stats)?
+    if eligible {
+        stats.matched = stats.matched.checked_add(1) catch { _ => fail Error.TooLarge }
+    }
+    if !onmatch(hub, eligible) { fail Error.TooLarge }
+}
+
+priv fn pair_probe(mut db: Database, plan: MatchPlan, pair: PairShape, hub: u64, from_left: bool,
+    budget: QueryBudget, mut stats: QueryStats, onmatch: (u64, bool) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    pair_charge(budget, mut stats)?
+    let key = if from_left { relation(plan.segments[1].label, pair.right)? }
+        else { relation(plan.segments[0].label, pair.left)? }
+    key.push_u64_be(if from_left { pair.b } else { pair.a })
+    key.push_u64_be(hub)
+    if db.raw.contains(key)? { pair_hit(mut db, plan, pair, hub, budget, mut stats, onmatch)? }
+}
+
+priv fn pair_common(mut db: Database, plan: MatchPlan, pair: PairShape, budget: QueryBudget,
+    mut stats: QueryStats, onmatch: (u64, bool) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if budget.max_buffered_rows == 0 || budget.max_bytes < 8 { fail Error.TooLarge }
+    if pair.left == pair.right && pair_reuses(plan, pair, pair.a) { return }
+    let slots = std.num.min(budget.max_buffered_rows, budget.max_bytes / 8)
+    let cap = if slots == 1 { 1 } else { std.num.min(65, slots / 2) }
+    let a = pair_cursor(plan.segments[0].label, pair.left, pair.a)?
+    pair_page(db.raw, mut a, cap, budget, mut stats)?
+    // One slot is sufficient for a point lookup join. A tiny first arm
+    // also avoids opening a second range scan on a busy store.
+    if slots == 1 || (a.done && a.ids.len() <= 8) {
+        loop {
+            for id in a.ids { pair_probe(mut db, plan, pair, id, true, budget, mut stats, onmatch)? }
+            if a.done { return }
+            pair_page(db.raw, mut a, cap, budget, mut stats)?
+        }
+    }
+    let b = pair_cursor(plan.segments[1].label, pair.right, pair.b)?
+    pair_page(db.raw, mut b, cap, budget, mut stats)?
+    // Merge the already-paid prefixes. If only one arm fits the sample,
+    // probe the long tail by ID. Otherwise continue the same merge in pages.
+    let probe_tail = a.done != b.done
+    loop {
+        if a.at == a.ids.len() && a.done { return }
+        if b.at == b.ids.len() && b.done { return }
+        if probe_tail && (a.at == a.ids.len() || b.at == b.ids.len()) {
+            while a.at < a.ids.len() {
+                pair_probe(mut db, plan, pair, a.ids[a.at], true, budget, mut stats, onmatch)?
+                a.at += 1
+            }
+            while b.at < b.ids.len() {
+                pair_probe(mut db, plan, pair, b.ids[b.at], false, budget, mut stats, onmatch)?
+                b.at += 1
+            }
+            return
+        }
+        if a.at == a.ids.len() {
+            pair_page(db.raw, mut a, cap, budget, mut stats)?
+            if a.ids.is_empty() { return }
+        }
+        if b.at == b.ids.len() {
+            pair_page(db.raw, mut b, cap, budget, mut stats)?
+            if b.ids.is_empty() { return }
+        }
+        let x = a.ids[a.at]
+        let y = b.ids[b.at]
+        if x == y { pair_hit(mut db, plan, pair, x, budget, mut stats, onmatch)? }
+        if x <= y { a.at += 1 }
+        if y <= x { b.at += 1 }
+    }
+}
