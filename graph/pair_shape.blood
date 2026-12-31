@@ -1,0 +1,29 @@
+namespace vein
+
+// Both directions are measured from the bound endpoint toward the hub.
+// Each arm can select at most one stored relationship per hub.
+@derive(Copy)
+priv struct PairShape { a: u64, b: u64, left: Direction, right: Direction }
+
+priv fn pair_shape(plan: MatchPlan) -> Option<PairShape> {
+    if !plan.fields.is_empty() || plan.segments.len() != 2 ||
+        plan.root.predicates.len() != 1 || plan.filters.len() != 1 { return .None }
+    let .Some(a) = primary_filter(plan.root) else { return .None }
+    let end = plan.filters[0]
+    if end.field.owner != .End || end.field.segment != 1 ||
+        end.field.key != "id" || end.predicate.op != .Eq { return .None }
+    let b: u64 = 0
+    if end.predicate.value is .UInt(n) { b = n }
+    else if end.predicate.value is .Int(n) {
+        if n < 0 { return .None }
+        b = n.to_u64()
+    } else { return .None }
+    .Some(PairShape { a, b, left: plan.segments[0].direction,
+        right: if plan.segments[1].direction == .In { .Out } else { .In } })
+}
+
+// Equal endpoint IDs alone do not rule out reciprocal edges or two labels.
+priv fn pair_reuses(plan: MatchPlan, pair: PairShape, hub: u64) -> bool {
+    pair.a == pair.b && plan.segments[0].label == plan.segments[1].label &&
+        (pair.left == pair.right || pair.a == hub)
+}
