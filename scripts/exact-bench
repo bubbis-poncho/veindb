@@ -2,6 +2,7 @@
 """Native comparisons. Pass a recorded JSONL file to replay gates offline."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
@@ -13,6 +14,7 @@ import tempfile
 FIXTURE = Path("scripts/exact-fixture.blood")
 VECTORS = ("uniform", "near", "overlap", "skew", "identical")
 SIZES = (100000, 1000000)
+POLICIES = ("packed", "bounded", "flat")
 COUNTS = dict(duplicates=(65536, 65410), unique=(1024, 1024),
               large=(100000000, 99980002), trails=(999000, 997002))
 
@@ -55,13 +57,21 @@ def run(stream):
         sp.run(["tar", "-xf", "-"], cwd=root, stdin=archive, check=True)
         (root / "pilot/main.blood").write_bytes(FIXTURE.read_bytes())
         sp.run(["blood", "--frozen", "build", "pilot.main", "--release", "-o", "./bench"], cwd=root, check=True)
-        record(rev=rev, cpu=cpu, platform=platform.platform(), compiler=cli("blood", "--version"),
+        record(rev=rev, cpu=cpu, cpus=len(os.sched_getaffinity(0)), platform=platform.platform(), compiler=cli("blood", "--version"),
                lock=digest(Path("package.lock")), engine=engine(), binary=digest(root/"bench"))
         for case, n, pair in cases():
             print(case, n, pair, flush=True)
             with tempfile.TemporaryDirectory() as folder:
                 result = json.loads(cli(str(root/"bench"), case, str(Path(folder)/"source"),
                                         "reverse" if pair%2 else "forward", str(n)))
+                if case in VECTORS:
+                    first = {}
+                    for j, scope in enumerate(("all", "filtered")):
+                        offset = (VECTORS.index(case) + j) % 3
+                        first[scope] = {mode: json.loads(cli(str(root/"bench"), mode,
+                                        str(Path(folder)/"source"), case, scope))
+                                        for mode in POLICIES[offset:] + POLICIES[:offset]}
+                    result["first"] = first
                 record(case=case, n=n, pair=pair, **result)
 
 
@@ -70,9 +80,24 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def positive(values):
+    return all(type(v) is int and v > 0 for v in values)
+
+
+def verify_first(row):
+    for i, scope in enumerate(("all", "filtered")):
+        trials = row["first"][scope]
+        hits = trials["packed"]["hits"]
+        require(len(hits) == 5 and len({hit["id"] for hit in hits}) == 5, "invalid top five")
+        for mode, reads in zip(POLICIES, (row["eligible"][i], row["reads"][i], 0)):
+            trial = trials[mode]
+            require(positive([trial["setup_ns"], trial["query_ns"]]) and trial["hits"] == hits
+                    and trial["reads"] == reads, "first query disagrees")
+
+
 def replay(path):
     header, *rows = [json.loads(line) for line in path.read_text().splitlines()]
-    require(header["compiler"].startswith("blood 0.0.28 ") and header["cpu"] and header["platform"]
+    require(header["compiler"].startswith("blood 0.0.28 ") and header["cpu"] and header["platform"] and positive([header["cpus"]])
             and re.fullmatch("[0-9a-f]{40}", header["rev"]) and re.fullmatch("[0-9a-f]{64}", header["binary"])
             and header["engine"] == engine() and header["lock"] == digest(Path("package.lock")), "wrong build")
     print(header)
@@ -82,10 +107,10 @@ def replay(path):
     for (name, n, pair), row in zip(schedule, rows):
         require((row["case"], row["n"], row["pair"]) == (name, n, pair), "out of order")
         ref, fast, flat = row["reference"], row["candidate"], row["flat"]
-        require(all(type(v) is int and v > 0 for v in ref + fast + flat), "bad time")
+        require(positive(ref + fast + flat), "bad time")
         if name in COUNTS:
             require((row["expected"], row["final_count"]) == COUNTS[name], "wrong count")
-            require(row["state_bytes"] > 0 and row["edit_ns"] > 0 and row["seed_ns"] > 0, "missing watch")
+            require(positive([row["state_bytes"], row["edit_ns"], row["seed_ns"]]), "missing watch")
             require(len(fast) == (1 if name == "trails" else 12), "wrong samples")
             print(name, "median ns", median(fast), "logical bytes", row["state_bytes"], "poll ns", row["edit_ns"])
             if name in ("duplicates", "unique"):
@@ -98,8 +123,9 @@ def replay(path):
                     len(fast) == len(ref) == 1, "wrong journal workload")
             cohorts[n].append(ref[0]/fast[0])
         else:
-            require(len(fast) == len(ref) == len(flat) == len(row["reads"]) == 16 and
+            require(positive([row["seed_ns"]]) and len(fast) == len(ref) == len(flat) == len(row["reads"]) == 16 and
                     row["eligible"] == [4096, 512]*8 and 0 < row["state_bytes"] < row["flat_bytes"], "wrong search")
+            verify_first(row)
             for i, reads in enumerate(row["reads"]):
                 require(type(reads) is int and 5 <= reads <= row["eligible"][i], "bad source reads")
             if name == "identical":

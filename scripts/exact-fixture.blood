@@ -217,10 +217,55 @@ priv fn vector_trial(mut db: vein.Database, shape: str, mut t: Trials)
     }
 }
 
+// A new process opens the same flushed store and builds exactly one
+// projection before its first query. OS page cache is deliberately untouched.
+@derive(std.Json)
+priv struct FirstQuery {
+    setup_ns: u64,
+    query_ns: u64,
+    reads: u64,
+    hits: Vec<vein.SearchHit>,
+}
+
+priv fn first_query(path: str, mode: str, shape: str, filtered: bool) -> FirstQuery
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let opts = vein.SearchOptions { kind: "Doc", vector_field: "vec", dimensions: 384, storage: .Packed }
+    if mode == "flat" { opts.storage = .Flat }
+    let policy = vein.SearchPolicy {}
+    if mode == "bounded" { policy.mode = .BoundedExact }
+    let id: u64 = if shape == "identical" { 0 } else if filtered { 4097 } else { 4096 }
+    let q = vein.SearchQuery { vector: synthetic(id,384,shape,400009), limit: 5 }
+    if filtered {
+        let ids: Vec<u64> = []
+        for j in 0..512 { ids.push(8*j) }
+        q.ids = .Some(move ids)
+    }
+    let work = vein.SearchWork {}
+    let start = std.perf.now_ns()
+    let db = vein.Database.open(path)?
+    {
+        errdefer db.close_quiet()
+        let index = db.search_index(opts)?
+        let ready = std.perf.now_ns()
+        let hits = db.search_with_policy(mut index,q,policy,mut work)?
+        let stop = std.perf.now_ns()
+        let expected: u64 = if filtered { 512 } else { 4096 }
+        if hits.len() != 5 || work.qualified != expected ||
+            (mode == "bounded" && work.strategy != .BoundedExact) { fail Failure.WrongResult }
+        db.close()?
+        return FirstQuery { setup_ns: ready-start, query_ns: stop-ready, reads: work.source_reads, hits: move hits }
+    }
+}
+
 pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let mode = args[0]
+        if mode == "flat" || mode == "bounded" || mode == "packed" {
+            let first = first_query(args[1],mode,args[2],args[3]=="filtered")?
+            std.sys.Stdio.write_out("${std.json.encode(first)}\n")?
+            return
+        }
         let t = Trials {}
         let db = vein.Database.create(args[1])?
         {
