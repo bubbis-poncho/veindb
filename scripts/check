@@ -7,5 +7,6 @@ blood --frozen lint
 scripts/lexical-check
 scripts/exact-bench-test
 scripts/graph-bench-test
+scripts/instance-bench-test
 blood --frozen build pilot.main --release -o ./vein-pilot
 scripts/smoke ./vein-pilot

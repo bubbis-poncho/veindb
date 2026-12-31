@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Check the frozen inputs and negative cases without requiring a native build."""
+import runpy
+b = runpy.run_path("scripts/instance-bench")
+meta = b["fixtures"]()
+
+
+def test(k,rows,valid):
+    try:
+        b["validate"](k,rows,meta,0)
+    except ValueError:
+        if not valid:
+            return
+        raise
+    if not valid:
+        raise AssertionError((k,rows))
+
+
+pair = dict(operator="rows",a=0,b=1,hops=2,rows=15,keys=15,witnesses=15,peak=2048,
+            dfs_default=True,dfs_work=256,joint_work=128,dfs=[4]*12,joint=[2]*12,adaptive=[],semi=[])
+group = dict(mode="g_hot",n=10000,peak=4000,matched=100000000,groups=10,baseline_fits=False,
+             keys=1,witnesses=10000,examined=20000,ordinary=[],stream=[],frequency=[22]*9)
+for key,row in (("small",pair),("g_hot",group)):
+    test(key,[row],True)
+    test(key,[dict(row,peak=67108865)],False)
+    test(key,[],False)
+for field,value in (("rows",14),("operator","general"),("joint",[1]*11),("dfs",[True]*12)):
+    test("small",[dict(pair,**{field:value})],False)
+for field,value in (("matched",100),("baseline_fits",True),("frequency",[0]*9)):
+    test("g_hot",[dict(group,**{field:value})],False)
+c = dict(rows=206,inputs=192,peak=20000,sort_bytes=3296,hash_bytes=4096,dedup_bytes=3296,
+         build_ns=12,ns=34,examined=1200,spill_bytes=0,input_bytes=8192)
+cycles = [dict(c,slot=i,plan=i or 3) for i in range(6)]
+cycles.append(dict(c,slot=6,plan=1,build_ns=0,spill_bytes=3708))
+test("cycle_skew",cycles,True)
+test("cycle_skew",cycles[:-1],False)
+test("cycle_skew",cycles[:-1]+[dict(cycles[-1],spill_bytes=0)],False)
+print("instance-bench-test passed")

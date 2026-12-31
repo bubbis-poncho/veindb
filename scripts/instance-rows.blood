@@ -139,3 +139,29 @@ pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError, vein.Query
     db.close()?
 }
 }
+
+priv fn changes(mut db: vein.Database, mode: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let buf = std.sys.Fs.read("$mode.bin")?
+    let n = std.bytes.load_u64_be(buf,0)
+    let files = std.bytes.load_u64_be(buf,8)
+    let m = std.bytes.load_u64_be(buf,16)
+    let batch = vein.Batch {}
+    for i in 0..n {
+        batch.vertices.push(vein.Vertex { id: i, kind: if i < files { "Project" } else { "Tech" } })
+    }
+    let at: u64 = 24
+    for _ in 0..m {
+        batch.edges.push(vein.Edge { src: std.bytes.load_u64_be(buf,at), label: "Uses",
+            dst: std.bytes.load_u64_be(buf,at+8) })
+        at += 16
+    }
+    db.commit(batch)?
+    db.flush()?
+    while at < buf.len() {
+        let t = row_trial(mut db,std.bytes.load_u64_be(buf,at),std.bytes.load_u64_be(buf,at+8),
+            std.bytes.load_u64_be(buf,at+16),std.bytes.load_u64_be(buf,at+24) == 4,false)?
+        std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+        at += 32
+    }
+}

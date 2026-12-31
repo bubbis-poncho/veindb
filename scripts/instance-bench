@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Measure a release archive on Poncho, or replay a saved JSONL file offline."""
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+from statistics import median
+import subprocess as sp
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0,str(Path("scripts").resolve()))
+from instance_fixtures import BASE, LAB, fixtures, regenerate, FROZEN, require
+
+PAIRS = ("small", "both", "same", "imports", "large", "wide", "reverse", "fan")
+GROUPS = {"g_real": (6935,6), "g_hot": (100000000,10), "g_empty": (0,0),
+          "g_unique": (2048,10), "g_skew": (67328,10), "g_repeat": (65536,10),
+          "g_null": (55296,4), "g_light": (4096,10)}
+PLANS = ("auto","expand","intersect","group","probeB","probeD","spill")
+
+
+def sha(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def engine():
+    paths = [Path(p) for p in ("workspace.blood","package.lock","scripts/graph-rss.c")]
+    for folder,pattern in (("graph","*.blood"),("pilot","*.blood"),("scripts","instance*"),
+                           (LAB,"*")):
+        paths += sorted(p for p in Path(folder).glob(pattern) if p.is_file())
+    return hashlib.sha256("".join(f"{p} {sha(p)}\n" for p in paths).encode()).hexdigest()
+
+
+def cases(meta,rep):
+    names = list(PAIRS)+list(GROUPS)+list(meta)
+    return names[::-1] if rep%2 else names
+
+
+def compile_engine(root, head):
+    root.mkdir()
+    with tempfile.TemporaryFile() as f:
+        sp.run(["git","archive",head],stdout=f,check=True)
+        f.seek(0)
+        sp.run(["tar","-xf","-"],stdin=f,cwd=root,check=True)
+    for src,dst in (("rows","main"),("groups","bench_groups"),("cycle","bench_cycle")):
+        (root/f"pilot/{dst}.blood").write_bytes(Path(f"scripts/instance-{src}.blood").read_bytes())
+    # Only the two reference implementations are injected into the engine.
+    # Neither affects dispatch through the production APIs under measurement.
+    with (root/"graph/relational_exec.blood").open("a") as f:
+        f.write("\n"+Path("scripts/instance-stream.blood").read_text().split("\n",1)[1])
+    lab = (LAB/"rows.blood").read_text()
+    controls = lab[lab.index("// A fixed four-hop"):]
+    controls = controls.replace("> 601","> 1357").replace("359 vertices","at most 519 vertices")
+    (root/"graph/bench_control.blood").write_text("namespace vein\n\n"+controls)
+    sp.run(["blood","--frozen","build","pilot.main","--release","-o","./bench"],cwd=root,check=True)
+    return root/"bench"
+
+
+def run(stream):
+    def cli(*args):
+        return sp.check_output(args,text=True).strip()
+
+    def save(data):
+        print(json.dumps(data,separators=(",",":")),file=stream,flush=True)
+
+    require(not cli("git","status","--porcelain","--untracked-files=no"), "tracked changes")
+    head = cli("git","rev-parse","HEAD")
+    require(regenerate() == json.loads(FROZEN.read_text()), "history inputs")
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        sp.run(["cc","-std=c11","-O2","-Wall","-Wextra","-Werror","scripts/graph-rss.c",
+                "-o",root/"rss"],check=True)
+        exe = compile_engine(root/"candidate",head)
+        cpu = next(l.split(":",1)[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines()
+                   if l.startswith("model name"))
+        meta = fixtures()
+        save(dict(rev=head,base=BASE,engine=engine(),lock=sha(Path("package.lock")),binary=sha(exe),
+                  cpu=cpu,host=platform.platform(),cpus=len(os.sched_getaffinity(0)),
+                  compiler=cli("blood","--version"),utc=datetime.now(timezone.utc).isoformat(),
+                  workloads=meta))
+        for rep in range(3):
+            fixtures(root,rep)
+            for case in cases(meta,rep):
+                print("trial",rep,case,flush=True)
+                with tempfile.TemporaryDirectory() as db:
+                    lines = sp.check_output([root/"rss",exe,case,Path(db)/"store"],cwd=root).splitlines()
+                save(dict(rep=rep,case=case,rss_kib=int(lines[-1]),rows=[json.loads(l) for l in lines[:-1]]))
+
+
+def integer(v):
+    return type(v) is int and v >= 0
+
+
+def validate(case,rows,meta,rep):
+    def times(row,key,n):
+        values = row[key]
+        require(type(values) is list and len(values)==n and all(integer(x) and x for x in values),
+                (case,key,"timing series"))
+
+    require(type(rows) is list and rows,(case,"empty trial"))
+    for row in rows:
+        require(integer(row["peak"]) and row["peak"] <= 67108864,(case,"peak"))
+    if case.startswith("cycle"):
+        m = meta[case]
+        require([r["slot"] for r in rows] == [(i+rep)%6 for i in range(6)]+[6],(case,"strategy order"))
+        for r in rows:
+            require(all(map(integer,r.values())) and r["ns"] > r["build_ns"] and
+                    r["rows"]==m["rows"] and r["examined"] <= 10000000 and
+                    r["peak"] >= max(r["hash_bytes"], r["dedup_bytes"], r["sort_bytes"],r["input_bytes"]),
+                    (case,"cycle result"))
+            if r["slot"]==6:
+                require(r["spill_bytes"]==18*m["rows"] and r["plan"]==1 and not r["build_ns"],"spill")
+            else:
+                require(r["inputs"]==m["edges"] and r["sort_bytes"]==16*m["rows"] and
+                        r["dedup_bytes"]>=r["sort_bytes"] and r["build_ns"] and not r["spill_bytes"] and
+                        (r["plan"]==r["slot"] if r["slot"] else r["plan"] in (3,4,5)),(case,"memory plan"))
+        return
+    if case in GROUPS:
+        r, = rows
+        require(r["mode"]==case and (r["matched"],r["groups"])==GROUPS[case] and
+                r["baseline_fits"] is (case!="g_hot") and r["peak"] and r["examined"] and
+                0 <= r["witnesses"] <= r["n"] and 0 <= r["keys"] <= r["n"],(case,"count"))
+        times(r,"ordinary",0 if case=="g_hot" else 9)
+        times(r,"stream",0 if case=="g_hot" else 9)
+        times(r,"frequency",9)
+        return
+    if case in PAIRS:
+        expected = [[int(case in ("imports","reverse")),
+                     3 if case=="imports" else int(case not in ("same","reverse")),
+                     1 if case=="imports" else 0 if case=="same" else 15,2]]
+    else:
+        expected = meta[case]["queries"]
+    require([[r["a"],r["b"],r["rows"],r["hops"]] for r in rows]==expected,(case,"ordered trail counts"))
+    for r in rows:
+        four = r["hops"]==4
+        require(type(r["dfs_default"]) is bool and r["dfs_work"]>0 and r["joint_work"]>0 and
+                integer(r["keys"]) and integer(r["witnesses"]),(case,"work"))
+        if four:
+            require(r["operator"] in ("probe","index","empty") and r["semi_work"] and r["adaptive_work"]
+                    and r["witnesses"]>=r["keys"],(case,"bridge"))
+        else:
+            require(r["operator"]=="rows" and r["keys"]==r["witnesses"]==r["rows"],(case,"pair"))
+        for k in ("dfs","joint","semi","adaptive"):
+            times(r,k,4 if four else 12 if k in ("dfs","joint") else 0)
+
+
+def replay(path):
+    head,*records = [json.loads(l) for l in path.read_text().splitlines()]
+    meta = fixtures()
+    require(head["base"]==BASE and head["engine"]==engine() and head["workloads"]==meta and
+            head["lock"]==sha(Path("package.lock")) and head["compiler"].startswith("blood 0.0.28 ") and
+            re.fullmatch("[0-9a-f]{40}",head["rev"]) and re.fullmatch("[0-9a-f]{64}",head["binary"]) and
+            head["cpu"] and head["host"] and head["utc"] and head["cpus"]>0,"source or build identity")
+    schedule = [(i,k) for i in range(3) for k in cases(meta,i)]
+    require([(r["rep"],r["case"]) for r in records]==schedule,"schedule")
+    by = {}
+    for trial in records:
+        k = trial["case"]
+        require(integer(trial["rss_kib"]) and trial["rss_kib"]>0,"rss")
+        validate(k,trial["rows"],meta,trial["rep"])
+        rows = trial["rows"]
+        if k.startswith("cycle"):
+            rows.sort(key=lambda r:r["slot"])
+        by.setdefault(k,[]).append(rows)
+
+    def series(case,i,key):
+        return median(v for trial in by[case] for v in trial[i][key])
+
+    def ratio(case,i,old,new):
+        return series(case,i,old)/series(case,i,new)
+
+    def paired(case,indices,old,new):
+        return median(ratio(case,i,old,new) for i in indices)
+
+    controls = {k:ratio(k,0,"dfs","joint") for k in PAIRS}
+    for k in PAIRS:
+        print(k, "pair speedup",round(controls[k],3))
+    for k in GROUPS:
+        med = {key:series(k,0,key) for key in ("ordinary","stream","frequency") if by[k][0][0][key]}
+        print(k,"median ns",med)
+    speed = dict(history=paired("history",range(0,48,2),"dfs","joint"),
+                 controls=median(1/v for v in controls.values()),
+                 grouped=ratio("g_real",0,"ordinary","frequency"),
+                 tiny=1/ratio("history",49,"dfs","adaptive"))
+    for k,indices in (("history",range(1,48,2)),("holdout",range(64)),("kv",range(16))):
+        for old in ("dfs","semi","joint"):
+            value = paired(k,indices,old,"adaptive")
+            print(k,"bridge vs",old,round(value,3))
+            if old=="semi":
+                speed["bridge_"+k] = value
+    for k in meta:
+        if k.startswith("cycle"):
+            ns = {plan:median(t[i]["ns"] for t in by[k]) for i,plan in enumerate(PLANS)}
+            print(k, "auto", PLANS[by[k][0][0]["plan"]], "median ns", ns)
+    print("verified",len(records),"processes",head["rev"],"max RSS KiB",max(r["rss_kib"] for r in records))
+    print("gates",speed,flush=True)
+    misses = [k for k,v in speed.items() if (v>1.05 if k in ("controls","tiny") else v<2)]
+    require(not misses,("performance gate missed",misses))
+
+
+if __name__=="__main__":
+    if len(sys.argv)==1:
+        path = Path("instance.jsonl")
+        with path.open("x") as f:
+            run(f)
+    else:
+        path = Path(sys.argv[1])
+    replay(path)
