@@ -108,6 +108,32 @@ test "group counts share live byte charges and retry without rereading on a tigh
     }
 }
 
+test "a late group budget failure discards staged rows and match counts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("group-retry")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "A", props: r#"{"k":7,"g":"x"}"# },
+            Vertex { id: 2, kind: "A", props: r#"{"k":8,"g":"y"}"# },
+            Vertex { id: 3, kind: "B", props: r#"{"k":7}"# },
+            Vertex { id: 4, kind: "B", props: r#"{"k":8}"# },
+        ] })?
+        let stmt = Select.prepare("SELECT A.g, COUNT(*) FROM A JOIN B ON A.k=B.k GROUP BY A.g")?
+        // The two inputs and frequencies cost 348 bytes. Each group adds 79.
+        let budget = QueryBudget { max_buffered_rows: 2, max_examined: 8, max_bytes: 506 }
+        let exact = check_group_parity(mut db,stmt,budget)?
+        assert exact.rows == [[.Text("x"),.UInt(1)],[.Text("y"),.UInt(1)]]
+        assert exact.observation.peak_bytes == 506 && exact.observation.witnesses == 2
+        budget.max_bytes -= 1
+        let retry = db.select(stmt,budget)?
+        assert retry.observation.operator == .General && retry.observation.fallback == .Budget
+        assert retry.rows == exact.rows && retry.stats == exact.stats
+        assert retry.stats.examined == 8 && retry.stats.matched == 2 && retry.stats.returned == 2
+    }
+}
+
 test "ten thousand matches per left row produce ten groups within default limits" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("group-large")?
