@@ -120,9 +120,9 @@ pub fn Database.poll_join(mut db: Database, mut w: JoinWatch, count: u64)
     let pos = end
     while pos > w.revision {
         pos -= 1
-        let events = db.changes(pos, 1)?
-        if events.len() != 1 { fail Error.Corrupt }
-        page.stage(w, events[0])?
+        let cached = watch_change(mut db,pos + 1)?
+        page.stage(w,cached.event)?
+        keep_change(mut db.watch_log,move cached)
     }
     join_repair(mut page, w)?
     publish_join(mut w, page, end)
