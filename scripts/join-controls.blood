@@ -15,5 +15,5 @@ pub fn Database.join_trial(db: Database, slot: u64, budget: CycleBudget,
         return db.cycle_packed(q,modes[slot-7],budget,cancel,each)
     }
     // Reference implementations with the original eight maps and per-A deduplication.
-    db.lab_each(q,slot-7,budget,cancel,each)
+    db.lab_each(q,slot-7,budget,cancel,each)?
 }

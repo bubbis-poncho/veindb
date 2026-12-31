@@ -36,8 +36,10 @@ There is no SQL or MATCH syntax for this operator.
 
 ## Choosing the work
 
-Every in-memory strategy builds both directions of all four input relations.
-The work includes repeated scans if multiple fields specify the same label.
+All in-memory plans read the four relations on every call. The work
+includes repeated scans if multiple fields specify the same label.
+The original plans index both directions. Packed builds smaller
+indexes specialized for this projection.
 Assign `CycleQuery.plan` to compare the following physical strategies.
 
 | Plan | Action |
@@ -47,6 +49,7 @@ Assign `CycleQuery.plan` to compare the following physical strategies.
 | `.ProbeB` | Project through B. For each distinct A,C candidate, probe the shorter D list against the other list until a witness is found. |
 | `.ProbeD` | Project through D, then probe the B lists in the same way. |
 | `.Group` | Group A and C witnesses separately by B,D. Expand the products only for common B,D groups and deduplicate the result. |
+| `.Packed` | Intersect two sets of C neighbors per A using sparse lists of 64-bit words. Store only nonempty result words. |
 | `.Auto` | Choose among ProbeB, ProbeD and Group from the observed degrees. This is the default. |
 
 For a shared corner B, multiply its counts of A and C neighbors. Summing
@@ -60,9 +63,35 @@ the expansion of common groups. A low score guarantees neither the fastest
 runtime nor a fit in memory.
 
 The [projected four-cycle in the paper](https://arxiv.org/html/2612.09217v2#S1.SS2)
-motivated this fixed query. These five operators use ordinary joins and
+motivated this fixed query. The physical plans use ordinary joins and
 observed degrees. The paper's multi-stage Tornado algorithm and its
 complexity guarantees are outside this prototype.
+
+## Packed execution
+
+Set `plan: .Packed` in the query above to opt in. Auto retains its
+original choices. The two plans can admit different requests under
+the same limits, so measure the budgets as well as elapsed time.
+
+Packed keeps the two outgoing lists for each A. It reads C → B in
+unsigned C order and assigns consecutive ranks to the distinct C IDs.
+A C missing from this scan cannot satisfy the query. The C → D scan
+reuses the same ranks, ignoring unranked IDs. The largest unsigned ID
+can therefore be the only rank in a tiny query. Each B and D has a
+list of occupied words. A word holds up to 64 target ranks.
+
+For each A in ascending order, Packed unions the words reachable
+through B. It keeps only the bits also reached through D. Repeated
+witnesses set the same bits. At up to 512 ranked targets it checks
+every word. Above that it tracks and sorts the positions touched by
+the first union. It stores each nonempty result word with its A and
+word position, accumulating the set-bit count before delivery. Reading
+the lowest set bit first and translating the rank back to the original
+ID gives ordered pairs without a global pair sort.
+
+The rank dictionary and all word lists live only for this call.
+Reopening the database or committing new edges requires no index
+maintenance. Results still have to fit in the requested budget.
 
 ## Explicit disk execution
 
@@ -117,8 +146,8 @@ Already delivered pairs remain observable if execution later fails.
   entry, during work in batches of 64 or after a disk page, and before
   each pair. The cancellation callback sees `QueryStats` with `.Scan`,
   the work count, the known distinct result count and rows delivered.
-- `max_bytes` defaults to 64 MiB of logical live payload. The in-memory
-  path charges 16 bytes per adjacency group plus eight per neighbor, in
+- `max_bytes` defaults to 64 MiB of logical live payload. The original
+  plans charge 16 bytes per adjacency group plus eight per neighbor, in
   each direction. Each B,D group costs 24 bytes plus eight per witness.
   Every distinct candidate or output pair costs 16 bytes in a set. After
   the input and candidate structures leave scope, a second 16 bytes per
@@ -144,6 +173,38 @@ Already delivered pairs remain observable if execution later fails.
 | `peak_bytes`, `hash_bytes`, `dedup_bytes`, `sort_bytes` | Peak live logical payload, peak logical hash entries, peak pair-set payload and sort vector bytes. These overlap and should not be added together. |
 | `spill_bytes` | Cumulative logical scratch writes, zero in memory. |
 
+### Packed accounting
+
+Each input entry costs one work unit. A source ID costs one unit to
+copy and one to visit. Initializing a pair of scratch words costs one
+unit, as does inspecting and clearing one position for a source.
+Each posting-list lookup, word read, sort comparison and nonempty
+word staged costs one unit. Delivering the set bits is outside
+`max_examined`, with a cancellation check before each pair.
+For Packed, `candidates` and `probes` count first- and second-side
+posting words respectively. `duplicates` counts rejected set insertions
+and stays zero because unions merge duplicate bits directly.
+
+| Packed observation | Meaning |
+|---|---|
+| `ranked_c`, `rank_bytes` | Distinct C → B sources. Each uses 24 bytes for a rank mapping and the reverse ID. |
+| `source_bytes` | Forward A lists, 16 bytes per group and eight per neighbor. |
+| `posting_words`, `posting_bytes` | Occupied words across B and D lists. Charge 16 bytes per list and 16 per occupied word. |
+| `scratch_bytes` | Eight bytes per A in A → B, plus 16 bytes per group of up to 64 ranked C IDs. Above 512 targets reserve eight more bytes per group for the touched positions. |
+| `output_words`, `result_bytes` | Nonempty result words staged at 24 bytes each. |
+| `starts_b`, `starts_d`, `empty_rows` | Numbers of rows driven from each side and sources from A → B with no answer. Packed drives from B for sources present on both sides. A row can start and still be empty. |
+| `lists_read`, `words_read` | Posting-list lookups including misses, and logical word reads across both sides. |
+| `sort_comparisons` | Comparisons while sorting sources and touched positions. |
+| `score_reads`, `binary_probes` | Reserved for comparisons of experimental routing policies. Both are zero for the public Packed policy. |
+
+These observations stay zero on other plans. Packed `input_bytes` sums
+`source_bytes`, `rank_bytes` and `posting_bytes`. Add `scratch_bytes`
+and `result_bytes` to obtain `peak_bytes`. The largest single sort
+vector is reported in `sort_bytes` and already included in scratch.
+
 [Regression tests](../graph/cycle_tests.blood) cover all two-vertex
 single-label relations, multiple witnesses, maximum IDs, missing labels,
 a skewed 16,900-pair result, cancellation, limits and scratch cleanup.
+[Packed tests](../graph/cycle_packed_tests.blood) include two-label
+literal enumeration, word boundaries, malformed adjacency, mutation,
+reopen, disk comparison and exact work and payload limits.

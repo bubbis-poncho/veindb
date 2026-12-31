@@ -1,0 +1,418 @@
+namespace vein
+
+priv fn packed_cycle_query() -> CycleQuery {
+    CycleQuery { ab: "R", cb: "S", cd: "T", ad: "U", plan: .Packed }
+}
+
+priv fn packed_label_edge(mask: u64, x: u64, y: u64) -> bool {
+    (mask & (1u64 << (x*2+y))) != 0
+}
+
+// Execute the four-variable predicate literally. Each mask describes an
+// independent two-vertex relation. Repeated labels can fill multiple roles.
+priv fn packed_literal(ab: u64, cb: u64, cd: u64, ad: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for a in 0..2 {
+        for c in 0..2 {
+            let yes = false
+            for b in 0..2 {
+                for d in 0..2 {
+                    if packed_label_edge(ab,a,b) && packed_label_edge(cb,c,b) &&
+                       packed_label_edge(cd,c,d) && packed_label_edge(ad,a,d) { yes = true }
+                }
+            }
+            if yes { ids.push(a); ids.push(c) }
+        }
+    }
+    ids
+}
+
+priv fn packed_change_mask(mut edit: Batch, label: str, prior: u64, now: u64) {
+    for src in 0..2 {
+        for dst in 0..2 {
+            let e = Edge { src, dst, label: label.clone() }
+            let old = packed_label_edge(prior,src,dst)
+            let new = packed_label_edge(now,src,dst)
+            if old && !new { edit.unlinks.push(e) }
+            if !old && new { edit.edges.push(e) }
+        }
+    }
+}
+
+test "packed projections match all pairs of two-vertex relations and repeated labels" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("packed-labels")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [Vertex { id: 0, kind: "P" }, Vertex { id: 1, kind: "P" }] })?
+        let both = CycleQuery { ab: "L", cb: "M", cd: "L", ad: "M", plan: .Packed }
+        let one = CycleQuery { ab: "L", cb: "L", cd: "L", ad: "L", plan: .Packed }
+        let modes: Vec<PackedMode> = [.FullB,.FullD,.TouchedB,.TouchedD,.Local,.Binary]
+        for mask in 0..256 {
+            let l = mask/16
+            let m = mask%16
+            if mask > 0 {
+                let edit = Batch {}
+                packed_change_mask(mut edit,"L",(mask-1)/16,l)
+                packed_change_mask(mut edit,"M",(mask-1)%16,m)
+                db.commit(edit)?
+            }
+            let expected = packed_literal(l,m,l,m)
+            let actual: Vec<u64> = []
+            let r = db.cycle_each(both,CycleBudget {},{ _ => false },{ a,c =>
+                actual.push(a)
+                actual.push(c)
+                true
+            })?
+            assert r.plan == .Packed && !r.stopped && r.returned == r.distinct_pairs
+            assert actual == expected && r.returned*2 == expected.len()
+            for mode in modes {
+                actual.clear()
+                let result = db.cycle_packed(both,mode,CycleBudget {},{ _ => false },{ a,c =>
+                    actual.push(a)
+                    actual.push(c)
+                    true
+                })?
+                assert actual == expected && result.returned == r.returned
+            }
+            if m == 0 {
+                actual.clear()
+                let same = db.cycle_each(one,CycleBudget {},{ _ => false },{ a,c =>
+                    actual.push(a)
+                    actual.push(c)
+                    true
+                })?
+                assert actual == packed_literal(l,l,l,l) && same.returned*2 == actual.len()
+            }
+        }
+    }
+}
+
+priv fn packed_rank_id(i: u64, n: u64) -> u64 {
+    if i == n-1 { std.u64.MAX } else { i*4294967311 }
+}
+
+// All C share B=0 and D=MAX. Each also has its unique B and D. Two
+// auxiliary B keys deliberately visit the last rank before the first.
+priv fn packed_seed_ranks(mut db: Database, n: u64) needs { std.sys.Fs } fails { Error,kv.Error } {
+    let batch = Batch {}
+    let last = std.u64.MAX
+    for i in 0..n {
+        let id = packed_rank_id(i,n)
+        batch.vertices.push(Vertex { id, kind: "Node" })
+        batch.edges.push(Edge { src: id, dst: 0, label: "S" })
+        batch.edges.push(Edge { src: id, dst: last, label: "T" })
+        if id != 0 { batch.edges.push(Edge { src: id, dst: id, label: "S" }) }
+        if id != last { batch.edges.push(Edge { src: id, dst: id, label: "T" }) }
+    }
+    for i in 1..7 { batch.vertices.push(Vertex { id: i, kind: "Node" }) }
+    batch.edges.push(Edge { src: last, dst: 5, label: "S" })
+    batch.edges.push(Edge { src: 0, dst: 6, label: "S" })
+    // A C appearing on the second arm alone has no first rank.
+    batch.edges.push(Edge { src: 1, dst: last, label: "T" })
+    for src in [0u64,1,last] {
+        batch.edges.push(Edge { src, dst: src, label: "R" })
+        batch.edges.push(Edge { src, dst: src, label: "U" })
+    }
+    for dst in [0u64,last] {
+        batch.edges.push(Edge { src: 2, dst, label: "R" })
+        batch.edges.push(Edge { src: 2, dst, label: "U" })
+    }
+    batch.edges.push(Edge { src: 3, dst: last, label: "R" })
+    batch.edges.push(Edge { src: 3, dst: 0, label: "U" })
+    batch.edges.push(Edge { src: 4, dst: 5, label: "R" })
+    batch.edges.push(Edge { src: 4, dst: 6, label: "R" })
+    batch.edges.push(Edge { src: 4, dst: last, label: "U" })
+    db.commit(batch)?
+}
+
+priv fn packed_rank_answers(n: u64) -> Vec<u64> {
+    let ids: Vec<u64> = [0,0]
+    for i in 0..n {
+        ids.push(2)
+        ids.push(packed_rank_id(i,n))
+    }
+    for id in [4u64,0,4,std.u64.MAX,std.u64.MAX,std.u64.MAX] { ids.push(id) }
+    ids
+}
+
+test "packed cycles sort unsigned ranks, deduplicate witnesses and clear row scratch at word boundaries" {
+    provide { std.sys.Host } {
+        let q = packed_cycle_query()
+        let modes: Vec<PackedMode> = [.FullB,.FullD,.TouchedB,.TouchedD,.Local,.Binary]
+        for n in [63u64,64,65,511,512,513,577] {
+            let tmp = std.r#test.TempDir.with_prefix("packed-width")?
+            defer tmp.close_quiet()
+            let db = Database.create(tmp.join("source")?)?
+            defer db.close_quiet()
+            packed_seed_ranks(mut db,n)?
+            let expected = packed_rank_answers(n)
+            let actual: Vec<u64> = []
+            let r = db.cycle_each(q,CycleBudget {},{ _ => false },{ a,c =>
+                actual.push(a)
+                actual.push(c)
+                true
+            })?
+            assert actual == expected && r.returned == n+4 && r.ranked_c == n
+            assert r.output_words == (n+63)/64 + (if n > 64 { 4 } else { 3 })
+            assert r.score_reads == 0 && r.binary_probes == 0 && r.spill_bytes == 0
+            assert r.plan == .Packed && r.sort_comparisons > 0
+            assert r.scratch_bytes == 6*8 + ((n+63)/64)*(if n > 512 { 24 } else { 16 })
+            assert r.starts_b == 6 && r.starts_d == 0 && r.empty_rows == 2
+            for mode in modes {
+                actual.clear()
+                let other = db.cycle_packed(q,mode,CycleBudget {},{ _ => false },{ a,c =>
+                    actual.push(a)
+                    actual.push(c)
+                    true
+                })?
+                assert actual == expected && other.distinct_pairs == n+4 && other.returned == n+4
+                assert other.output_words == r.output_words && other.input_bytes == r.input_bytes
+                if mode == .Local || mode == .Binary {
+                    assert other.score_reads > 0
+                    if n > 64 { assert other.starts_b > 0 && other.starts_d > 0 }
+                } else { assert other.score_reads == 0 }
+                if mode == .Binary && n >= 513 { assert other.binary_probes > 0 }
+            }
+        }
+    }
+}
+
+test "packed plans charge ranks and staged results, refuse short budgets and cancel before and during delivery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("packed-budget")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        packed_seed_ranks(mut db,577)?
+        let q = packed_cycle_query()
+        let expected = packed_rank_answers(577)
+        let actual: Vec<u64> = []
+        let progress: Vec<u64> = []
+        let r = db.cycle_each(q,CycleBudget {},{ s =>
+            if s.returned == 0 { progress.push(s.examined) }
+            false
+        },{ a,c =>
+            actual.push(a)
+            actual.push(c)
+            true
+        })?
+        assert actual == expected && r.returned == 581 && r.distinct_pairs == 581
+        assert r.inputs == 4*577+16 && r.source_bytes == 16*12+8*15
+        assert r.posting_words == 2*577+2*10 && r.rank_bytes == 24*577
+        assert r.posting_bytes == (2*577+2+r.posting_words)*16
+        assert r.input_bytes == r.source_bytes+r.rank_bytes+r.posting_bytes
+        assert r.result_bytes == 14*24
+        assert r.peak_bytes == r.input_bytes+r.scratch_bytes+r.result_bytes
+        // Six root copies, six visits, ten initialized word pairs and
+        // 10+0+10+1+2+1 finalizations. Fourteen output words are staged.
+        assert r.lists_read == 14 && r.candidates == 25 && r.probes == 33 && r.words_read == 58
+        assert r.examined == r.inputs+12+10+14+58+24+14+r.sort_comparisons
+        assert progress[0] == 0 && progress[progress.len()-1] == r.examined
+        for i in 1..progress.len() {
+            assert progress[i] >= progress[i-1] && progress[i]-progress[i-1] <= 64
+        }
+        let exact = CycleBudget { max_bytes: r.peak_bytes, max_examined: r.examined }
+        let early = db.cycle_each(q,exact,{ _ => false },{ _,_ => false })?
+        assert early.returned == 1 && early.stopped && early.distinct_pairs == r.distinct_pairs
+        assert early.examined == r.examined && early.peak_bytes == r.peak_bytes
+        for budget in [CycleBudget { max_bytes: r.peak_bytes-1 }, CycleBudget { max_examined: r.examined-1 },
+            CycleBudget { max_bytes: 0 }, CycleBudget { max_examined: 0 }] {
+            let calls: u64 = 0
+            let refused = try {
+                let _ = db.cycle_each(q,budget,{ _ => false },{ _,_ => calls += 1; true })?
+                false
+            } catch { Error.TooLarge => true, e => fail e }
+            assert refused && calls == 0
+        }
+        for at in progress {
+            let calls: u64 = 0
+            let stopped = try {
+                let _ = db.cycle_each(q,exact,{ s => s.examined == at },{ _,_ => calls += 1; true })?
+                false
+            } catch {
+                QueryCancelled { stats } => stats.examined == at && stats.returned == 0
+                e => fail e
+            }
+            assert stopped && calls == 0
+        }
+        for stop in [0u64,1,63,64,65,580] {
+            let calls: u64 = 0
+            let stopped = try {
+                let _ = db.cycle_each(q,exact,{ s => s.matched == 581 && s.returned == stop },
+                    { _,_ => calls += 1; true })?
+                false
+            } catch {
+                QueryCancelled { stats } => stats.matched == 581 && stats.returned == stop
+                e => fail e
+            }
+            assert stopped && calls == stop
+        }
+    }
+}
+
+// Cross-check all public in-memory plans and the explicit disk operator
+// against the expected values for the current committed revision.
+priv fn packed_compare_revision(mut db: Database, scratch: str, expected: Vec<u64>)
+    needs { std.sys.Fs } fails { Error,kv.Error,QueryCancelled,std.sys.IoError } {
+    let q = packed_cycle_query()
+    let actual: Vec<u64> = []
+    let plans: Vec<CyclePlan> = [.Packed,.Expand,.ProbeB,.ProbeD,.Group,.Intersect,.Auto]
+    for plan in plans {
+        actual.clear()
+        q.plan = plan
+        let stats = db.cycle_each(q,CycleBudget {},{ _ => false },{ a,c =>
+            actual.push(a)
+            actual.push(c)
+            true
+        })?
+        if actual != expected || stats.returned*2 != expected.len() || stats.stopped ||
+            stats.returned != stats.distinct_pairs { fail Error.Corrupt }
+        if plan == .Auto {
+            if stats.plan != .ProbeB && stats.plan != .ProbeD && stats.plan != .Group { fail Error.Corrupt }
+        } else if plan != stats.plan { fail Error.Corrupt }
+    }
+    actual.clear()
+    q.plan = .Auto
+    let disk = db.cycle_spill_each(scratch,q,CycleBudget { max_bytes: 48 },{ _ => false },{ a,c =>
+        actual.push(a)
+        actual.push(c)
+        true
+    })?
+    if actual != expected || disk.returned*2 != expected.len() || disk.plan != .Expand ||
+        std.sys.Fs.exists(scratch)? { fail Error.Corrupt }
+}
+
+test "packed results follow relabel, unlink, relink, deletion, rank change, reopen and clear" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("packed-revisions")?
+        defer tmp.close_quiet()
+        let path = tmp.join("source")?
+        let scratch = tmp.join("scratch")?
+        let db = Database.create(path)?
+        {
+            errdefer db.close_quiet()
+            let batch = Batch {}
+            for id in 0..5 { batch.vertices.push(Vertex { id, kind: "Node" }) }
+            batch.edges.push(Edge { src: 0, label: "R", dst: 3 })
+            batch.edges.push(Edge { src: 0, label: "U", dst: 4 })
+            for src in [1u64,2] {
+                batch.edges.push(Edge { src, label: "S", dst: 3 })
+                batch.edges.push(Edge { src, label: "T", dst: 4 })
+            }
+            db.commit(batch)?
+            packed_compare_revision(mut db,scratch,[0,1,0,2])?
+            let invalid = try {
+                let _ = db.cycle_spill_each(scratch,packed_cycle_query(),CycleBudget {},
+                    { _ => false },{ _,_ => true })?
+                false
+            } catch { Error.InvalidRecord => true, e => fail e }
+            assert invalid && !std.sys.Fs.exists(scratch)?
+            let s = Edge { src: 1, label: "S", dst: 3 }
+            let other = Edge { src: 1, label: "Other", dst: 3 }
+            db.commit(Batch { edges: [other.clone()], unlinks: [s.clone()] })?
+            packed_compare_revision(mut db,scratch,[0,2])?
+            let t = Edge { src: 2, label: "T", dst: 4 }
+            db.commit(Batch { unlinks: [t.clone()] })?
+            packed_compare_revision(mut db,scratch,[])?
+            db.commit(Batch { edges: [s,t], unlinks: [other] })?
+            packed_compare_revision(mut db,scratch,[0,1,0,2])?
+            db.remove(1,.Cascade)?
+            packed_compare_revision(mut db,scratch,[0,2])?
+            db.flush()?
+        }
+        db.close()?
+        let after = Database.open(path)?
+        defer after.close_quiet()
+        packed_compare_revision(mut after,scratch,[0,2])?
+        after.commit_with(Batch {},[0,2,3,4],.Cascade)?
+        packed_compare_revision(mut after,scratch,[])?
+        let empty = after.cycle_each(packed_cycle_query(),CycleBudget { max_bytes: 0, max_examined: 0 },
+            { _ => false },{ _,_ => false })?
+        assert empty.examined == 0 && empty.peak_bytes == 0 && !empty.stopped
+    }
+}
+
+test "packed cycles validate all labels and reject malformed adjacency keys before any results" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("packed-corrupt")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let q = packed_cycle_query()
+        q.ad = ""
+        let invalid = try {
+            let _ = db.cycle_each(q,CycleBudget {},{ _ => false },{ _,_ => false })?
+            false
+        } catch { Error.InvalidRecord => true, e => fail e }
+        assert invalid
+        q.ad = "U"
+        packed_seed_ranks(mut db,65)?
+        for label in ["R","S","T","U"] {
+            let malformed = relation(label,.Out)?
+            malformed.push_u64_be(std.u64.MAX)
+            let callbacks: u64 = 0
+            db.raw.put(malformed,b"")?
+            let failed = try {
+                let _ = db.cycle_each(q,CycleBudget {},{ _ => false },{ _,_ => callbacks += 1; true })?
+                false
+            } catch { Error.Corrupt => true, e => fail e }
+            assert failed && callbacks == 0
+            db.raw.delete(malformed)?
+        }
+    }
+}
+
+test "packed remains opt-in when an existing Auto budget admits only the grouped route" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("packed-admission")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for src in 0..130 {
+            batch.vertices.push(Vertex { id: src, kind: "Node" })
+            // A and C must agree on parity via B and disagree via D.
+            for label in ["R","S","T"] {
+                batch.edges.push(Edge { src, label: label.clone(), dst: src%2 })
+            }
+            batch.edges.push(Edge { src, label: "U", dst: 1-src%2 })
+        }
+        db.commit(batch)?
+        let q = packed_cycle_query()
+        q.plan = .Auto
+        let tight = CycleBudget { max_examined: 1306 }
+        let auto = db.cycle_each(q,tight,{ _ => false },{ _,_ => false })?
+        assert auto.plan == .Group && auto.examined == 1306 && auto.distinct_pairs == 0
+        assert auto.source_bytes == 0 && auto.ranked_c == 0
+        q.plan = .Packed
+        let refused = try {
+            let _ = db.cycle_each(q,tight,{ _ => false },{ _,_ => false })?
+            false
+        } catch { Error.TooLarge => true, e => fail e }
+        assert refused
+        let packed = db.cycle_each(q,CycleBudget {},{ _ => false },{ _,_ => false })?
+        assert packed.plan == .Packed && packed.empty_rows == 130 && packed.distinct_pairs == 0
+        assert packed.examined > tight.max_examined && !packed.stopped
+    }
+}
+
+test "packed width and cardinality overflow refuse before allocation or delivery" {
+    let w = CycleWork { budget: CycleBudget { max_bytes: std.u64.MAX }, stats: CycleStats { plan: .Packed } }
+    let too_wide = try {
+        let _ = cycle_packed_row(std.u64.MAX,true,mut w,{ _ => false })?
+        false
+    } catch { Error.TooLarge => true, e => fail e }
+    assert too_wide && w.used == 0
+    let row = cycle_packed_row(1,false,mut w,{ _ => false })?
+    row.seen[0] = 3
+    row.hit[0] = 3
+    w.stats.distinct_pairs = std.u64.MAX-1
+    let hits: Vec<CyclePackedHit> = []
+    let too_many = try {
+        cycle_packed_stage(0,mut row,mut hits,mut w,{ _ => false })?
+        false
+    } catch { Error.TooLarge => true, e => fail e }
+    assert too_many && hits.is_empty()
+}

@@ -44,6 +44,7 @@ EXTRA = {
     "history": {"Historical.query"},
 }
 PUBLIC = re.compile(rb"(?m)^pub fn ([A-Za-z0-9_.]+)\(")
+PRIVATE = re.compile(rb"(?m)^priv fn ([A-Za-z0-9_.]+)\(")
 NAME = re.compile(rb'^@\.fn_([0-9a-f]{32}) = .*c"(vein:vein|profiles:profiles)\.([^"\\]+)\\00"')
 SYMBOL = re.compile(rb'@blood\$(vein_vein|profiles_profiles)\.([^ (]+)\$([a-f0-9]{32})\(')
 
@@ -88,6 +89,9 @@ def surfaces():
     check({"Database.projection_owner", "Database.changed_vertices", "Database.visit_vertices"} <=
           public.get("projection_source", set()), "missing lexical bridge entry points")
     result["projection_source"] = public["projection_source"]
+    # Even the graph traversal profile does not call either cycle entry point.
+    result["projected_cycle"] = {"Database.cycle_each", "Database.cycle_spill_each"}
+    check(result["projected_cycle"] <= result["graph"], "missing cycle APIs")
     # Even a basic vector consumer must eliminate the independent batch
     # and mathematical ranking code when it only uses scalar search.
     for feature, modules, required in [
@@ -101,6 +105,15 @@ def surfaces():
         check(required <= apis, f"missing {feature} APIs")
         result[feature] = apis
     return result, known
+
+
+def packed_helpers():
+    # Packed dispatch shares cycle_each with the other physical plans.
+    # Check every helper as well as both public entry points.
+    helpers = {m.decode() for path in (ROOT / "graph").glob("cycle_packed*.blood")
+               if not path.stem.endswith("_tests") for m in PRIVATE.findall(path.read_bytes())}
+    check("Database.cycle_packed" in helpers, "missing packed cycle implementation")
+    return helpers
 
 
 def resolve_definitions(names, definitions, profile):
@@ -157,7 +170,7 @@ def inventory(folder: Path, profile: str):
     return emitted, len(shards), len(definitions)
 
 
-def run(profile, groups, known):
+def run(profile, groups, known, packed):
     entry = f"profiles.{profile}.main"
     with tempfile.TemporaryDirectory(prefix=".modularity-", dir=ROOT) as temp:
         output = Path(temp) / "ir"
@@ -172,11 +185,13 @@ def run(profile, groups, known):
     check(required <= emitted, f"{entry}: missing positive controls {sorted(required - emitted)}")
     forbidden = set().union(*(names for label, names in groups.items() if label != profile))
     check(not forbidden & emitted, f"{entry}: optional API leak {sorted(forbidden & emitted)}")
+    check(not packed & emitted, f"{entry}: packed cycle helper leak {sorted(packed & emitted)}")
     present = emitted & known
     print(f"{entry}: {len(present)} public definitions, {len(forbidden)} optional APIs excluded", file=sys.stderr)
     return {
         "entry": entry, "shards": shards, "specializations_including_client": definitions,
         "public_definitions": sorted(present), "forbidden_apis_checked": len(forbidden),
+        "packed_helpers_excluded": len(packed),
         "passed": True,
     }
 
@@ -187,13 +202,15 @@ def main():
     check(set(requested) <= REQUIRED.keys(), "choose from " + ", ".join(REQUIRED))
     initial = source()
     groups, known = surfaces()
+    packed = packed_helpers()
     version = subprocess.check_output(["blood", "--version"], cwd=ROOT, text=True).strip()
-    results = {name: run(name, groups, known) for name in ["minimal", *requested]}
+    results = {name: run(name, groups, known, packed) for name in ["minimal", *requested]}
     check(source() == initial, "inputs changed during compilation")
     print(json.dumps({
         "compiler": version, "source_sha256": initial, "mode": "blood --frozen build --emit=ir",
         "complete_matrix": set(requested) == REQUIRED.keys(),
         "feature_apis": {name: sorted(group) for name, group in groups.items()},
+        "packed_cycle_helpers": sorted(packed),
         "positive_controls": {name: sorted(group) for name, group in REQUIRED.items()},
         "profiles": results,
     }, indent=2))
