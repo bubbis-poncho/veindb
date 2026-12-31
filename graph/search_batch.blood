@@ -1,0 +1,281 @@
+namespace vein
+
+/// Native exact vector search on a single current index. The packed pending
+/// target is automatic (0), 512 or 2048 pairs. A row is never split.
+@derive(Copy)
+pub struct SearchBatchOptions {
+    pub budget: QueryBudget = QueryBudget {},
+    pub pending_limit: u64 = 0,
+}
+
+/// hits, work and ambiguous follow input order. For packed indexes,
+/// work[j].source_reads counts the full scores required by query j.
+/// source_reads here counts actual gets across the entire request.
+pub struct SearchBatchResult {
+    pub hits: Vec<Vec<SearchHit>> = [],
+    pub work: Vec<SearchWork> = [],
+    pub ambiguous: Vec<u64> = [],
+    pub groups: u64 = 0,
+    pub source_reads: u64 = 0,
+    pub examined: u64 = 0,
+    pub peak_bytes: u64 = 0,
+    pub peak_rows: u64 = 0,
+    pub peak_pending: u64 = 0,
+    pub pending_limit: u64 = 0,
+}
+
+priv struct BatchLane {
+    unit: Vec<f64>,
+    norm: QueryNorm,
+    hits: Vec<SearchHit> = [],
+    floors: Vec<f64> = [],
+    work: SearchWork = SearchWork {},
+    ambiguous: u64 = 0,
+}
+
+@derive(Copy)
+priv struct BatchRange { first: u64, end: u64 }
+
+@derive(Copy)
+priv struct BatchPlan {
+    budget: QueryBudget,
+    packed: bool,
+    bounded: bool,
+    bytes: u64 = 0,
+    rows: u64 = 0,
+    pending_limit: u64 = 0,
+    pending_slots: u64 = 0,
+}
+
+priv fn BatchPlan.reserve(mut p: BatchPlan, rows: u64, count: u64, size: u64) fails { Error } {
+    if rows > p.budget.max_buffered_rows - p.rows || count > (p.budget.max_bytes - p.bytes) / size {
+        fail Error.TooLarge
+    }
+    p.rows += rows
+    p.bytes += count * size
+}
+
+// Reserve all simultaneously live capacity before normalizing the first
+// query. Clamp each k to a bound on the number of possible distinct hits.
+// Only one filter is materialized at a time. Charge duplicate IDs too.
+priv fn batch_plan(index: SearchIndex, queries: Vec<SearchQuery>, options: SearchBatchOptions)
+    -> BatchPlan fails { Error } {
+    if queries.is_empty() || queries.len() > 32 ||
+       (options.pending_limit != 0 && options.pending_limit != 512 && options.pending_limit != 2048) {
+        fail Error.InvalidLimit
+    }
+    let dims = index.options.dimensions
+    let packed = index.options.storage == .Packed || index.options.storage == .HnswPacked
+    let plan = BatchPlan { budget: options.budget, packed, bounded: packed && dims <= MAX_BOUNDED_DIMENSIONS }
+    let filter: u64 = 0
+    let pairs: u64 = 0
+    let ranks: u64 = 0
+    let scans: u64 = 0
+    for q in queries {
+        check_search_limits(q)?
+        if q.vector.is_empty() || !q.text.is_empty() || q.vector.len() != dims { fail Error.InvalidRecord }
+        if q.ef != 0 { fail Error.InvalidLimit }
+        let count = index.graph.nodes.len()
+        let visits = count
+        if q.ids is .Some(ids) {
+            visits = ids.len()
+            filter = std.num.max(filter, visits)
+            count = std.num.min(count, visits)
+        }
+        if visits > options.budget.max_examined - scans { fail Error.TooLarge }
+        scans += visits
+        let k = std.num.min(q.limit, count)
+        // Query state, output descriptors and work counters, normalized
+        // coordinates, ranked hits and (only on bounded scans) rank floors.
+        plan.reserve(1, 1, 384)?
+        plan.reserve(0, dims, 8)?
+        plan.reserve(k, k, 32)?
+        if plan.bounded { plan.reserve(k, k, 8)? }
+        pairs += std.num.min(count, 2079 - pairs)
+        ranks += std.num.min(k, 256 - ranks)
+    }
+    plan.reserve(filter, filter, 8)?
+    if packed && pairs > 0 {
+        // Source record, parsed coordinates and normalized coordinates.
+        // The variable-length record allowance is checked at each get.
+        plan.reserve(3, dims, 16)?
+        let target = options.pending_limit
+        if target == 0 {
+            let large = std.num.min(pairs, 2047 + queries.len())
+            target = if ranks == 256 && large <= plan.budget.max_buffered_rows - plan.rows &&
+                large <= (plan.budget.max_bytes - plan.bytes)/32 { 2048 } else { 512 }
+        }
+        plan.pending_limit = target
+        plan.pending_slots = std.num.min(pairs, target - 1 + queries.len())
+        plan.reserve(plan.pending_slots, plan.pending_slots, 32)?
+    }
+    plan
+}
+
+priv fn batch_lane(q: SearchQuery, index: SearchIndex, bounded: bool) -> BatchLane fails { Error } {
+    let unit = unit_vector(q.vector)?
+    let norm = QueryNorm { upper: 0.0, guard: 0.0 }
+    let work = SearchWork {}
+    if bounded {
+        let squares: f64 = 0.0
+        for v in unit { squares += v * v }
+        let guard = packed_guard(unit.len())
+        norm = QueryNorm { upper: upper_norm(squares, guard), guard }
+        work.strategy = .BoundedExact
+    }
+    let k = std.num.min(q.limit, index.graph.nodes.len())
+    if q.ids is .Some(ids) { k = std.num.min(k, ids.len()) }
+    BatchLane {
+        unit: move unit, norm, work: move work,
+        hits: Vec.with_capacity(k), floors: Vec.with_capacity(if bounded { k } else { 0 }),
+    }
+}
+
+priv fn batch_poll(out: SearchBatchResult, cancel: (QueryStats) -> bool) fails { QueryCancelled } {
+    let stats = QueryStats { plan: .Scan, examined: out.examined }
+    if cancel(stats) { fail QueryCancelled { stats } }
+}
+
+priv fn batch_tick(mut out: SearchBatchResult, plan: BatchPlan, count: u64,
+    cancel: (QueryStats) -> bool) fails { Error, QueryCancelled } {
+    if count > plan.budget.max_examined - out.examined { fail Error.TooLarge }
+    out.examined += count
+    batch_poll(out, cancel)?
+}
+
+priv fn batch_hit(mut lane: BatchLane, q: SearchQuery, id: u64, score: f64) {
+    policy_hit(mut lane.hits, q, id, score, mut lane.work)
+}
+
+// Keep independent left-to-right accumulators. Reassociation across
+// coordinates would change the reference score and potentially the order.
+@derive(Copy)
+priv struct BatchFour { a: f64, b: f64, c: f64, d: f64 }
+
+priv fn batch_four(node: VectorNode, qa: Vec<f64>, qb: Vec<f64>, qc: Vec<f64>, qd: Vec<f64>,
+    packed: bool) -> BatchFour {
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    let c: f64 = 0.0
+    let d: f64 = 0.0
+    for i in 0..qa.len() {
+        let x = if packed { (node.packed[i].to_f64() - 128.0) * node.gain } else { node.full[i] }
+        a += x * qa[i]
+        b += x * qb[i]
+        c += x * qc[i]
+        d += x * qd[i]
+    }
+    BatchFour {
+        a: std.num.clamp<f64>(a, -1.0, 1.0), b: std.num.clamp<f64>(b, -1.0, 1.0),
+        c: std.num.clamp<f64>(c, -1.0, 1.0), d: std.num.clamp<f64>(d, -1.0, 1.0),
+    }
+}
+
+priv fn batch_flat(node: VectorNode, id: u64, queries: Vec<SearchQuery>, group: BatchRange,
+    mut lanes: Vec<BatchLane>) fails { Error } {
+    if node.full.len() != lanes[group.first].unit.len() { fail Error.Corrupt }
+    let j = group.first
+    while j + 4 <= group.end {
+        let v = batch_four(node, lanes[j].unit, lanes[j+1].unit, lanes[j+2].unit, lanes[j+3].unit, false)
+        batch_hit(mut lanes[j], queries[j], id, v.a)
+        batch_hit(mut lanes[j+1], queries[j+1], id, v.b)
+        batch_hit(mut lanes[j+2], queries[j+2], id, v.c)
+        batch_hit(mut lanes[j+3], queries[j+3], id, v.d)
+        j += 4
+    }
+    while j < group.end {
+        let score = cosine(node, lanes[j].unit)
+        batch_hit(mut lanes[j], queries[j], id, score)
+        j += 1
+    }
+}
+
+priv fn batch_visit(mut db: Database, index: SearchIndex, queries: Vec<SearchQuery>, group: BatchRange,
+    n: u64, plan: BatchPlan, mut lanes: Vec<BatchLane>, mut pending: Vec<BatchPending>,
+    mut out: SearchBatchResult, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let node = index.graph.nodes[n]
+    if node.retired { return }
+    if !plan.packed {
+        batch_flat(node, index.docs[node.slot].id, queries, group, mut lanes)?
+        return
+    }
+    batch_screen(node, n, queries, group, plan, mut lanes, mut pending)
+    out.peak_pending = std.num.max(out.peak_pending, pending.len())
+    if pending.len() >= plan.pending_limit {
+        batch_compact(queries, mut lanes, mut pending)
+        if pending.len() > plan.pending_limit * 3 / 4 {
+            batch_verify(mut db, index, queries, plan, mut lanes, mut pending, mut out, cancel)?
+        }
+    }
+}
+
+priv fn batch_group(mut db: Database, index: SearchIndex, queries: Vec<SearchQuery>, group: BatchRange,
+    plan: BatchPlan, mut lanes: Vec<BatchLane>, mut pending: Vec<BatchPending>,
+    mut out: SearchBatchResult, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let width = group.end - group.first
+    if queries[group.first].ids is .Some(ids) {
+        let seen: Set<u64> = Set.new()
+        for id in ids {
+            batch_tick(mut out, plan, width, cancel)?
+            if !seen.insert(id) { continue }
+            for j in group.first..group.end { lanes[j].work.id_probes += 1 }
+            let .Some(slot) = index.by_id.lookup(id) else { continue }
+            let .Some(n) = index.docs[slot].vector else { continue }
+            batch_visit(mut db, index, queries, group, n, plan, mut lanes, mut pending, mut out, cancel)?
+        }
+    } else {
+        for j in group.first..group.end { lanes[j].work.scanned_nodes = index.graph.nodes.len() }
+        for n in 0..index.graph.nodes.len() {
+            batch_tick(mut out, plan, width, cancel)?
+            batch_visit(mut db, index, queries, group, n, plan, mut lanes, mut pending, mut out, cancel)?
+        }
+    }
+    batch_verify(mut db, index, queries, plan, mut lanes, mut pending, mut out, cancel)?
+}
+
+/// Return one exact answer per vector query in input order. Independent
+/// filters are processed as separate runs on this same current revision.
+pub fn Database.search_batch(mut db: Database, index: SearchIndex, queries: Vec<SearchQuery>,
+    options: SearchBatchOptions) -> SearchBatchResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.search_batch_until(index, queries, options, { _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+}
+
+/// Cancellation or failure aborts the entire batch before any answer escapes.
+pub fn Database.search_batch_until(mut db: Database, index: SearchIndex, queries: Vec<SearchQuery>,
+    options: SearchBatchOptions, cancel: (QueryStats) -> bool) -> SearchBatchResult
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    if db.instance != index.instance || db.revision()? != index.generation { fail Error.Conflict }
+    let plan = batch_plan(index, queries, options)?
+    let out = SearchBatchResult {
+        peak_rows: plan.rows, peak_bytes: plan.bytes, pending_limit: plan.pending_limit,
+        hits: Vec.with_capacity(queries.len()), work: Vec.with_capacity(queries.len()),
+        ambiguous: Vec.with_capacity(queries.len()),
+    }
+    let lanes: Vec<BatchLane> = Vec.with_capacity(queries.len())
+    for q in queries {
+        batch_poll(out, cancel)?
+        lanes.push(batch_lane(q, index, plan.bounded)?)
+    }
+    let pending: Vec<BatchPending> = Vec.with_capacity(plan.pending_slots)
+    let first: u64 = 0
+    while first < queries.len() {
+        let end = first + 1
+        while end < queries.len() && queries[end].ids == queries[first].ids { end += 1 }
+        out.groups += 1
+        batch_group(mut db, index, queries, BatchRange { first, end }, plan,
+            mut lanes, mut pending, mut out, cancel)?
+        first = end
+    }
+    batch_poll(out, cancel)?
+    for lane in mut lanes {
+        out.hits.push(std.mem.replace(mut lane.hits, []))
+        out.work.push(std.mem.replace(mut lane.work, SearchWork {}))
+        out.ambiguous.push(lane.ambiguous)
+    }
+    out
+}
