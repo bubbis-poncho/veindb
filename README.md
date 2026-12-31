@@ -113,6 +113,12 @@ let past = db.read(
 
 ### 3. Live Reactive Grouped Subscriptions & Reusable Graph Walks
 
+On the unreleased Wave 11 branch, maintain [counts and sums across a join](docs/JOIN_WATCH.md) with
+`watch_join` or the [five client bindings](bindings/WORKFLOWS.md#grouped-joins).
+[Native row checkpoints](docs/RESUME.md) support explicit acknowledgment
+and restart. See the [Wave 11 assessment](docs/WAVE-11.md) for when
+to keep an ordered change feed.
+
 ```blood
 // Incremental grouped diffs on commit — no full-table rescan on poll
 let sub = db.subscribe_bound(

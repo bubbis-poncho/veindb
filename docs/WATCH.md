@@ -1,5 +1,24 @@
 # Incremental subscriptions
 
+[Grouped joins](JOIN_WATCH.md) maintain counts and optional sums when
+either source changes. [Native row checkpoints](RESUME.md) let applications
+acknowledge a delivered page and resume a row watch after reopening.
+
+## Shared journal reads
+
+Independent watches on one database handle reuse decoded revisions. The
+handle keeps at most 64 slots with a 4 MiB logical payload budget. Slot
+collisions replace entries. Capacity pressure can evict the entire cache.
+Schema revisions and oversized events bypass it. Successful retention
+releases all entries. No commit populates the cache.
+
+Group watches can also reuse valid projected keys and signed amounts
+when the kind and fields match. Each reader evaluates its own predicates.
+Each poll independently checks its owner, retention floor, revision and
+work budget. A miss or an eviction reads the journal again. Lagging readers
+can miss every slot. Allow for the cache in addition to materialized views,
+a decoded revision, scratch space and allocator overhead.
+
 ## Grouped totals
 
 Use `subscribe_budget` to maintain each group's count and signed sum within
@@ -14,6 +33,10 @@ let initial = groups.total("blue")
 let changes = db.poll(mut groups, 16)?
 let bytes = groups.logical_bytes()
 ```
+
+Group arithmetic allows intermediate totals outside signed 64-bit range.
+Only the final sum must fit. Ordinary and spilled SQL SUM use the same
+range rule. A temporary wide value can require extra query or spill bytes.
 
 Each difference has a text key and optional `before` and `after` totals.
 The last record leaving a group removes that group. A poll coalesces
@@ -58,7 +81,7 @@ Each poll returns `Vec<RowDifference>` in ascending ID order. A difference has a
 
 - `max_buffered_rows` and `max_bytes` apply to each materialized state. `logical_bytes()` counts 32 bytes per projected cell, one additional 32-byte source ID per row, and UTF-8 bytes for projected text. Each side of the change set is a subset of a bounded state. Replacing all rows may produce up to twice the row limit in distinct inserted and removed IDs.
 - `max_examined` limits the initial query and, independently, the number of vertex writes and removals visited per poll, including repeated edits. The watch reads complete journal revisions newest first within the requested page, evaluating only the final version of each touched ID. It keeps temporary IDs bounded by this work limit and decodes one journal revision at a time. Logical row budgets exclude the journal decoder, ID sets, query and container overhead.
-- A zero commit count fails. A failed poll leaves both cursor and rows unchanged. Retry a smaller page for excessive work, or reseed with a larger budget if a single commit or result exceeds a limit. A watch belongs to its original open database handle. Reopening the database, switching stores or retaining history past the cursor requires a fresh watch.
+- A zero commit count fails. A failed poll leaves both cursor and rows unchanged. Retry a smaller page for excessive work, or reseed with a larger budget if a single commit or result exceeds a limit. A watch belongs to its original open database handle. Reopening requires a fresh watch unless you saved a valid [row checkpoint](RESUME.md). Switching stores or retaining history past the cursor requires a new seed.
 
 ## Ordered windows
 

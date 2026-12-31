@@ -126,6 +126,8 @@ permanently remove older history and may conflict with pinned references.
 
 ### Grouped joins
 
+See the [native join contract](../docs/JOIN_WATCH.md) for accepted shapes, memory accounting and recovery.
+
 Use mode `join` with a plain `SELECT`. The first kind has a foreign key
 pointing to the second kind's `id`. Group by a scalar field of the second
 kind. Select that key, `COUNT(*)` and optionally `SUM` of a field from
