@@ -6,9 +6,9 @@
 #include <string.h>
 
 #define INPUT(x) (const uint8_t *)(x), strlen(x)
-static void fixture(const char *name, char *out, size_t size) {
+static void read_fixture(const char *name, const char *suffix, char *out, size_t size) {
     char path[4096];
-    int n = snprintf(path, sizeof path, "%s/%s.json", getenv("VEIN_FIXTURES"), name);
+    int n = snprintf(path, sizeof path, "%s/%s.%s", getenv("VEIN_FIXTURES"), name, suffix);
     assert(n > 0 && n < (int)sizeof path);
     FILE *f = fopen(path, "rb");
     assert(f);
@@ -16,6 +16,10 @@ static void fixture(const char *name, char *out, size_t size) {
     assert(bytes > 0 && bytes < size && feof(f));
     out[bytes] = 0;
     fclose(f);
+}
+
+static void fixture(const char *name, char *out, size_t size) {
+    read_fixture(name, "json", out, size);
 }
 
 // Always exercise the size/COPY sequence, including for mutating requests.
@@ -77,6 +81,12 @@ int main(int argc, char **argv) {
     seed = request(h, VEIN_WATCH, 0, a, "[92]");
     assert(sscanf(seed, "{\"token\":%" SCNu64, &trails) == 1 && strstr(seed, "\"initial\":0}"));
     assert(!strcmp(request(h, VEIN_MERGE, 0, "draft", ""), "3"));
+    read_fixture("shared", "sql", a, sizeof a);
+    fixture("shared_rows", b, sizeof b);
+    assert(!strcmp(request(h, VEIN_QUERY, 0, a, "[92,91]"), b));
+    read_fixture("grouped", "sql", a, sizeof a);
+    fixture("grouped_rows", b, sizeof b);
+    assert(!strcmp(request(h, VEIN_QUERY, 0, a, "[1]"), b));
     fixture("count_page", a, sizeof a);
     assert(!strcmp(request(h, VEIN_POLL, counts, "1", ""), a));
     fixture("trail_page", a, sizeof a);

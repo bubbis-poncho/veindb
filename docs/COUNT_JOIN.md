@@ -32,10 +32,11 @@ For example, scanning an array-valued key on the right fails with
 can skip the right side entirely when the left input has no non-NULL keys.
 The watch seed examines both kinds, including unmatched records.
 
-The shortcut accepts one equality join over distinct kinds and a single
-`COUNT(*)` term with an optional alias and bound source filters. Membership,
-GROUP BY, ORDER BY, finite LIMIT and additional terms use the general
-executor. `select_until` keeps materializing pairs so its callback can
+The scalar shortcut accepts one equality join over distinct kinds and a
+single `COUNT(*)` term with an optional alias and bound source filters.
+[Left-group counts](GROUP_COUNTS.md) use a separate operator that supports
+ordering and limits. Membership, other grouped projections and ordered or
+limited global counts use the general executor. `select_until` keeps materializing pairs so its callback can
 cancel at any logical match. Disk-backed SELECT uses its own executor.
 
 Each input, the frequency table and the result separately obey the row

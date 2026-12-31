@@ -13,7 +13,17 @@ def link(identifier):
     return dict(src=identifier, dst=90, label="PartOf", props="{}")
 
 
+queries = {
+    "shared": ("MATCH (a:Author)-[:PartOf]->(t:Topic)<-[:Advisor]-(b:Author) "
+               "WHERE a.id = $target AND b.id = $advisor RETURN t.id AS topic"),
+    "grouped": ("SELECT Note.category AS category, COUNT(*) AS n FROM Note JOIN Author "
+                "ON Note.author = Author.id WHERE Note.stamp >= ? "
+                "GROUP BY Note.category ORDER BY n DESC LIMIT 1"),
+}
+
 fixtures = {
+    "shared_rows": dict(columns=["topic"], rows=[[90]]),
+    "grouped_rows": dict(columns=["category", "n"], rows=[["city", 2]]),
     # Author 92 becomes reachable only in the proposal. The existing note
     # has the smaller ID but ranks second with cosine 3/5 and score 0.8.
     "seed": dict(vertices=[vertex(101, "original", 1, [3, 4], 92),
@@ -64,5 +74,7 @@ fixtures["limited"] = dict(fixtures["vector"], max_bytes=1)
 if __name__ == "__main__":
     directory = Path(sys.argv[1])
     directory.mkdir()
+    for name, sql in queries.items():
+        (directory / (name + ".sql")).write_text(sql)
     for name, obj in fixtures.items():
         (directory / (name + ".json")).write_text(json.dumps(obj, separators=(",", ":")))

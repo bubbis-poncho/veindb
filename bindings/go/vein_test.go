@@ -171,6 +171,13 @@ func TestWorkflows(t *testing.T) {
 	if string(read(s.Merge("draft"))) != "3" {
 		t.Fatal("wrong merge revision")
 	}
+	for name, args := range map[string]string{"shared": "[92,91]", "grouped": "[1]"} {
+		sql, err := os.ReadFile(filepath.Join(root, name+".sql"))
+		must(err)
+		if got := read(s.Query(string(sql), []byte(args))); string(got) != string(input(name+"_rows")) {
+			t.Fatalf("unexpected %s query result %s", name, got)
+		}
+	}
 	if page := read(s.Poll(join.Token, 1)); string(page) != string(input("join_page")) {
 		t.Fatalf("bad join delta %s", page)
 	}

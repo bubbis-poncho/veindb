@@ -31,7 +31,9 @@ FROM Product ORDER BY position
 
 A single [global join count](COUNT_JOIN.md) can skip the intermediate
 pairs. The same scalar count can follow committed changes through
-`watch_count_join`. Other projections still need the ordinary executor.
+`watch_count_join`. For [counts grouped by a left-side field](GROUP_COUNTS.md),
+the engine can use right-key frequencies with the same ordering and
+limits as ordinary SELECT. Other projections still expand matching pairs.
 
 ## Execution
 
