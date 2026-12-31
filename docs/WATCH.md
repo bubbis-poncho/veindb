@@ -4,6 +4,10 @@
 either source changes. [Native row checkpoints](RESUME.md) let applications
 acknowledge a delivered page and resume a row watch after reopening.
 
+For scalar results use [COUNT(*) over one equijoin](COUNT_JOIN.md) or
+[a pair of directed edges](TRAIL_COUNTS.md). Both watches publish an
+absolute unsigned count at the delivered revision.
+
 ## Shared journal reads
 
 Independent watches on one database handle reuse decoded revisions. The

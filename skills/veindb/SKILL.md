@@ -157,6 +157,13 @@ For historical point reads, use `db.vertex_as_of(id, revision)?` or `WHERE id=? 
 
 Use [incremental watches](../../docs/WATCH.md) for ordered windows (`watch_ranked`), single-hop links (`watch_neighbors`) and exact cosine results (`watch_vectors`). Size the ranked watch budget for all qualifying rows. Use [watch_join](../../docs/JOIN_WATCH.md) for a foreign-key join grouped by a parent field. A native row watch can [acknowledge a checkpoint and resume](../../docs/RESUME.md) while its revision is retained and the store identity matches. Reseed other watches after reopening. Use an ordered change feed when every transition matters.
 
+On main after 0.5.0, use [watch_count_join](../../docs/COUNT_JOIN.md) and
+[watch_trails](../../docs/TRAIL_COUNTS.md) for absolute counts. Client
+watch modes are `count_join` and `trails`. [poll_together](../../docs/WATCH.md#coordinated-grouped-polls)
+advances aligned Blood group subscriptions atomically. For packed vector
+search, [.BoundedExact](../../docs/PACKED_BOUNDS.md) can avoid fetching
+originals for proven losers. The default stays exhaustive.
+
 ### Transactions, Savepoints & Optimistic Concurrency
 ```blood
 // Exclusive linear transaction with savepoint

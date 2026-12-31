@@ -28,6 +28,13 @@ against the same snapshot. You can also branch the store, try an edit, and inspe
 
 ## The Receipts
 
+**On main, after 0.5.0.** Ask for [join counts](docs/COUNT_JOIN.md)
+or [two-hop trail counts](docs/TRAIL_COUNTS.md) without building the
+matching pairs. Follow either count through changes, [poll grouped readers
+together](docs/WATCH.md#coordinated-grouped-polls), or opt into
+[bounded exact cosine search](docs/PACKED_BOUNDS.md).
+See the [assessment and qualification plan](docs/WAVES-12-14.md).
+
 **VeinDB 0.5.0.** [Incremental grouped joins](docs/JOIN_WATCH.md) and
 [resumable row watches](docs/RESUME.md) are available. With 1M synthetic
 rows, 32 subscriptions polled matching edits 4.64× faster than in 0.4.0.

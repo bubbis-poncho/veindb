@@ -41,6 +41,12 @@ For the typed API, `Pattern` describes the first segment. Append a `PatternSegme
 - WHERE accepts AND-connected comparisons against scalar literals or named parameters. Bind a map with bind_named or supply values to bind in first-use order. Repeated names share one parameter. Use Blood raw string literals to preserve dollar signs.
 - RETURN accepts qualified fields and length(path), optionally aliased with AS. ORDER BY references a projected field or alias. LIMIT takes an unsigned integer. Multiple independent MATCH clauses, optional matches, undirected patterns and updates are outside this subset.
 
+## Counting two-hop trails
+
+For two fixed one-hop segments, [RETURN COUNT(*)](TRAIL_COUNTS.md)
+computes an unsigned total without building trail rows. Its budgets
+measure source scans and summary state. Use `watch_trails` for updates.
+
 ## Budgets
 
 The root query uses normal query limits. Expansion traverses depth-first and charges each scanned relationship against the remaining examined-record count. Source lookups and edge property hydration are additional reads. Projected cells and cumulative path ID and segment offset bytes share an expansion byte budget. The maximum buffered row count also caps pending paths. ORDER BY sorts buffered matches before LIMIT. Each adjacency list must fit the configured expansion budget, including when a small LIMIT might need only one result. Excessive fan-out, work or payload fails the statement instead of returning a partial graph.

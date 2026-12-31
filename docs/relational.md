@@ -29,6 +29,10 @@ FROM Product ORDER BY position
 - ROW_NUMBER, RANK and DENSE_RANK with optional single partition key and required single order key. Equal sort keys use the original row position. Windows and aggregates belong in separate statements.
 - Optional ORDER BY references a result field or alias. Optional LIMIT is a literal. For a single source, SELECT * and streaming callbacks use Query directly.
 
+A single [global join count](COUNT_JOIN.md) can skip the intermediate
+pairs. The same scalar count can follow committed changes through
+`watch_count_join`. Other projections still need the ordinary executor.
+
 ## Execution
 
 Inputs share the maximum examined row count. The buffered row and logical byte limits apply separately to input and intermediate relations. This path materializes bounded relations in memory. For larger relations use [the disk-backed executor](SPILL.md). See [rank semantics, indexed probes and cancellation](RELATIONAL_UPGRADE.md). Results report the first input's access path, total examined candidates across inputs, matched rows before grouping and returned row count. General expressions, arbitrary SQL nesting, outer joins and cost-based join reordering remain future work.
