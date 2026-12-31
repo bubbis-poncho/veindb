@@ -33,13 +33,14 @@ coincide, and the same stored relationship may witness multiple positions.
 Even a single self-loop qualifies if all four labels match it. These set
 semantics are separate from the edge-unique trails in [MATCH](pattern.md).
 There is no SQL or MATCH syntax for this operator.
+For a third shared condition, see [composing three witness checks](JOIN-SIX.md).
 
 ## Choosing the work
 
 All in-memory plans read the four relations on every call. The work
 includes repeated scans if multiple fields specify the same label.
-The original plans index both directions. Packed builds smaller
-indexes specialized for this projection.
+The original plans index both directions. Packed builds specialized
+indexes whose size depends on the distribution of targets.
 Assign `CycleQuery.plan` to compare the following physical strategies.
 
 | Plan | Action |
@@ -69,9 +70,11 @@ complexity guarantees are outside this prototype.
 
 ## Packed execution
 
-Set `plan: .Packed` in the query above to opt in. Auto retains its
-original choices. The two plans can admit different requests under
-the same limits, so measure the budgets as well as elapsed time.
+Set `plan: .Packed` in the query above to opt in. If your Blood code
+matches `CyclePlan` exhaustively, include a case for the new variant.
+Auto retains its original choices. The two plans can admit different
+requests under the same limits, so measure budgets as well as elapsed
+time.
 
 Packed keeps the two outgoing lists for each A. It reads C → B in
 unsigned C order and assigns consecutive ranks to the distinct C IDs.

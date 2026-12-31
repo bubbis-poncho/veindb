@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Replay both join ledgers and render the complete qualification matrix."""
+import json
+from pathlib import Path
+from statistics import median
+import subprocess as sp
+import sys
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def receipt(folder, name, runner):
+    file = folder / (name+".jsonl")
+    sp.run(["scripts/"+runner,"--verify",file], stdout=sys.stderr, check=True)
+    with file.open() as f:
+        return json.loads(next(f)), list(map(json.loads,f))
+
+
+def table(headers):
+    print("| " + " | ".join(headers) + " |")
+    print("|---|"+"---:|"*(len(headers)-1))
+
+
+def line(*cells):
+    print("| " + " | ".join(map(str,cells)) + " |")
+
+
+def time_us(ns):
+    return f"{ns/1000:,.1f}"
+
+
+def latency(rows, key):
+    # Nearest rank p95 of 48 observations.
+    return time_us(sorted(r[key] for r in rows)[45])
+
+
+def paired(rows, baseline, mode):
+    return median(r[baseline]/r[mode] for r in rows)
+
+
+def paired_three(rows, a, b):
+    return " / ".join(f"{paired(rows[i:i+16],a,b):.3f}" for i in range(0,48,16))
+
+
+def winner(rows, options):
+    return min(options,key=lambda k:median(r[k] for r in rows))
+
+
+def series(records, six=False):
+    data={}
+    for rec in records:
+        name=rec["name" if six else "case"]
+        sample=rec["rows" if six else "samples"]
+        times=[{} for _ in range(17)]
+        for row in sample:
+            t,i,ns=(row["turn"],row["slot"],row["ns"]) if six else row[:3]
+            times[t][i]=ns
+        require(all(len(s)==16 for s in times),"incomplete series")
+        data.setdefault(name,[]).extend(times[1:])
+    require(all(len(s)==48 for s in data.values()),"missing repeat")
+    return data
+
+
+def absolute(rows, i):
+    return time_us(median(x[i] for x in rows))
+
+
+def main(folder):
+    head,four=receipt(folder,"joins","join-bench")
+    other,six=receipt(folder,"six","join-six")
+    for key in ("rev","lock","compiler","cpu","host","cpus","sqlite"):
+        require(head[key]==other[key],("mixed campaigns",key))
+    rev=head["rev"]
+    require(sp.check_output(["git","rev-parse","--verify",rev+"^{commit}"],text=True).strip()==rev,"revision")
+    sp.run(["git","merge-base","--is-ancestor",rev,"HEAD"],check=True)
+    print("# Projected join qualification\n")
+    print(f"Measured [`{rev[:10]}`](https://github.com/bubbis-poncho/veindb/commit/{rev}) on {head['cpu']} with {head['cpus']} CPUs visible. {head['host']}. {head['compiler']}. SQLite {head['sqlite']}.")
+    print("""
+Each entry is a complete query including fresh indexes, ordering and checked delivery.
+Times are microseconds. Each median pools 48 warm calls across three processes.
+Ratios use baseline time divided by candidate time in the same round and process.
+Above one favors the candidate. The p95 is the 46th of 48 sorted observations.
+The fastest control in each family is selected by pooled median with hindsight.
+The [gate decisions](../../docs/WAVES-24-26.md) explain the scope and limitations.
+
+## Four-edge speed
+
+Fixed covers five forced existing plans. Best row covers both forced per-source
+directions and a per-source choice. Fixed words covers FullB, FullD, TouchedB and
+TouchedD. Local chooses orientation by source and Binary adds selective membership
+tests. Only Packed is newly selectable in the public API.
+""")
+    data=series(four)
+    modes=head["modes"]
+    table(["Case","Pairs","Auto","Fixed","Best row","Fixed words","Packed","Local","Binary","Auto / Packed","Auto p95","Packed p95","Binary p95"])
+    for name,s in data.items():
+        first=next(r for r in four if r['case']==name)
+        def best(ids):
+            i=winner(s,ids)
+            return f"{modes[i]} {absolute(s,i)}"
+        line(name,first["meta"]["rows"],absolute(s,0),best(range(1,6)),best(range(13,16)),best(range(7,11)),
+             absolute(s,6),absolute(s,11),absolute(s,12),f"{paired(s,0,6):.3f}",*(latency(s,i) for i in (0,6,12)))
+    print("""
+## Independent repeats
+
+The three ratios in each cell are medians within each fresh store. A Binary
+regression above 5% corresponds to a final column greater than 1.05. That
+column divides the two pooled medians. Fixed words uses the fastest static
+packed variant across all repeats of the case.
+""")
+    table(["Case","Auto / Packed","Fixed words / Binary","Binary time / Packed time"])
+    for name,s in data.items():
+        line(name,paired_three(s,0,6),paired_three(s,winner(s,range(7,11)),12),
+             f"{median(t[12] for t in s)/median(t[6] for t in s):.3f}")
+    print("""
+## Four-edge resources
+
+All payload columns are logical bytes. Auto and Packed RSS are median peak KiB
+from separate fresh child processes reopening the same store. These include the
+runtime, input and answer files and engine buffers. Logical bytes omit those.
+Packed work counts word operations. Auto counts scalar work.
+""")
+    table(["Case","Auto peak","Source","Ranks","Postings","Scratch","Output","Packed peak",
+           "Auto RSS","Packed RSS","Auto work","Packed work","Packed build µs"])
+    for name in data:
+        g=[r for r in four if r['case']==name]
+        a,p=g[0]['stats'][0],g[0]['stats'][6]
+        line(name,a["peak_bytes"],*(p[k+"_bytes"] for k in ("source","rank","posting","scratch","result","peak")),
+             *(median(r["reopen"][k]["rss_kib"] for r in g) for k in ("auto","packed")),
+             a["examined"],p["examined"],time_us(median(v[3] for r in g for v in r['samples'] if v[0] and v[1]==6)))
+    print("""
+## Six-edge speed
+
+Times are medians for the best of six fixed orders, three Auto compositions,
+three Packed compositions and three fixed fused orders. Short is reported
+separately. The ratio compares the best packed composition to the best fixed
+fused order. The [consumer guide](../../docs/JOIN-SIX.md) explains the modes.
+""")
+    plans=other["plans"]
+    table(["Case","First two","All three","Fixed","Auto","Packed","Fused","Short","Packed / fused","Packed p95","Fused p95","Packed peak B","Fused peak B"])
+    for name,s in series(six,True).items():
+        rec=next(r for r in six if r["name"]==name)
+        ids=[winner(s,range(i,j)) for i,j in [(0,6),(6,9),(9,12),(12,15)]]
+        a,b=ids[2:]
+        peaks={r['slot']:r['peak'] for r in rec['rows']}
+        line(name,rec['first_two'],rec['answers'],*(plans[i]+" "+absolute(s,i) for i in ids),
+             absolute(s,15),f"{paired(s,a,b):.3f}",latency(s,a),latency(s,b),peaks[a],peaks[b])
+
+
+if __name__=="__main__":
+    main(Path(sys.argv[1]) if len(sys.argv)>1 else Path("evidence/wave-24-26"))

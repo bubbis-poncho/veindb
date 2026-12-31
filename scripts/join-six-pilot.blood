@@ -1,6 +1,6 @@
 namespace pilot
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct SixObservation {
     turn: u64,
     slot: u64,
@@ -43,6 +43,27 @@ priv fn six_contract(db: vein.Database, slot: u64, r: vein.CycleStats)
     }
 }
 
+// No expected answers are supplied in export mode. Only the invoking
+// verifier can release rows after comparing the complete ordered byte stream.
+priv fn six_export(db: vein.Database, slot: u64, budget: vein.CycleBudget)
+    needs { std.sys.Fs } fails { Failure,vein.Error,kv.Error,std.sys.IoError,vein.QueryCancelled } {
+    if slot != 9 && slot != 11 { fail Failure.Usage }
+    let pairs = std.bytes.Bytes.new()
+    let r = db.six_trial(slot,budget,{ _ => false },{ a,c =>
+        pairs.push_u64_be(a)
+        pairs.push_u64_be(c)
+        true
+    })?
+    if r.stopped || r.returned != r.distinct_pairs || r.returned*16 != pairs.len() ||
+        r.peak_bytes > budget.max_bytes || r.examined > budget.max_examined { fail Failure.WrongResult }
+    pairs.push_u64_be(slot)
+    pairs.push_u64_be(r.returned)
+    pairs.push_u64_be(r.inputs)
+    pairs.push_u64_be(r.peak_bytes)
+    pairs.push_u64_be(r.examined)
+    std.sys.Fs.write("pairs.bin",pairs.into_vec())?
+}
+
 priv fn six_run(folder: str) needs { std.sys.Fs,std.sys.Stdio }
     fails { Failure,vein.Error,kv.Error,std.sys.IoError,vein.QueryCancelled } {
     let buf = std.sys.Fs.read("case.bin")?
@@ -50,7 +71,8 @@ priv fn six_run(folder: str) needs { std.sys.Fs,std.sys.Stdio }
     let m = std.bytes.load_u64_be(buf,8)
     let offset = 16+24*m
     let rotation = std.bytes.load_u64_be(buf,offset)
-    let checks = std.bytes.load_u64_be(buf,offset+8) == 1
+    let operation = std.bytes.load_u64_be(buf,offset+8)
+    let checks = operation == 1
     let tags = ["A","a","B","b","C","c"]
     let batch = vein.Batch {}
     for i in 0..n { batch.vertices.push(vein.Vertex { id:i,kind:"Node" }) }
@@ -65,7 +87,9 @@ priv fn six_run(folder: str) needs { std.sys.Fs,std.sys.Stdio }
         db.commit(batch)?
         db.flush()?
         let budget = vein.CycleBudget { max_bytes:134217728,max_examined:100000000 }
-        for turn in 0..17 {
+        if operation == 2 { six_export(db,rotation,budget)? }
+        let turns: u64 = if operation == 2 { 0 } else { 17 }
+        for turn in 0..turns {
             for step in 0..16 {
                 let shift = if step%2 == 1 { (step+1)/2 } else { 16-step/2 }
                 let slot = (shift+turn+rotation)%16

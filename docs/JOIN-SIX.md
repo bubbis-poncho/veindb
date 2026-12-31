@@ -13,9 +13,27 @@ path attribute, and contain a common identifier-like token appearing in two
 through eight files. The path attribute can be a parent directory or any
 word in the filename stem after removing the test suffix.
 
-These commands export the ordered **offline SQLite reference** as JSON
-lines from a full checkout. Each record identifies the pinned revision,
-case, source and test. Use the paths to find candidates for inspection.
+These commands export ordered **native VeinDB** results as JSON lines
+from a clean, full checkout with the pinned Blood toolchain. Each
+record identifies the engine, plan, pinned data revision, case, source
+and test. Use the paths to find candidates for inspection.
+
+```sh
+scripts/join-six --native-pairs directory_rare
+scripts/join-six --native-pairs stem_word_rare
+```
+
+The directory case uses Pack20, composing the token and commit conditions
+before the directory check. The stem case uses Pack01, composing commit
+and filename conditions before the rare-token check. Each command builds
+the same release pilot as qualification in a disposable archive, creates
+a fresh store and passes only input edges and the selected mode to the
+pilot. Compiler messages go to stderr. The command checks the complete
+ordered binary output against SQLite, validates counters and verifies the
+file records before emitting any JSON on stdout.
+
+For comparison, these commands export the **offline SQLite reference**
+from the pinned Git history without compiling Blood.
 
 ```sh
 scripts/join-six --pairs directory_rare
@@ -121,6 +139,15 @@ empty arm, duplicate witnesses, dense output and sparse ranks. The
 first repetition of the rare-directory, rotating-hub and airport cases
 checks exact and insufficient budgets, cancellation and early stop on
 each mode outside the timer.
+
+The normal run also exercises both native exports in separate stores,
+reusing the measured executable. These calls are untimed. The schema 2
+header records the plan, number of pairs, digest of ordered big-endian
+64-bit ID pairs, peak logical bytes and work units. Replay requires the
+exact counts and digests from SQLite and the same charges as the timed
+variants. The receipts and logs omit paths, matched pairs and source text.
+Use the matching earlier revision to replay a schema 1 receipt, which
+predates these exports.
 
 Each case uses three fresh processes and stores. Each process runs one
 warmup per mode followed by 16 balanced rounds. Every mode occupies each

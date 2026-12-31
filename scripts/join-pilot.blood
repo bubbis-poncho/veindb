@@ -1,6 +1,6 @@
 namespace pilot
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct JoinObservation {
     turn: u64,
     slot: u64,
