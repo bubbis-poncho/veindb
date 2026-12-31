@@ -30,6 +30,10 @@ pub fn Database.dynamic_project(mut db: Database, label: str, dir: Direction)
 pub fn DynamicProjection.revision(p: DynamicProjection) -> u64 { p.version }
 pub fn DynamicProjection.changed_rows(p: DynamicProjection) -> u64 { p.changed.len() }
 
+priv fn projection_clean(p: DynamicProjection) -> bool {
+    p.changed.len() == 0 && p.membership.len() == 0 && p.removed_at.len() == 0
+}
+
 priv fn DynamicProjection.has_vertex(p: DynamicProjection, id: u64) -> bool {
     if p.membership.lookup(id) is .Some(live) { return live }
     locate(p.base.ids, id).is_some()
@@ -232,7 +236,7 @@ priv fn enqueue_neighbor(mut result: Walk, mut seen: Set<u64>, id: u64, depth: u
 /// A property-only revision can keep using the dense, generation-stamped path.
 pub fn DynamicProjection.walk(p: DynamicProjection, mut scratch: Scratch,
     roots: [u64], depth: u64, limit: u64) -> Walk fails { Error } {
-    if p.changed.len() == 0 && p.membership.len() == 0 {
+    if projection_clean(p) {
         return p.base.walk(mut scratch, roots, depth, limit)?
     }
     if limit == 0 { fail Error.InvalidLimit }
