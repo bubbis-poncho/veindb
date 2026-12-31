@@ -1,0 +1,143 @@
+namespace vein
+
+/// Mathematical order and threshold decisions over the original decoded
+/// coordinates. Refined counts all eligible vectors, even rejected scores.
+@derive(std.Json)
+pub struct CertifiedCosineResult {
+    pub ids: Vec<u64>,
+    pub examined: u64,
+    pub qualified: u64,
+    pub refined: u64,
+    pub peak_bytes: u64,
+}
+
+priv struct CertifiedScan {
+    stats: QueryStats,
+    cutoff: CosineRank,
+    ranks: Vec<CosineRank> = [],
+    heap: WatchHeap = WatchHeap {},
+    refined: u64 = 0,
+    base: u64,
+    peak: u64,
+}
+
+// This count includes the worst-case numerator and denominator for each
+// retained candidate, heap and result IDs, filter and arithmetic scratch.
+// Charge the source record separately as soon as the storage read returns.
+priv fn cert_budget(q: SearchQuery, nodes: u64, budget: QueryBudget) -> u64 fails { Error } {
+    let count = if q.ids is .Some(ids) { ids.len() } else { nodes }
+    let filters = if q.ids.is_some() { count } else { 0 }
+    let slots = std.num.min(q.limit,std.num.min(nodes,count))
+    let used = 16384 + q.vector.len() * 16
+    if count > budget.max_examined || filters > budget.max_buffered_rows ||
+        slots > budget.max_buffered_rows - filters || used > budget.max_bytes ||
+        filters > (budget.max_bytes - used) / 32 { fail Error.TooLarge }
+    used += filters * 32
+    if slots > (budget.max_bytes - used) / 2048 { fail Error.TooLarge }
+    used + slots * 2048
+}
+
+// The heap contains rank slots. Its root is the worst retained candidate.
+// A full heap only changes the root's key and repairs its position.
+priv fn cert_offer(mut heap: WatchHeap, mut ranks: Vec<CosineRank>, limit: u64, move key: CosineRank) {
+    if ranks.len() < limit {
+        let slot = ranks.len()
+        ranks.push(move key)
+        watch_heap_insert(mut heap,slot,{ a,b => cert_better(ranks[b],ranks[a]) })
+    } else {
+        let slot = heap.ids[0]
+        if !cert_better(key,ranks[slot]) { return }
+        ranks[slot] = move key
+        heap.repair(0,{ a,b => cert_better(ranks[b],ranks[a]) })
+    }
+}
+
+priv fn cert_vector(bytes: [u8], id: u64, options: SearchOptions) -> Vec<f64> fails { Error } {
+    if binary_vertex(bytes) {
+        let layout = vertex_layout(bytes,id)?
+        if !(std.bytes.cmp(bytes[layout.kind..layout.name],options.kind) is .Equal) { fail Error.Corrupt }
+    } else if decode_vertex(bytes,id)?.kind != options.kind { fail Error.Corrupt }
+    let .Some(.Vector(vector)) = vertex_typed_field(bytes,id,options.vector_field,.Vector,true)?
+        else { fail Error.Corrupt }
+    if vector.len() != options.dimensions { fail Error.Corrupt }
+    vector
+}
+
+priv fn cert_visit(mut db: Database, mut s: CertifiedScan, options: SearchOptions, id: u64,
+    q: SearchQuery, budget: QueryBudget, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let .Some(bytes) = db.raw.get(vertex_key(id))? else { fail Error.Corrupt }
+    if bytes.len() > (budget.max_bytes - s.base) / 8 { fail Error.TooLarge }
+    s.peak = std.num.max(s.peak,s.base + bytes.len() * 8)
+    let vector = cert_vector(bytes,id,options)?
+    let rank = cert_rank(id,q.vector,vector,s.stats,cancel)?
+    s.refined += 1
+    let pass = cert_compare(rank,s.cutoff)
+    if pass is .Less || (q.strict_cosine && pass is .Equal) { return }
+    s.stats.matched += 1
+    cert_offer(mut s.heap,mut s.ranks,q.limit,move rank)
+}
+
+priv fn cert_output(mut heap: WatchHeap, ranks: Vec<CosineRank>, stats: QueryStats,
+    cancel: (QueryStats) -> bool) -> Vec<u64> fails { QueryCancelled } {
+    let ids: Vec<u64> = Vec.filled(ranks.len(),0)
+    while !heap.ids.is_empty() {
+        if cancel(stats) { fail QueryCancelled { stats } }
+        let slot = heap.ids[0]
+        ids[heap.ids.len() - 1] = ranks[slot].id
+        watch_heap_erase(mut heap,slot,{ a,b => cert_better(ranks[b],ranks[a]) })
+    }
+    ids
+}
+
+/// Opt in to exhaustive, exact cosine comparisons on a current vector index.
+/// IDs break mathematical ties in ascending order. No rounded score is emitted.
+pub fn Database.certified_cosine(mut db: Database, index: SearchIndex, q: SearchQuery, budget: QueryBudget)
+    -> CertifiedCosineResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.certified_cosine_until(index,q,budget,{ _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+}
+
+/// Cancellation is polled during traversal, arithmetic and output.
+/// The operation returns a complete result or a typed failure.
+pub fn Database.certified_cosine_until(mut db: Database, index: SearchIndex, q: SearchQuery, budget: QueryBudget,
+    cancel: (QueryStats) -> bool)
+    -> CertifiedCosineResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    if db.instance != index.instance || db.revision()? != index.generation { fail Error.Conflict }
+    check_search_limits(q)?
+    if !q.text.is_empty() || q.vector.is_empty() || q.vector.len() != index.options.dimensions ||
+        index.words_only { fail Error.InvalidRecord }
+    if q.ef != 0 { fail Error.InvalidLimit }
+    if q.vector.len() > 65536 { fail Error.TooLarge }
+    let base = cert_budget(q,index.graph.nodes.len(),budget)?
+    let stats = QueryStats { plan: if q.ids.is_some() { .Primary } else { .Scan } }
+    let cutoff = cert_threshold(q,stats,cancel)?
+    let s = CertifiedScan { stats, cutoff: move cutoff, base, peak: base }
+    if q.ids is .Some(ids) {
+        let seen: Set<u64> = Set.new()
+        for id in ids {
+            if cancel(s.stats) { fail QueryCancelled { stats: s.stats } }
+            s.stats.examined += 1
+            if !seen.insert(id) { continue }
+            let .Some(slot) = index.by_id.lookup(id) else { continue }
+            let .Some(n) = index.docs[slot].vector else { continue }
+            if index.graph.nodes[n].retired { continue }
+            cert_visit(mut db,mut s,index.options,id,q,budget,cancel)?
+        }
+    } else {
+        for node in index.graph.nodes {
+            if cancel(s.stats) { fail QueryCancelled { stats: s.stats } }
+            s.stats.examined += 1
+            if node.retired { continue }
+            cert_visit(mut db,mut s,index.options,index.docs[node.slot].id,q,budget,cancel)?
+        }
+    }
+    let ids = cert_output(mut s.heap,s.ranks,s.stats,cancel)?
+    if cancel(s.stats) { fail QueryCancelled { stats: s.stats } }
+    CertifiedCosineResult {
+        ids: move ids, examined: s.stats.examined, qualified: s.stats.matched,
+        refined: s.refined, peak_bytes: s.peak,
+    }
+}

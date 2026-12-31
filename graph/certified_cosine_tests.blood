@@ -1,0 +1,77 @@
+namespace vein
+
+test "certified decisions distinguish a rounded tie at one in every projection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-cert")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Doc", props: r#"{"vec":[134217728,1]}"# },
+            Vertex { id: 2, kind: "Doc", props: r#"{"vec":[134217728,0]}"# },
+            Vertex { id: 3, kind: "Doc", props: r#"{"vec":[0,-1]}"# },
+            Vertex { id: 4, kind: "Doc", props: r#"{"vec":[-1,0]}"# },
+            Vertex { id: 5, kind: "Doc", props: r#"{"vec":[-134217728,1]}"# },
+            Vertex { id: 6, kind: "Doc", props: r#"{"text":"no vector"}"# },
+        ] })?
+        let modes: Vec<VectorStorage> = [.Flat,.Packed,.Hnsw,.HnswPacked]
+        for mode in modes {
+            let index = db.search_index(search_config(mode))?
+            let q = SearchQuery { vector: [1.0,0.0], limit: 1, min_cosine: 1.0 }
+            let work = SearchWork {}
+            let ordinary = db.search_with_policy(mut index,q,SearchPolicy {},mut work)?
+            assert ordinary[0].id == 1 && work.qualified == 2
+            let exact = db.certified_cosine(index,q,QueryBudget {})?
+            assert exact.ids == [2] && exact.qualified == 1 && exact.refined == 5
+            q.strict_cosine = true
+            assert db.certified_cosine(index,q,QueryBudget {})?.ids.is_empty()
+            q.limit = 9
+            q.min_cosine = -1.0
+            q.ids = .Some([6,999,1,1,2,3,5,4,4])
+            let subset = db.certified_cosine(index,q,QueryBudget {})?
+            assert subset.ids == [2,1,3,5]
+            assert subset.qualified == 4 && subset.examined == 9 && subset.refined == 5
+            q.strict_cosine = false
+            assert db.certified_cosine(index,q,QueryBudget {})?.ids == [2,1,3,5,4]
+            q.min_cosine = -0.0
+            assert db.certified_cosine(index,q,QueryBudget {})?.ids == [2,1,3]
+            q.strict_cosine = true
+            assert db.certified_cosine(index,q,QueryBudget {})?.ids == [2,1]
+            q.ids = .Some([])
+            assert db.certified_cosine(index,q,QueryBudget {})?.refined == 0
+        }
+    }
+}
+
+test "certified cosine breaks true ties by ID before truncating and respects cancellation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-cert-tie")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Doc", props: r#"{"vec":[3,1,1]}"# },
+            Vertex { id: 2, kind: "Doc", props: r#"{"vec":[1,1,3]}"# },
+            Vertex { id: 3, kind: "Doc", props: r#"{"vec":[72057594037927936,1,-72057594037927936]}"# },
+            Vertex { id: 4, kind: "Doc", props: r#"{"vec":[1,0,-1]}"# },
+        ] })?
+        let index = db.search_index(SearchOptions { kind: "Doc", vector_field: "vec", dimensions: 3 })?
+        let q = SearchQuery { vector: [1.0,1.0,1.0], limit: 1, min_cosine: 0.0, strict_cosine: true,
+            ids: .Some([4,3,2,1]) }
+        let r = db.certified_cosine(index,q,QueryBudget {})?
+        assert r.ids == [1] && r.qualified == 3 && r.examined == 4
+        let fits = QueryBudget { max_examined: 4, max_bytes: r.peak_bytes, max_buffered_rows: 5 }
+        assert db.certified_cosine(index,q,fits)?.ids == [1]
+        for budget in [QueryBudget { max_examined: 3 }, QueryBudget { max_buffered_rows: 4 },
+            QueryBudget { max_bytes: 0 }, QueryBudget { max_bytes: r.peak_bytes - 1 }] {
+            let refused = try { let _ = db.certified_cosine(index,q,budget)?; false }
+                catch { Error.TooLarge => true, e => fail e }
+            assert refused
+        }
+        let stopped = try { let _ = db.certified_cosine_until(index,q,fits,{ t => t.examined == 2 })?; false }
+            catch { QueryCancelled { stats } => stats.examined == 2 && stats.returned == 0, e => fail e }
+        assert stopped
+        q.limit = std.u64.MAX
+        assert db.certified_cosine(index,q,QueryBudget {})?.ids == [1,2,3]
+    }
+}

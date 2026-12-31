@@ -1,0 +1,166 @@
+namespace vein
+
+// A finite binary64 value scaled by 2^1074 is an integer of fewer than
+// 2^2098 units. Summing at most 2^16 products takes at most 4,212 bits.
+// Each vector is little-endian base 2^32, with high zeros removed before
+// comparison or multiplication. See docs/CERTIFIED_COSINE.md.
+priv const CERT_SUM_WORDS: u64 = 132
+priv const CERT_MASK: u64 = 4294967295
+
+@derive(Copy)
+priv struct CosinePart {
+    negative: bool,
+    mantissa: u64,
+    shift: u64,
+}
+
+priv fn cosine_part(x: f64) -> CosinePart {
+    let bits = x.to_bits()
+    let exponent = (bits >> 52) & 2047
+    let fraction = bits & 4503599627370495
+    let mantissa = if exponent == 0 { fraction } else { fraction + 4503599627370496 }
+    CosinePart {
+        negative: bits >> 63 != 0 && mantissa != 0,
+        mantissa, shift: if exponent == 0 { 0 } else { exponent - 1 },
+    }
+}
+
+// Add a single 32x32 product with arbitrary bit offset. Shift halves
+// separately so that all nonzero bits fit even for shift % 32 == 31.
+priv fn cert_accumulate(mut sum: Vec<u32>, product: u64, shift: u64) {
+    if product == 0 { return }
+    let i = shift / 32
+    let bits = shift % 32
+    let carry = (product & CERT_MASK) << bits
+    let rest = (product >> 32) << bits
+    while carry != 0 || rest != 0 {
+        let digit = sum[i].to_u64() + (carry & CERT_MASK)
+        sum[i] = (digit & CERT_MASK).to_u32()
+        carry = (carry >> 32) + rest + (digit >> 32)
+        rest = 0
+        i += 1
+    }
+}
+
+priv fn cert_add_product(mut sum: Vec<u32>, x: CosinePart, y: CosinePart) {
+    if x.mantissa == 0 || y.mantissa == 0 { return }
+    let low = x.mantissa & CERT_MASK
+    let high = x.mantissa >> 32
+    let shift = x.shift + y.shift
+    cert_accumulate(mut sum,low * (y.mantissa & CERT_MASK),shift)
+    cert_accumulate(mut sum,high * (y.mantissa & CERT_MASK),shift + 32)
+    cert_accumulate(mut sum,low * (y.mantissa >> 32),shift + 32)
+    cert_accumulate(mut sum,high * (y.mantissa >> 32),shift + 64)
+}
+
+priv fn cert_trim(mut a: Vec<u32>) {
+    let n = a.len()
+    while n > 0 && a[n - 1] == 0 { n -= 1 }
+    a.truncate(n)
+}
+
+priv fn cert_cmp(a: Vec<u32>, b: Vec<u32>) -> Ordering {
+    if a.len() != b.len() { return number_order(a.len(),b.len()) }
+    let j = a.len()
+    while j > 0 {
+        j -= 1
+        if a[j] != b[j] { return number_order(a[j].to_u64(),b[j].to_u64()) }
+    }
+    .Equal
+}
+
+// Both accumulators still have CERT_SUM_WORDS digits. a >= b.
+priv fn cert_subtract(mut a: Vec<u32>, b: Vec<u32>) {
+    let borrow: u64 = 0
+    for i in 0..a.len() {
+        let v = 4294967296u64 + a[i].to_u64() - b[i].to_u64() - borrow
+        a[i] = (v & CERT_MASK).to_u32()
+        borrow = 1 - (v >> 32)
+    }
+    cert_trim(mut a)
+}
+
+priv fn cert_mul(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    if a.is_empty() || b.is_empty() { return [] }
+    let out: Vec<u32> = Vec.filled(a.len() + b.len(),0)
+    let low: u64 = 0
+    while low < b.len() && b[low] == 0 { low += 1 }
+    for i in 0..a.len() {
+        if a[i] == 0 { continue }
+        let carry: u64 = 0
+        for j in low..b.len() {
+            // (2^32 - 1)^2 + 2(2^32 - 1) == 2^64 - 1.
+            let sum = a[i].to_u64() * b[j].to_u64() + out[i+j].to_u64() + carry
+            out[i+j] = (sum & CERT_MASK).to_u32()
+            carry = sum >> 32
+        }
+        out[i + b.len()] = carry.to_u32()
+    }
+    cert_trim(mut out)
+    out
+}
+
+// Ordered value is the signed square of cosine times the query norm
+// squared, a common positive factor. An empty numerator represents zero.
+priv struct CosineRank {
+    id: u64,
+    negative: bool,
+    numerator: Vec<u32>,
+    denominator: Vec<u32>,
+}
+
+priv fn cert_compare(a: CosineRank, b: CosineRank) -> Ordering {
+    if a.negative != b.negative { return if a.negative { .Less } else { .Greater } }
+    let left = cert_mul(a.numerator,b.denominator)
+    let right = cert_mul(b.numerator,a.denominator)
+    if a.negative { cert_cmp(right,left) } else { cert_cmp(left,right) }
+}
+
+priv fn cert_better(a: CosineRank, b: CosineRank) -> bool {
+    let order = cert_compare(a,b)
+    order is .Greater || (order is .Equal && a.id < b.id)
+}
+
+priv fn cert_threshold(q: SearchQuery, stats: QueryStats, cancel: (QueryStats) -> bool)
+    -> CosineRank fails { Error, QueryCancelled } {
+    let norm: Vec<u32> = Vec.filled(CERT_SUM_WORDS,0)
+    for i in 0..q.vector.len() {
+        if i % 1024 == 0 && cancel(stats) { fail QueryCancelled { stats } }
+        if !q.vector[i].is_finite() { fail Error.InvalidRecord }
+        let part = cosine_part(q.vector[i])
+        cert_add_product(mut norm,part,part)
+    }
+    cert_trim(mut norm)
+    if norm.is_empty() { fail Error.InvalidRecord }
+    let t = cosine_part(q.min_cosine)
+    let square: Vec<u32> = Vec.filled(CERT_SUM_WORDS,0)
+    cert_add_product(mut square,t,t)
+    cert_trim(mut square)
+    let denominator: Vec<u32> = Vec.filled(68,0)
+    denominator[67] = 16 // 2^2148 cancels the scale in the squared threshold.
+    CosineRank { id: 0, negative: t.negative, numerator: cert_mul(norm,square), denominator }
+}
+
+priv fn cert_rank(id: u64, query: Vec<f64>, vector: Vec<f64>, stats: QueryStats, cancel: (QueryStats) -> bool)
+    -> CosineRank fails { Error, QueryCancelled } {
+    let norm: Vec<u32> = Vec.filled(CERT_SUM_WORDS,0)
+    let pos: Vec<u32> = Vec.filled(CERT_SUM_WORDS,0)
+    let neg: Vec<u32> = Vec.filled(CERT_SUM_WORDS,0)
+    for i in 0..query.len() {
+        if i % 1024 == 0 && cancel(stats) { fail QueryCancelled { stats } }
+        // typed_value(.Vector) already checked the source coordinates.
+        let x = cosine_part(vector[i])
+        let y = cosine_part(query[i])
+        cert_add_product(mut norm,x,x)
+        if x.negative == y.negative { cert_add_product(mut pos,x,y) }
+        else { cert_add_product(mut neg,x,y) }
+    }
+    cert_trim(mut norm)
+    if norm.is_empty() { fail Error.Corrupt }
+    if cert_cmp(pos,neg) is .Less {
+        cert_subtract(mut neg,pos)
+        return CosineRank { id, negative: true, numerator: cert_mul(neg,neg), denominator: move norm }
+    }
+    cert_subtract(mut pos,neg)
+    CosineRank { id, negative: false, numerator: cert_mul(pos,pos), denominator: move norm }
+}
