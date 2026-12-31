@@ -1,0 +1,63 @@
+namespace lexical
+
+/// A normalized term with half-open UTF-8 byte offsets in the original text.
+@derive(std.Eq)
+pub struct Token {
+    pub term: str,
+    pub start: u64,
+    pub end: u64,
+}
+
+// Match graph/search_text.blood exactly, including its treatment of all
+// non-ASCII bytes as part of the word. Delimiters are always single-byte.
+priv fn legacy_byte(c: u8) -> bool { c >= 128 || c == '_' || std.text.is_ascii_alnum(c) }
+
+priv fn legacy_token(text: str, offset: u64) -> Option<Token> {
+    let start = offset
+    while start < text.len() && !legacy_byte(text.byte(start)) { start += 1 }
+    if start == text.len() { return .None }
+    let end = start + 1
+    while end < text.len() && legacy_byte(text.byte(end)) { end += 1 }
+    .Some(Token { term: std.text.ascii_lower_str(text[start..end].clone()), start, end })
+}
+
+// The standard library supplies Unicode character classes and simple case
+// folding. Folded characters can have a different UTF-8 width from the source.
+priv fn unicode_token(text: str, offset: u64) -> Option<Token> {
+    let start = offset
+    let at = offset
+    let term = std.text.Builder.new()
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        if std.text.is_alphanumeric(d.c) || d.c == '_' ||
+           (at > start && std.text.mark_kind(d.c).is_some()) {
+            term.push_char(std.text.fold_char(d.c))
+            at += d.len
+        } else {
+            if at > start { break }
+            at += d.len
+            start = at
+        }
+    }
+    if at == start { return .None }
+    .Some(Token { term: term.finish(), start, end: at })
+}
+
+priv fn next_token(text: str, analyzer: Analyzer, at: u64) -> Option<Token> {
+    match analyzer {
+        .Legacy => legacy_token(text, at)
+        .Unicode => unicode_token(text, at)
+    }
+}
+
+/// Keep terms in source order, including duplicates for phrase matching.
+pub fn tokenize(text: str, analyzer: Analyzer) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some(token) = next_token(text, analyzer, at) else { break }
+        at = token.end
+        out.push(move token)
+    }
+    out
+}

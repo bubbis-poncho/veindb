@@ -1,0 +1,34 @@
+namespace lexical
+
+test "legacy token bytes follow the graph word classifier" {
+    let t = tokenize("A_B9 /Test.TxT É—☀é", .Legacy)
+    assert t.len() == 4
+    assert t[0] == Token { term: "a_b9", start: 0, end: 4 }
+    assert t[1] == Token { term: "test", start: 6, end: 10 }
+    assert t[2] == Token { term: "txt", start: 11, end: 14 }
+    assert t[3] == Token { term: "É—☀é", start: 15, end: 25 }
+    assert tokenize(" \t.!!", .Legacy).is_empty() && tokenize("", .Legacy).is_empty()
+}
+
+test "Unicode case folding and boundaries preserve the original byte offsets" {
+    let text = "K—ÅÄÖ，Σς 東京。٢٣💡é!"
+    let t = tokenize(text, .Unicode)
+    assert t.len() == 6
+    assert t[0] == Token { term: "k", start: 0, end: 3 }
+    assert t[1] == Token { term: "åäö", start: 6, end: 12 }
+    assert t[2].term == "σσ" && t[3].term == "東京" && t[4].term == "٢٣"
+    assert t[5].term == "é"
+    for token in t {
+        assert token.end > token.start && text.is_char_boundary(token.start) && text.is_char_boundary(token.end)
+        assert tokenize(text[token.start..token.end], .Unicode)[0].term == token.term
+    }
+    assert tokenize("́💡——", .Unicode).is_empty()
+}
+
+test "both analyzers keep order duplicates and identifier digits" {
+    for a in [Analyzer.Legacy, Analyzer.Unicode] {
+        let t = tokenize("One one _2", a)
+        assert t.len() == 3 && t[0].term == t[1].term && t[2].term == "_2"
+        assert t[0].start == 0 && t[1].start == 4 && t[2].start == 8
+    }
+}

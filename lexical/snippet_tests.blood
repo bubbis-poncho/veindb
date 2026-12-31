@@ -1,0 +1,41 @@
+namespace lexical
+
+test "snippet reports original start and relative UTF-8 byte ranges" {
+    let text = "💡💡 K K å 💡"
+    let s = snippet("body", text, .Unicode, ["k", "k"], 8)
+    assert s.field == "body" && s.text.len() <= 8 && s.matches.len() == 2
+    assert s.text == text[s.start..s.start + s.text.len()]
+    assert s.text[s.matches[0].start..s.matches[0].end] == "K"
+    assert s.text[s.matches[1].start..s.matches[1].end] == "K"
+    assert s.start + s.matches[0].start == 9
+}
+
+test "excerpt requires at least one complete whole word" {
+    let text = "enormous cat caterpillar CAT"
+    let a = snippet("f", text, .Legacy, ["enormous", "cat"], 3)
+    assert a.start == 9 && a.text == "cat" && a.matches == [Span { start: 0, end: 3 }]
+    let b = snippet("f", text, .Legacy, ["cat"], std.u64.MAX)
+    assert b.text == text && b.matches.len() == 2
+    for cap in 0..3 {
+        let s = snippet("f", text, .Legacy, ["cat"], cap)
+        assert s.text.is_empty() && s.matches.is_empty()
+    }
+    assert snippet("f", text, .Unicode, ["dog"], 80).matches.is_empty()
+    assert snippet("f", text, .Legacy, [], 80).matches.is_empty()
+}
+
+test "every fitting budget includes the complete first hit at a UTF-8 boundary" {
+    let source = "💡💡 naÏve💡 blue Ж"
+    for cap in 0..=source.len() {
+        let s = snippet("body", source, .Unicode, ["blue"], cap)
+        assert s.text.len() <= cap && s.text == source[s.start..s.start + s.text.len()]
+        if cap < 4 {
+            assert s.text.is_empty() && s.matches.is_empty()
+        } else {
+            assert s.matches.len() == 1
+            let hit = s.matches[0]
+            assert s.text[hit.start..hit.end] == "blue"
+            assert s.start + hit.start == 20
+        }
+    }
+}

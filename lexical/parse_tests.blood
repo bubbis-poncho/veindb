@@ -1,0 +1,24 @@
+namespace lexical
+
+test "query phrases are distinct from bare terms and exclusions" {
+    let a = parse("  ALL Green\tred-blue -bad \"one two\" -other \"three\" ")?
+    assert a.mode == .All && a.text == "Green red-blue" && a.exclude == "bad other"
+    assert a.phrases == ["one two", "three"]
+    let b = parse("all ALL -gone")?
+    assert b.mode == .Any && b.text == "all ALL" && b.exclude == "gone"
+    let c = parse("\"ALL\"")?
+    assert c.mode == .Any && c.text.is_empty() && c.phrases == ["ALL"]
+}
+
+test "parse refuses empty malformed or purely negative expressions" {
+    for raw in ["", "  ", "ALL", "-bad", "one -", "---", "one --bad", "x -\"bad test\"",
+        "\"\"", "\" \"", "\"hello", "\"word\"suffix", "a\"b\"", "a - x", "ALL\"word\"", "..."] {
+        assert (try parse(raw)) is .Err(.Invalid)
+    }
+}
+
+test "parser has independent input and clause limits" {
+    assert parse(std.text.repeat("x ", 1024))?.mode == .Any
+    assert (try parse(std.text.repeat("x ", 1025))) is .Err(.TooLarge)
+    assert (try parse(std.text.repeat("x", 65537))) is .Err(.TooLarge)
+}

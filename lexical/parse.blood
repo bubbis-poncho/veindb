@@ -1,0 +1,54 @@
+namespace lexical
+
+// Analysis is selected by the index. Reject a clause if even Legacy (which
+// accepts every non-ASCII byte) could not produce a word from it.
+priv fn has_word(text: str) -> bool {
+    for i in 0..text.len() { if legacy_byte(text.byte(i)) { return true } }
+    false
+}
+
+/// Parse bare terms, required quoted phrases and minus-prefixed exclusions.
+/// A leading uppercase ALL requires every bare term. Quotes must delimit a
+/// whole clause. A typed Query can also carry individual literals directly.
+pub fn parse(raw: str) -> Query fails { Error } {
+    if raw.len() > 65536 { fail Error.TooLarge }
+    let query = Query {}
+    let words: Vec<str> = []
+    let exclude: Vec<str> = []
+    let at: u64 = 0
+    let clauses: u64 = 0
+    while at < raw.len() {
+        if std.text.is_ascii_space(raw.byte(at)) { at += 1; continue }
+        if clauses == 1024 { fail Error.TooLarge }
+        let negative = raw.byte(at) == '-'
+        if negative {
+            at += 1
+            if at == raw.len() || raw.byte(at) == '-' || raw.byte(at) == '"' { fail Error.Invalid }
+        }
+        let quoted = raw.byte(at) == '"'
+        if quoted { at += 1 }
+        let start = at
+        while at < raw.len() {
+            if raw.byte(at) == '"' || (!quoted && std.text.is_ascii_space(raw.byte(at))) { break }
+            at += 1
+        }
+        let part = raw[start..at].clone()
+        if !has_word(part) { fail Error.Invalid }
+        if quoted {
+            if at == raw.len() { fail Error.Invalid }
+            at += 1
+        }
+        if at < raw.len() && !std.text.is_ascii_space(raw.byte(at)) { fail Error.Invalid }
+        if quoted { query.phrases.push(move part) }
+        else if negative { exclude.push(move part) }
+        else if clauses == 0 && query.mode == .Any && part == "ALL" {
+            query.mode = .All
+            continue
+        } else { words.push(move part) }
+        clauses += 1
+    }
+    if words.is_empty() && query.phrases.is_empty() { fail Error.Invalid }
+    query.text = std.text.join(words, " ")
+    query.exclude = std.text.join(exclude, " ")
+    query
+}

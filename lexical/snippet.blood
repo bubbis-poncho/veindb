@@ -1,0 +1,30 @@
+namespace lexical
+
+/// Center a byte-bounded excerpt on the first complete matching term that fits.
+/// The caller supplies normalized terms. Span offsets are relative to the excerpt.
+/// Return an empty excerpt if no matching term fits.
+pub fn snippet(field: str, text: str, analyzer: Analyzer, terms: Vec<str>, max_bytes: u64) -> Snippet {
+    let result = Snippet { field: field.clone(), start: 0, text: "", matches: [] }
+    if max_bytes == 0 || terms.is_empty() { return result }
+    let wanted: Set<str> = Set.new()
+    for term in terms { let _ = wanted.insert(term.clone()) }
+    let budget = std.num.min(max_bytes, text.len())
+    let at: u64 = 0
+    let stop = text.len()
+    while at < stop {
+        let .Some(token) = next_token(text, analyzer, at) else { break }
+        at = token.end
+        if at > stop { break }
+        let width = token.end - token.start
+        if width > budget || !wanted.contains(token.term) { continue }
+        if result.matches.is_empty() {
+            let left = std.num.min(token.start, (budget - width) / 2)
+            result.start = std.num.min(token.start - left, text.len() - budget)
+            while !text.is_char_boundary(result.start) { result.start += 1 }
+            stop = text.floor_char_boundary(result.start + budget)
+            result.text = text[result.start..stop].clone()
+        }
+        result.matches.push(Span { start: token.start - result.start, end: token.end - result.start })
+    }
+    result
+}
