@@ -46,11 +46,11 @@ bridge ID. It chooses the second traversal before emitting any row.
 | `result.observation.operator` | Execution |
 |---|---|
 | `BridgeEmpty` | No left candidates or an absent or mistyped endpoint. Skip the second traversal. |
-| `BridgeProbe` | For one through eight candidate IDs, probe the corresponding edge key for each qualifying right commit. |
-| `BridgeIndex` | With more candidates, scan the members of each qualifying right commit and retain only the intersection with the candidate map. |
+| `BridgeProbe` | For distinct endpoints and one through eight candidate IDs, probe the corresponding edge key for each qualifying right commit. |
+| `BridgeIndex` | For equal endpoints, build the ordered right index directly from the left witnesses. For distinct endpoints with more than eight candidates, scan the members of each qualifying right commit and retain only the intersection with the candidate map. |
 | `General` | Use the general matcher. `fallback` identifies an unsupported shape, ordering or limit, or a budget below the initial one-row, 32-byte minimum. |
 
-The threshold of eight is a heuristic. Both right-side strategies keep
+The threshold of eight is a heuristic. All three strategies keep
 the same ordered witnesses. Each surviving candidate's kind is checked
 once before replay. `distinct_keys` counts candidate IDs before that
 check and `witnesses` counts all retained left and right entries,
