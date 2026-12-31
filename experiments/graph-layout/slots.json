@@ -1,0 +1,568 @@
+{
+  "python": "3.15.2",
+  "seed": 260101444,
+  "n": 65536,
+  "ids_bytes": 524288,
+  "csr_offsets_bytes": 262148,
+  "notes": [
+    "Frozen synthetic IDs only. Logical capacity and bisection loop counts, no elapsed time, memory allocation measurement or throughput.",
+    "Prefix DP uses exact data, not the paper's expected occupancy. The external key width is 32 or 64. Full 64-bit support here is hypothetical. The inspected C++ library uses uint32_t.",
+    "The first depth cap per dataset uses ceil(log2(width)) as in the constructor. The 12-layer cap is a sensitivity control.",
+    "Pointer cost is incremental over VeinDB's existing reverse ID array. Excludes tree headers, locks, allocator, scratch, CSR edge data and construction. No path compression or per-node fanout adaptation.",
+    "Bits 0 is VeinDB's existing lookup including the dense fast path. Other widths add a directory above the same bisection. Counts exclude shifts, guards, directory loads, equality tests and all build costs.",
+    "Each stored ID is queried once. Misses are seeded absent keys sampled uniformly inside the occupied range, with replacement. Dense has no in-range misses.",
+    "Every probe including 0 and u64.MAX is checked against bisect_left. Runtime claims would require a native side-by-side trial on actual query distributions."
+  ],
+  "data": {
+    "dense": {
+      "min": 0,
+      "max": 65535,
+      "absent_queries": 0,
+      "radix": [
+        {
+          "width": 32,
+          "max_depth": 5,
+          "chosen_bits": [
+            4,
+            4,
+            4,
+            4,
+            16
+          ],
+          "slots": 65600,
+          "bytes_at_8_per_slot": 524800,
+          "bytes_per_id": 8.0078125,
+          "relative_to_ids": 1.0009765625
+        },
+        {
+          "width": 32,
+          "max_depth": 12,
+          "chosen_bits": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            2,
+            2,
+            2,
+            2,
+            2,
+            16
+          ],
+          "slots": 65568,
+          "bytes_at_8_per_slot": 524544,
+          "bytes_per_id": 8.00390625,
+          "relative_to_ids": 1.00048828125
+        }
+      ],
+      "directory": [
+        {
+          "bits": 0,
+          "extra_bytes": 0,
+          "max_bucket": 65536,
+          "hit_bisections": {
+            "median": 0.0,
+            "p95": 0,
+            "max": 0,
+            "mean": 0.0
+          },
+          "miss_bisections": null
+        },
+        {
+          "bits": 8,
+          "extra_bytes": 1028,
+          "max_bucket": 256,
+          "hit_bisections": {
+            "median": 0.0,
+            "p95": 0,
+            "max": 0,
+            "mean": 0.0
+          },
+          "miss_bisections": null
+        },
+        {
+          "bits": 12,
+          "extra_bytes": 16388,
+          "max_bucket": 16,
+          "hit_bisections": {
+            "median": 0.0,
+            "p95": 0,
+            "max": 0,
+            "mean": 0.0
+          },
+          "miss_bisections": null
+        },
+        {
+          "bits": 16,
+          "extra_bytes": 262148,
+          "max_bucket": 1,
+          "hit_bisections": {
+            "median": 0.0,
+            "p95": 0,
+            "max": 0,
+            "mean": 0.0
+          },
+          "miss_bisections": null
+        }
+      ]
+    },
+    "sparse32": {
+      "min": 56167,
+      "max": 4294931880,
+      "absent_queries": 65536,
+      "radix": [
+        {
+          "width": 32,
+          "max_depth": 5,
+          "chosen_bits": [
+            19,
+            4,
+            3,
+            3,
+            3
+          ],
+          "slots": 3079520,
+          "bytes_at_8_per_slot": 24636160,
+          "bytes_per_id": 375.91796875,
+          "relative_to_ids": 46.98974609375
+        },
+        {
+          "width": 32,
+          "max_depth": 12,
+          "chosen_bits": [
+            17,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            1,
+            2
+          ],
+          "slots": 2019416,
+          "bytes_at_8_per_slot": 16155328,
+          "bytes_per_id": 246.5107421875,
+          "relative_to_ids": 30.8138427734375
+        }
+      ],
+      "directory": [
+        {
+          "bits": 0,
+          "extra_bytes": 0,
+          "max_bucket": 65536,
+          "hit_bisections": {
+            "median": 16.0,
+            "p95": 16,
+            "max": 17,
+            "mean": 16.0
+          },
+          "miss_bisections": {
+            "median": 16.0,
+            "p95": 16,
+            "max": 16,
+            "mean": 16.0
+          }
+        },
+        {
+          "bits": 8,
+          "extra_bytes": 1028,
+          "max_bucket": 295,
+          "hit_bisections": {
+            "median": 8.0,
+            "p95": 9,
+            "max": 9,
+            "mean": 8.0322
+          },
+          "miss_bisections": {
+            "median": 8.0,
+            "p95": 9,
+            "max": 9,
+            "mean": 8.0267
+          }
+        },
+        {
+          "bits": 12,
+          "extra_bytes": 16388,
+          "max_bucket": 30,
+          "hit_bisections": {
+            "median": 4.0,
+            "p95": 5,
+            "max": 5,
+            "mean": 4.2177
+          },
+          "miss_bisections": {
+            "median": 4.0,
+            "p95": 5,
+            "max": 5,
+            "mean": 4.1004
+          }
+        },
+        {
+          "bits": 16,
+          "extra_bytes": 262148,
+          "max_bucket": 7,
+          "hit_bisections": {
+            "median": 2.0,
+            "p95": 2,
+            "max": 3,
+            "mean": 1.6798
+          },
+          "miss_bisections": {
+            "median": 1.0,
+            "p95": 2,
+            "max": 3,
+            "mean": 0.8435
+          }
+        }
+      ]
+    },
+    "tenant64": {
+      "min": 12379813733998155992,
+      "max": 12379814008864291671,
+      "absent_queries": 65536,
+      "radix": [
+        {
+          "width": 64,
+          "max_depth": 6,
+          "chosen_bits": [
+            13,
+            13,
+            21,
+            6,
+            6,
+            5
+          ],
+          "slots": 12530752,
+          "bytes_at_8_per_slot": 100246016,
+          "bytes_per_id": 1529.6328125,
+          "relative_to_ids": 191.2041015625
+        },
+        {
+          "width": 64,
+          "max_depth": 12,
+          "chosen_bits": [
+            13,
+            13,
+            18,
+            3,
+            3,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "slots": 3092484,
+          "bytes_at_8_per_slot": 24739872,
+          "bytes_per_id": 377.50048828125,
+          "relative_to_ids": 47.18756103515625
+        }
+      ],
+      "directory": [
+        {
+          "bits": 0,
+          "extra_bytes": 0,
+          "max_bucket": 65536,
+          "hit_bisections": {
+            "median": 16.0,
+            "p95": 16,
+            "max": 17,
+            "mean": 16.0
+          },
+          "miss_bisections": {
+            "median": 16.0,
+            "p95": 16,
+            "max": 16,
+            "mean": 16.0
+          }
+        },
+        {
+          "bits": 8,
+          "extra_bytes": 1028,
+          "max_bucket": 303,
+          "hit_bisections": {
+            "median": 8.0,
+            "p95": 8,
+            "max": 9,
+            "mean": 8.028
+          },
+          "miss_bisections": {
+            "median": 8.0,
+            "p95": 8,
+            "max": 9,
+            "mean": 8.0219
+          }
+        },
+        {
+          "bits": 12,
+          "extra_bytes": 16388,
+          "max_bucket": 32,
+          "hit_bisections": {
+            "median": 4.0,
+            "p95": 5,
+            "max": 6,
+            "mean": 4.2176
+          },
+          "miss_bisections": {
+            "median": 4.0,
+            "p95": 5,
+            "max": 6,
+            "mean": 4.1023
+          }
+        },
+        {
+          "bits": 16,
+          "extra_bytes": 262148,
+          "max_bucket": 8,
+          "hit_bisections": {
+            "median": 2.0,
+            "p95": 2,
+            "max": 4,
+            "mean": 1.6811
+          },
+          "miss_bisections": {
+            "median": 1.0,
+            "p95": 2,
+            "max": 3,
+            "mean": 0.8512
+          }
+        }
+      ]
+    },
+    "separated64": {
+      "min": 7755992,
+      "max": 18158513701848791895,
+      "absent_queries": 65536,
+      "radix": [
+        {
+          "width": 64,
+          "max_depth": 6,
+          "chosen_bits": [
+            19,
+            13,
+            15,
+            6,
+            6,
+            5
+          ],
+          "slots": 13562944,
+          "bytes_at_8_per_slot": 108503552,
+          "bytes_per_id": 1655.6328125,
+          "relative_to_ids": 206.9541015625
+        },
+        {
+          "width": 64,
+          "max_depth": 12,
+          "chosen_bits": [
+            14,
+            9,
+            9,
+            12,
+            3,
+            3,
+            3,
+            3,
+            2,
+            2,
+            2,
+            2
+          ],
+          "slots": 3419716,
+          "bytes_at_8_per_slot": 27357728,
+          "bytes_per_id": 417.44580078125,
+          "relative_to_ids": 52.18072509765625
+        }
+      ],
+      "directory": [
+        {
+          "bits": 0,
+          "extra_bytes": 0,
+          "max_bucket": 65536,
+          "hit_bisections": {
+            "median": 16.0,
+            "p95": 16,
+            "max": 17,
+            "mean": 16.0
+          },
+          "miss_bisections": {
+            "median": 16.0,
+            "p95": 16,
+            "max": 16,
+            "mean": 16.0
+          }
+        },
+        {
+          "bits": 8,
+          "extra_bytes": 1028,
+          "max_bucket": 1024,
+          "hit_bisections": {
+            "median": 10.0,
+            "p95": 10,
+            "max": 11,
+            "mean": 10.002
+          },
+          "miss_bisections": {
+            "median": 0.0,
+            "p95": 10,
+            "max": 10,
+            "mean": 2.5046
+          }
+        },
+        {
+          "bits": 12,
+          "extra_bytes": 16388,
+          "max_bucket": 1024,
+          "hit_bisections": {
+            "median": 10.0,
+            "p95": 10,
+            "max": 11,
+            "mean": 10.002
+          },
+          "miss_bisections": {
+            "median": 0.0,
+            "p95": 0,
+            "max": 10,
+            "mean": 0.1544
+          }
+        },
+        {
+          "bits": 16,
+          "extra_bytes": 262148,
+          "max_bucket": 1024,
+          "hit_bisections": {
+            "median": 10.0,
+            "p95": 10,
+            "max": 11,
+            "mean": 10.002
+          },
+          "miss_bisections": {
+            "median": 0.0,
+            "p95": 0,
+            "max": 10,
+            "mean": 0.0104
+          }
+        }
+      ]
+    },
+    "sparse64": {
+      "min": 153994355147714,
+      "max": 18446591964883915475,
+      "absent_queries": 65536,
+      "radix": [
+        {
+          "width": 64,
+          "max_depth": 6,
+          "chosen_bits": [
+            24,
+            8,
+            8,
+            8,
+            8,
+            8
+          ],
+          "slots": 100631040,
+          "bytes_at_8_per_slot": 805048320,
+          "bytes_per_id": 12284.0625,
+          "relative_to_ids": 1535.5078125
+        },
+        {
+          "width": 64,
+          "max_depth": 12,
+          "chosen_bits": [
+            20,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4
+          ],
+          "slots": 12548560,
+          "bytes_at_8_per_slot": 100388480,
+          "bytes_per_id": 1531.806640625,
+          "relative_to_ids": 191.475830078125
+        }
+      ],
+      "directory": [
+        {
+          "bits": 0,
+          "extra_bytes": 0,
+          "max_bucket": 65536,
+          "hit_bisections": {
+            "median": 16.0,
+            "p95": 16,
+            "max": 17,
+            "mean": 16.0
+          },
+          "miss_bisections": {
+            "median": 16.0,
+            "p95": 16,
+            "max": 16,
+            "mean": 16.0
+          }
+        },
+        {
+          "bits": 8,
+          "extra_bytes": 1028,
+          "max_bucket": 296,
+          "hit_bisections": {
+            "median": 8.0,
+            "p95": 9,
+            "max": 9,
+            "mean": 8.0316
+          },
+          "miss_bisections": {
+            "median": 8.0,
+            "p95": 8,
+            "max": 9,
+            "mean": 8.0246
+          }
+        },
+        {
+          "bits": 12,
+          "extra_bytes": 16388,
+          "max_bucket": 33,
+          "hit_bisections": {
+            "median": 4.0,
+            "p95": 5,
+            "max": 6,
+            "mean": 4.2188
+          },
+          "miss_bisections": {
+            "median": 4.0,
+            "p95": 5,
+            "max": 5,
+            "mean": 4.0959
+          }
+        },
+        {
+          "bits": 16,
+          "extra_bytes": 262148,
+          "max_bucket": 7,
+          "hit_bisections": {
+            "median": 2.0,
+            "p95": 2,
+            "max": 3,
+            "mean": 1.6814
+          },
+          "miss_bisections": {
+            "median": 1.0,
+            "p95": 2,
+            "max": 3,
+            "mean": 0.8392
+          }
+        }
+      ]
+    }
+  }
+}

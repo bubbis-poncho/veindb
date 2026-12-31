@@ -1,0 +1,253 @@
+{
+  "summary": {
+    "scalar": 104009.0,
+    "listing": 72422.25,
+    "prefix": 21608.5,
+    "points": 12243.0,
+    "projected": 518.5,
+    "adaptive": 21535.5,
+    "build": 73042.5,
+    "points_vs_existing": {
+      "min": 2.3689557090613573,
+      "median": 6.165805564150485,
+      "max": 10.015139226818059
+    },
+    "adaptive_vs_existing": {
+      "min": 1.4609845776733734,
+      "median": 3.6090945097285676,
+      "max": 5.289867489147818
+    },
+    "projected_vs_existing": {
+      "min": 50.416666666666664,
+      "median": 137.19810155725202,
+      "max": 246.31648936170214
+    },
+    "best_existing_vs_adaptive": 3.6090945097285676,
+    "adaptive_wins_vs_existing": 24,
+    "wins_by_unprojected_method": {
+      "listing": 0,
+      "scalar": 0,
+      "prefix": 0,
+      "points": 24,
+      "adaptive": 0
+    }
+  },
+  "per_pair": [
+    {
+      "scalar": 107738.5,
+      "listing": 64897.5,
+      "prefix": 22062.0,
+      "points": 11391.0,
+      "projected": 431.0,
+      "adaptive": 22011.5,
+      "build": 94569
+    },
+    {
+      "scalar": 105404.0,
+      "listing": 62618.0,
+      "prefix": 17778.5,
+      "points": 9227.5,
+      "projected": 381.0,
+      "adaptive": 17658.0,
+      "build": 72788
+    },
+    {
+      "scalar": 103059.0,
+      "listing": 32346.0,
+      "prefix": 21816.0,
+      "points": 11392.0,
+      "projected": 591.0,
+      "adaptive": 21786.0,
+      "build": 71986
+    },
+    {
+      "scalar": 103776.0,
+      "listing": 33022.0,
+      "prefix": 21396.0,
+      "points": 11000.5,
+      "projected": 380.5,
+      "adaptive": 21361.0,
+      "build": 75232
+    },
+    {
+      "scalar": 104613.0,
+      "listing": 92615.0,
+      "prefix": 17588.0,
+      "points": 9247.5,
+      "projected": 376.0,
+      "adaptive": 17508.0,
+      "build": 73369
+    },
+    {
+      "scalar": 102979.5,
+      "listing": 77076.0,
+      "prefix": 21040.0,
+      "points": 9172.0,
+      "projected": 376.0,
+      "adaptive": 20990.0,
+      "build": 71585
+    },
+    {
+      "scalar": 102899.0,
+      "listing": 67768.5,
+      "prefix": 21315.5,
+      "points": 11171.0,
+      "projected": 371.0,
+      "adaptive": 21270.5,
+      "build": 71976
+    },
+    {
+      "scalar": 103185.0,
+      "listing": 97163.5,
+      "prefix": 22101.5,
+      "points": 11788.0,
+      "projected": 435.5,
+      "adaptive": 22081.5,
+      "build": 71696
+    },
+    {
+      "scalar": 104242.0,
+      "listing": 63500.0,
+      "prefix": 22002.0,
+      "points": 12714.0,
+      "projected": 571.0,
+      "adaptive": 21886.0,
+      "build": 71575
+    },
+    {
+      "scalar": 102919.5,
+      "listing": 62503.0,
+      "prefix": 21601.0,
+      "points": 12333.5,
+      "projected": 506.0,
+      "adaptive": 21510.5,
+      "build": 76244
+    },
+    {
+      "scalar": 105614.5,
+      "listing": 64783.0,
+      "prefix": 21520.5,
+      "points": 12258.0,
+      "projected": 516.0,
+      "adaptive": 21440.5,
+      "build": 75733
+    },
+    {
+      "scalar": 104412.5,
+      "listing": 63510.0,
+      "prefix": 21470.5,
+      "points": 12228.0,
+      "projected": 501.0,
+      "adaptive": 21465.5,
+      "build": 73569
+    },
+    {
+      "scalar": 104783.0,
+      "listing": 28609.0,
+      "prefix": 19632.0,
+      "points": 10444.5,
+      "projected": 511.0,
+      "adaptive": 19582.0,
+      "build": 72827
+    },
+    {
+      "scalar": 104523.0,
+      "listing": 67267.5,
+      "prefix": 21636.0,
+      "points": 12573.0,
+      "projected": 511.0,
+      "adaptive": 21586.0,
+      "build": 73669
+    },
+    {
+      "scalar": 103135.0,
+      "listing": 145295.0,
+      "prefix": 21616.0,
+      "points": 12734.0,
+      "projected": 521.0,
+      "adaptive": 21560.5,
+      "build": 73519
+    },
+    {
+      "scalar": 104938.0,
+      "listing": 160513.5,
+      "prefix": 22357.0,
+      "points": 13285.0,
+      "projected": 561.0,
+      "adaptive": 22312.0,
+      "build": 73399
+    },
+    {
+      "scalar": 104873.0,
+      "listing": 85292.0,
+      "prefix": 22377.5,
+      "points": 14398.0,
+      "projected": 892.0,
+      "adaptive": 22347.5,
+      "build": 71786
+    },
+    {
+      "scalar": 103029.5,
+      "listing": 32065.0,
+      "prefix": 21616.0,
+      "points": 13535.5,
+      "projected": 636.0,
+      "adaptive": 21631.0,
+      "build": 71435
+    },
+    {
+      "scalar": 104748.0,
+      "listing": 95861.5,
+      "prefix": 19847.5,
+      "points": 11837.0,
+      "projected": 671.5,
+      "adaptive": 19827.5,
+      "build": 71795
+    },
+    {
+      "scalar": 104963.0,
+      "listing": 98827.0,
+      "prefix": 21801.0,
+      "points": 13836.5,
+      "projected": 646.5,
+      "adaptive": 21781.5,
+      "build": 71425
+    },
+    {
+      "scalar": 103079.5,
+      "listing": 113980.5,
+      "prefix": 19977.0,
+      "points": 12003.0,
+      "projected": 641.0,
+      "adaptive": 19942.5,
+      "build": 73388
+    },
+    {
+      "scalar": 103385.5,
+      "listing": 142419.0,
+      "prefix": 20038.0,
+      "points": 12273.0,
+      "projected": 651.5,
+      "adaptive": 20017.5,
+      "build": 71766
+    },
+    {
+      "scalar": 103165.0,
+      "listing": 116786.0,
+      "prefix": 22247.0,
+      "points": 16466.5,
+      "projected": 942.0,
+      "adaptive": 22212.0,
+      "build": 73278
+    },
+    {
+      "scalar": 103495.5,
+      "listing": 185746.0,
+      "prefix": 22538.0,
+      "points": 15850.0,
+      "projected": 822.0,
+      "adaptive": 22502.5,
+      "build": 73258
+    }
+  ]
+}

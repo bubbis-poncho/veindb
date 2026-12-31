@@ -1,0 +1,51 @@
+namespace pilot
+
+priv fn uses_fixture(mut db: vein.Database, n: u64, fan: bool, wide: bool, both: bool)
+    needs { std.sys.Fs } fails { vein.Error, kv.Error } {
+    let b = vein.Batch { vertices: [vein.Vertex { id: 0, kind: "Project" },vein.Vertex { id: 1, kind: "Project" }] }
+    for i in 0..96 {
+        b.vertices.push(vein.Vertex { id: 2+i, kind: if i == 31 { "Other" } else { "Tech" } })
+        if i < 32 { b.edges.push(vein.Edge { src: 0, label: "Uses", dst: 2+i }) }
+        if i >= 16 && i < 80 { b.edges.push(vein.Edge { src: 1, label: "Uses", dst: 2+i }) }
+    }
+    db.commit(b)?
+    for k in 0..n/256 {
+        let batch = vein.Batch {}
+        for j in 0..256 {
+            let id = k*256+j+98
+            batch.vertices.push(vein.Vertex { id, kind: if wide || both { "Tech" } else { "Project" } })
+            let src: u64 = if both { j%2 } else if wide { 1 } else { id }
+            let dst = if wide || both { id } else if fan { 18+j%8 } else { 82+j%16 }
+            batch.edges.push(vein.Edge { src, label: "Uses", dst })
+        }
+        db.commit(batch)?
+    }
+    db.flush()?
+}
+
+priv fn lab_main(mode: str, folder: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { vein.Error, kv.Error, std.sys.IoError } {
+    let db = vein.Database.create(folder)?
+    {
+        errdefer db.close_quiet()
+        if mode == "hub3" || mode == "hub32" || mode == "hub1024" || mode == "hub100k" || mode == "sparse" {
+            let size: u64 = if mode == "hub3" { 3 } else if mode == "hub32" { 32 } else if mode == "hub1024" { 1024 } else { 100000 }
+            let t = vein.lab_hub(mut db,size,mode=="sparse")?
+            std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+        } else if mode == "dense" || mode == "tenant" || mode == "spaced" {
+            let t = vein.lab_index(mut db,mode)?
+            std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+        } else if mode == "imports" {
+            build_fixture(mut db)?
+            let t = vein.lab_pairs(mut db,true,1,3,1)?
+            std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+        } else {
+            let n: u64 = if mode == "small" || mode == "same" { 0 } else if mode == "both" { 256 } else if mode == "medium" { 2048 } else { 32768 }
+            uses_fixture(mut db,n,mode=="fan",mode=="wide" || mode=="reverse",mode=="both")?
+            let same = mode == "same"
+            let t = vein.lab_pairs(mut db,false,if mode=="reverse" { 1 } else { 0 },if same || mode=="reverse" { 0 } else { 1 },if same { 0 } else { 15 })?
+            std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+        }
+    }
+    db.close()?
+}

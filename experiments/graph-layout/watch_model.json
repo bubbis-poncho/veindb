@@ -1,0 +1,8 @@
+{
+  "worlds": 6272,
+  "transitions": 149120,
+  "cascades": 18816,
+  "recreate_without_links": 18816,
+  "simultaneous": 37632,
+  "failures": 0
+}

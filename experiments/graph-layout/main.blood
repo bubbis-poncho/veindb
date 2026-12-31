@@ -1,0 +1,83 @@
+namespace pilot
+
+pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "graph-probe" {
+            lab_main(args[1],args[2])?
+            return
+        }
+        if !args.is_empty() && args[0] == "recovery" { recovery(args)?; return }
+        if args.len() == 3 && args[0] == "qualify-seed" { qualify_seed(args[1], args[2])?; return }
+        if args.len() == 3 && args[0] == "qualify-copy" { qualify_copy(args[1], args[2])?; return }
+        if !args.is_empty() && args[0] == "quality" { quality(args)?; return }
+        if args.len() == 3 && args[0] == "latency" && args[2] == "100000" { latency(args[1])?; return }
+        if args.len() == 3 && args[0] == "storage-verify" { verify_sequential(args[1], args[2])?; return }
+        if !args.is_empty() && args[0] == "storage-trace" { storage_trace(args)?; return }
+        if !args.is_empty() && args[0] == "storage-lab" { storage_lab(args)?; return }
+        if args.len() == 3 && args[0] == "control" {
+            control(args[1], args[2])?
+            return
+        }
+        if args.len() == 3 && args[0] == "read" {
+            let db = vein.Database.open_mapped(args[1])?
+            let response = {
+                errdefer db.close_quiet()
+                let result = db.read(args[2], [], vein.QueryBudget {})?
+                result.json()?
+            }
+            db.close()?
+            std.sys.Stdio.write_out("$response\n")?
+            return
+        }
+        if args.len() >= 3 && args[0] == "impact" {
+            impact(args[1], args.view_of()[2..args.len()])?
+            return
+        }
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: pilot (demo|measure|updates|metrics|snapshots|capacity|descriptors|selective|durable) NEW_DIRECTORY or pilot impact GRAPH FILE... or pilot read GRAPH STATEMENT")
+            fail Failure.Usage
+        }
+        if args[0] == "demo" { demo(args[1])? }
+        else if args[0] == "durable" || args[0] == "durable-ack" || args[0] == "durable-recover" || args[0] == "durable-trace" {
+            durable(args[1], args[0])?
+        }
+        else if args[0] == "metrics" { metrics(args[1])? }
+        else if args[0] == "snapshots" { snapshots(args[1])? }
+        else if args[0] == "idle" {
+            let db = vein.Database.open_mapped(args[1])?
+            {
+                errdefer db.close_quiet()
+                if db.vertex(42)?.is_none() { fail Failure.WrongResult }
+                std.sys.Stdio.write_out("ready\n")?
+                let input = std.bytes.Bytes.new()
+                let _ = std.sys.Stdio.read_in(mut input)?
+            }
+            db.close()?
+        }
+        else if args[0] == "capacity" { capacity(args[1])? }
+        else if args[0] == "descriptors" { descriptors(args[1])? }
+        else if args[0] == "selective" { selective(args[1])? }
+        else if args[0] == "measure" { measure(args[1])? }
+        else if args[0] == "updates" { updates(args[1])? }
+        else { fail Failure.Usage }
+    }
+}
+
+test "embedded consumer round trip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-pilot")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("case")?
+        demo(root)?
+        impact(std.path.join(root, "restored"), ["src/types.rs"])?
+    }
+}
+
+test "fixture seeds and joins agree" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-metrics")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        measure(tmp.join("case")?)?
+    }
+}

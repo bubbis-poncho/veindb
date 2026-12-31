@@ -1,0 +1,569 @@
+namespace vein
+
+// Lab code only. Inputs are well-formed graphs on a single idle writer.
+// Fixed MATCH (a)-[:R]->(h)<-[:R]-(b), or the reverse, with two bound IDs.
+// No property predicates, budget accounting, general planner or callbacks.
+@derive(std.Json)
+pub struct PairStudy {
+    pub scalar: Vec<u64> = [],
+    pub listing: Vec<u64> = [],
+    pub prefix: Vec<u64> = [],
+    pub points: Vec<u64> = [],
+    pub adaptive: Vec<u64> = [],
+    pub projected: Vec<u64> = [],
+    pub scalar_work: u64 = 0,
+    pub listing_work: u64 = 0,
+    pub a_degree: u64 = 0,
+    pub b_degree: u64 = 0,
+    pub count: u64 = 0,
+    pub build_ns: u64 = 0,
+    pub csr_bytes: u64 = 0,
+    pub watch_fits: bool = false,
+    pub default_fits: bool = false,
+}
+
+priv fn lab_row(db: Database, label: str, dir: Direction, src: u64, cap: u64 = std.u64.MAX)
+    -> Vec<u64> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let k = relation(label,dir)?
+    k.push_u64_be(src)
+    let size = k.len()
+    let row: Vec<u64> = []
+    let bad = false
+    let _ = db.raw.scan_prefix_each_while(k,{ key,_ =>
+        if key.len() != size+8 { bad = true }
+        else { row.push(std.bytes.load_u64_be(key,size)) }
+        !bad && row.len() < cap
+    })?
+    if bad { fail Error.Corrupt }
+    row
+}
+
+priv fn lab_kind(mut db: Database, id: u64, kind: str) -> bool
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(v) = db.vertex(id)? else { return false }
+    v.kind == kind
+}
+
+priv fn lab_compare(mut db: Database, ids: [u64], row: [u64], hub: str) -> u64
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let j: u64 = 0
+    let count: u64 = 0
+    for id in ids {
+        while j < row.len() && row[j] < id { j += 1 }
+        if j == row.len() { break }
+        if row[j] == id && lab_kind(mut db,id,hub)? { count += 1 }
+    }
+    count
+}
+
+priv fn lab_count(mut db: Database, p: Projection, a: u64, b: u64, left: str, hub: str,
+    label: str, dir: Direction, method: u64)
+    -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    if a == b || !lab_kind(mut db,a,left)? || !lab_kind(mut db,b,left)? { return 0 }
+    let count: u64 = 0
+    if method == 4 {
+        let .Some(x) = locate(p.ids,a) else { fail Error.Corrupt }
+        let .Some(y) = locate(p.ids,b) else { fail Error.Corrupt }
+        let j = p.offsets[y].to_u64()
+        let end = p.offsets[y+1].to_u64()
+        for i in p.offsets[x].to_u64()..p.offsets[x+1].to_u64() {
+            let t = p.targets[i]
+            while j < end && p.targets[j] < t { j += 1 }
+            if j == end { break }
+            if p.targets[j] == t && lab_kind(mut db,p.ids[t.to_u64()],hub)? { count += 1 }
+        }
+        return count
+    }
+    if method == 5 {
+        // Look one past the sample. With no catalog degrees, either side can be the hub.
+        let first = lab_row(db,label,dir,a,65)?
+        let second = lab_row(db,label,dir,b,65)?
+        if first.len() < 65 && second.len() < 65 { return lab_compare(mut db,first,second,hub)? }
+        if first.len() < 65 { return lab_points(mut db,first,b,hub,label,dir)? }
+        if second.len() < 65 { return lab_points(mut db,second,a,hub,label,dir)? }
+        // Both long. The tested route restarts both scans.
+    }
+    let ids = lab_row(db,label,dir,a)?
+    if method == 3 { return lab_points(mut db,ids,b,hub,label,dir)? }
+    lab_compare(mut db,ids,lab_row(db,label,dir,b)?,hub)?
+}
+
+priv fn lab_points(mut db: Database, ids: [u64], b: u64, hub: str, label: str, dir: Direction)
+    -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    let count: u64 = 0
+    for id in ids {
+        let found = if dir == .Out { db.edge(b,label,id)?.is_some() }
+            else { db.edge(id,label,b)?.is_some() }
+        if found && lab_kind(mut db,id,hub)? { count += 1 }
+    }
+    count
+}
+
+pub fn lab_pairs(mut db: Database, incoming: bool, a: u64, b: u64, expected: u64)
+    -> PairStudy needs { std.sys.Fs } fails { Error, kv.Error } {
+    let label = if incoming { "Imports" } else { "Uses" }
+    let dir: Direction = if incoming { .In } else { .Out }
+    let left = if incoming { "RepoFile" } else { "Project" }
+    let hub = if incoming { "RepoFile" } else { "Tech" }
+    let pattern = if incoming { "MATCH (a:RepoFile)<-[:Imports]-(h:RepoFile)-[:Imports]->(b:RepoFile)" }
+        else { "MATCH (a:Project)-[:Uses]->(h:Tech)<-[:Uses]-(b:Project)" }
+    let sql = "$pattern WHERE a.id = $a AND b.id = $b RETURN "
+    let scalar = Pattern.prepare("${sql}COUNT(*)")?
+    let listing = Pattern.prepare("${sql}h.id")?
+    let budget = QueryBudget { max_buffered_rows: 1000000, max_examined: 5000000 }
+    let t = PairStudy { count: expected }
+    let begin = std.perf.now_ns()
+    let p = db.project(label,dir)?
+    t.build_ns = std.perf.now_ns()-begin
+    t.csr_bytes = p.bytes()
+    t.a_degree = lab_row(db,label,dir,a)?.len()
+    t.b_degree = lab_row(db,label,dir,b)?.len()
+    for trial in 0..19 {
+        for step in 0..6 {
+            let which = (step + trial)%6
+            let start = std.perf.now_ns()
+            if which == 0 {
+                let r = db.pattern(scalar,budget)?
+                let ns = std.perf.now_ns()-start
+                if r.rows != [[.UInt(expected)]] { fail Error.Corrupt }
+                t.scalar_work = r.stats.examined
+                if trial > 0 { t.scalar.push(ns) }
+            } else if which == 1 {
+                let r = db.pattern(listing,budget)?
+                let ns = std.perf.now_ns()-start
+                if r.rows.len() != expected { fail Error.Corrupt }
+                t.listing_work = r.stats.examined
+                if trial > 0 { t.listing.push(ns) }
+            } else {
+                let answer = lab_count(mut db,p,a,b,left,hub,label,dir,which)?
+                let ns = std.perf.now_ns()-start
+                if answer != expected { fail Error.Corrupt }
+                if trial > 0 {
+                    if which == 2 { t.prefix.push(ns) }
+                    else if which == 3 { t.points.push(ns) }
+                    else if which == 4 { t.projected.push(ns) }
+                    else { t.adaptive.push(ns) }
+                }
+            }
+        }
+    }
+    t.watch_fits = lab_watch_fits(mut db,scalar)?
+    t.default_fits = lab_default_fits(mut db,scalar)?
+    t
+}
+
+priv fn lab_watch_fits(mut db: Database, p: Pattern) -> bool needs { std.sys.Fs } fails { Error, kv.Error } {
+    let _ = db.watch_trails(p,QueryBudget {}) catch {
+        Error.TooLarge => return false
+        _ => ?
+    }
+    true
+}
+
+priv fn lab_default_fits(mut db: Database, p: Pattern) -> bool needs { std.sys.Fs } fails { Error, kv.Error } {
+    let _ = db.pattern(p,QueryBudget {}) catch {
+        Error.TooLarge => return false
+        _ => ?
+    }
+    true
+}
+
+// A deliberately narrow experimental overlay. One fixed outgoing source,
+// only link edits to existing vertices, one event per refresh, no cascades.
+// Keep the original DynamicProjection alive as an independent control;
+// only its immutable CSR, direction, label and owner are used by the probe.
+@derive(Copy)
+priv struct LabEdit { id: u64, present: bool }
+
+priv struct LabDelta { version: u64, edits: Vec<LabEdit> = [] }
+
+priv fn lab_base_has(base: Projection, id: u64) -> bool {
+    let lo = base.offsets[0].to_u64()
+    let hi = base.offsets[1].to_u64()
+    let stop = hi
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        if base.ids[base.targets[mid].to_u64()] < id { lo = mid + 1 }
+        else { hi = mid }
+    }
+    lo < stop && base.ids[base.targets[lo].to_u64()] == id
+}
+
+priv fn lab_stage(p: DynamicProjection, old: LabDelta, e: Edge, present: bool)
+    -> Vec<LabEdit> fails { Error } {
+    if e.src != 0 || e.label != p.label || locate(p.base.ids,e.dst).is_none() {
+        fail Error.InvalidRecord
+    }
+    let out: Vec<LabEdit> = []
+    let pending = lab_base_has(p.base,e.dst) != present
+    let edit = LabEdit { id: e.dst, present }
+    for prev in old.edits {
+        if prev.id == e.dst { continue }
+        if pending && prev.id > e.dst { out.push(edit)
+            pending = false }
+        out.push(prev)
+    }
+    if pending { out.push(edit) }
+    out
+}
+
+priv fn lab_refresh(mut db: Database, p: DynamicProjection, mut current: LabDelta, cap: u64)
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let head = projection_head(mut db,p)?
+    if current.version+1 != head || p.dir != .Out || p.base.ids[0] != 0 { fail Error.InvalidRecord }
+    let events = db.changes(current.version,1)?
+    if events.len() != 1 || events[0].revision != head || !events[0].deleted_ids().is_empty() ||
+       !events[0].batch.vertices.is_empty() || events[0].batch.edges.len()+events[0].batch.unlinks.len() != 1 {
+        fail Error.InvalidRecord
+    }
+    let staged = if events[0].batch.edges.is_empty() {
+        lab_stage(p,current,events[0].batch.unlinks[0],false)?
+    } else { lab_stage(p,current,events[0].batch.edges[0],true)? }
+    if 128+16*(current.edits.len()+staged.len()) > cap { fail Error.TooLarge }
+    current.edits = move staged
+    current.version = head
+}
+
+priv fn lab_walk(p: DynamicProjection, patch: LabDelta, mut scratch: Scratch, limit: u64) -> Walk fails { Error } {
+    if patch.edits.is_empty() { return p.base.walk(mut scratch,[0],1,limit)? }
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(0)
+    let result = Walk { rows: [Visit { id: 0, depth: 0 }] }
+    let i = p.base.offsets[0].to_u64()
+    let end = p.base.offsets[1].to_u64()
+    let j: u64 = 0
+    while i < end || j < patch.edits.len() {
+        let base_id = if i < end { p.base.ids[p.base.targets[i].to_u64()] } else { std.u64.MAX }
+        if j < patch.edits.len() && patch.edits[j].id <= base_id {
+            let edit = patch.edits[j]
+            if edit.id == base_id && i < end { i += 1 }
+            j += 1
+            if edit.present { enqueue_neighbor(mut result,mut seen,edit.id,1,limit) }
+        } else {
+            enqueue_neighbor(mut result,mut seen,base_id,1,limit)
+            i += 1
+        }
+        if result.truncated { break }
+    }
+    result
+}
+
+@derive(std.Json)
+pub struct LabHub {
+    pub degree: u64,
+    pub sparse: bool,
+    pub build_ns: u64,
+    pub base_bytes: u64,
+    pub first_fits: bool = true,
+    pub refresh: Vec<u64> = [],
+    pub delta: Vec<u64> = [],
+    pub direct_short: Vec<u64> = [],
+    pub direct_full: Vec<u64> = [],
+    pub now_short: Vec<u64> = [],
+    pub now_full: Vec<u64> = [],
+    pub new_short: Vec<u64> = [],
+    pub new_full: Vec<u64> = [],
+    pub stamped_short: Vec<u64> = [],
+    pub stamped_full: Vec<u64> = [],
+    pub cost: Vec<u64> = [],
+    pub edits: Vec<u64> = [],
+    pub matches: Vec<u64> = [],
+}
+
+priv fn lab_vid(x: u64, sparse: bool) -> u64 {
+    if sparse && x > 0 { return 4294967311*x }
+    x
+}
+
+priv fn lab_cap(mut db: Database, mut p: DynamicProjection) -> bool
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let start = p.version
+    db.refresh_bounded(mut p,ProjectionBudget { max_overlay_bytes: 65536 }) catch {
+        Error.TooLarge => {
+            if p.version != start { fail Error.Corrupt }
+            return false
+        }
+        _ => ?
+    }
+    true
+}
+
+// Same delta with VeinDB ordinal visitation. All edited targets are existing IDs.
+priv fn lab_stamped(p: DynamicProjection, patch: LabDelta, mut scratch: Scratch, limit: u64)
+    -> Walk fails { Error } {
+    if patch.edits.is_empty() { return p.base.walk(mut scratch,[0],1,limit)? }
+    let result = Walk { rows: [Visit { id: 0, depth: 0 }] }
+    if scratch.marks.len() < p.base.ids.len() || scratch.epoch == std.u16.MAX {
+        scratch.marks = Vec.filled<u16>(p.base.ids.len(), 0)
+        scratch.epoch = 0
+    }
+    scratch.epoch += 1
+    scratch.queue.clear()
+    scratch.marks[0] = scratch.epoch
+    scratch.queue.push(0)
+    let i = p.base.offsets[0].to_u64()
+    let end = p.base.offsets[1].to_u64()
+    let j: u64 = 0
+    while i < end || j < patch.edits.len() {
+        let slot = if i < end { p.base.targets[i].to_u64() } else { 0 }
+        let base_id = if i < end { p.base.ids[slot] } else { std.u64.MAX }
+        if j < patch.edits.len() && patch.edits[j].id <= base_id {
+            let item = patch.edits[j]
+            if item.id == base_id && i < end { i += 1 }
+            j += 1
+            if !item.present { continue }
+            let .Some(s) = locate(p.base.ids,item.id) else { fail Error.Corrupt }
+            slot = s
+        } else { i += 1 }
+        if scratch.marks[slot] == scratch.epoch { continue }
+        if result.rows.len() == limit {
+            result.truncated = true
+            return result
+        }
+        scratch.marks[slot] = scratch.epoch
+        scratch.queue.push(slot.to_u32())
+        result.rows.push(Visit { id: p.base.ids[slot], depth: 1 })
+    }
+    result
+}
+
+priv fn lab_compare_walks(mut db: Database, p: DynamicProjection, patch: LabDelta, mut scratch: Scratch,
+    limit: u64, round: u64, mut direct: Vec<u64>, mut now: Vec<u64>, mut candidate: Vec<u64>, mut stamped: Vec<u64>)
+    -> u64 needs { std.sys.Fs } fails { Error, kv.Error } {
+    let a = Walk {}
+    let b = Walk {}
+    let c = Walk {}
+    let d = Walk {}
+    for step in 0..4 {
+        let method = (step+round)%4
+        let start = std.perf.now_ns()
+        if method == 0 {
+            a = db.walk([0],"Uses",.Out,1,limit)?
+            direct.push(std.perf.now_ns()-start)
+        } else if method == 1 {
+            b = p.walk(mut scratch,[0],1,limit)?
+            now.push(std.perf.now_ns()-start)
+        } else if method == 2 {
+            c = lab_walk(p,patch,mut scratch,limit)?
+            candidate.push(std.perf.now_ns()-start)
+        } else {
+            d = lab_stamped(p,patch,mut scratch,limit)?
+            stamped.push(std.perf.now_ns()-start)
+        }
+    }
+    if a != b || a != c || a != d || (a.truncated && a.rows.len() != limit) { fail Error.Corrupt }
+    a.rows.len()
+}
+
+pub fn lab_hub(mut db: Database, n: u64, sparse: bool) -> LabHub
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.commit(Batch { vertices: [Vertex { id: 0, kind: "Project" }] })?
+    let offset: u64 = 1
+    while offset <= n+8 {
+        let b = Batch {}
+        let end = std.num.min(n+9,offset+1024)
+        for i in offset..end {
+            let id = lab_vid(i,sparse)
+            b.vertices.push(Vertex { id, kind: "Tech" })
+            if i <= n { b.edges.push(Edge { src: 0, dst: id, label: "Uses" }) }
+        }
+        db.commit(b)?
+        offset = end
+    }
+    db.flush()?
+    let start = std.perf.now_ns()
+    let p = db.dynamic_project("Uses",.Out)?
+    let t = LabHub { degree: n, sparse, build_ns: std.perf.now_ns()-start, base_bytes: p.base.bytes() }
+    let guard = db.dynamic_project("Uses",.Out)?
+    let patch = LabDelta { version: p.version }
+    let scratch = Scratch.new()
+    let _ = p.walk(mut scratch,[0],1,n+10)?
+    for r in 0..24 {
+        let i = r%8
+        let target = if i%2 == 0 { n/2+1+(i/2)%std.num.max(1u64,n/2) } else { n+1+i/2 }
+        let edge = Edge { src: 0, label: "Uses", dst: lab_vid(target,sparse) }
+        if (r < 8 && i%2 == 0) || (r >= 16 && i%2 == 1) {
+            db.commit(Batch { unlinks: [edge] })?
+        } else if r < 8 || r >= 16 {
+            db.commit(Batch { edges: [edge] })?
+        } else {
+            db.commit(Batch { edges: [Edge { src: 0, label: "Uses", dst: lab_vid(1,sparse), props: "{\"v\":$r}" }] })?
+        }
+        for j in 0..2 {
+            let begin = std.perf.now_ns()
+            if (r+j)%2 == 0 {
+                db.refresh_projection(mut p)?
+                t.refresh.push(std.perf.now_ns()-begin)
+            } else {
+                lab_refresh(mut db,p,mut patch,65536)?
+                t.delta.push(std.perf.now_ns()-begin)
+            }
+        }
+        if p.version != patch.version || patch.version != db.revision()? { fail Error.Corrupt }
+        t.cost.push(p.overlay_cost())
+        t.edits.push(patch.edits.len())
+        let _ = lab_compare_walks(mut db,p,patch,mut scratch,9,r,mut t.direct_short,mut t.now_short,mut t.new_short,mut t.stamped_short)?
+        let count = lab_compare_walks(mut db,p,patch,mut scratch,n+10,r,mut t.direct_full,mut t.now_full,mut t.new_full,mut t.stamped_full)?
+        t.matches.push(count-1)
+        if r == 0 { t.first_fits = lab_cap(mut db,mut guard)? }
+    }
+    if !patch.edits.is_empty() || p.changed_rows() != 0 || t.matches[23] != n { fail Error.Corrupt }
+    t
+}
+
+// A small directory over the existing ordered ID vector. Strip only
+// shared high bits. A key outside the range always misses.
+priv struct LabDirectory { shift: u64 = 0, offsets: Vec<u32> = [] }
+
+priv fn lab_directory(ids: Vec<u64>) -> LabDirectory {
+    let d = LabDirectory {}
+    if ids.is_empty() || ids[ids.len()-1] == ids.len()-1 { return d }
+    let spread = ids[0] ^ ids[ids.len()-1]
+    while spread > 4095 {
+        d.shift += 1
+        spread = spread >> 1
+    }
+    for i in 0..ids.len() {
+        let slot = (ids[i] >> d.shift) & 4095
+        while d.offsets.len() <= slot { d.offsets.push(i.to_u32()) }
+    }
+    while d.offsets.len() < 4097 { d.offsets.push(ids.len().to_u32()) }
+    d
+}
+
+priv fn lab_locate(ids: Vec<u64>, to: u64, d: LabDirectory) -> Option<u64> {
+    if d.offsets.is_empty() { return locate(ids,to) }
+    if to < ids[0] || to > ids[ids.len()-1] { return .None }
+    let slot = (to >> d.shift) & 4095
+    let lo = d.offsets[slot].to_u64()
+    let hi = d.offsets[slot+1].to_u64()
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        if ids[mid] < to { lo = mid + 1 }
+        else { hi = mid }
+    }
+    if lo < ids.len() && ids[lo] == to { return .Some(lo) }
+    .None
+}
+
+// Copy of VeinDB graph/projection.blood:29-81 (3a73bc8), with a temporary
+// directory built after the vertex scan and used for destination lookup.
+priv fn lab_project(db: Database, label: str, dir: Direction, max_bytes: u64) -> Projection
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    if max_bytes < 4 { fail Error.TooLarge }
+    let remaining = max_bytes - 4
+    let prefix = relation(label, dir)?
+    let n = prefix.len()
+    let ids: Vec<u64> = []
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, _ =>
+        if k.len() != 9 { fault = .Some(.Corrupt) }
+        else if remaining < 12 || ids.len() == std.u32.MAX.to_u64() { fault = .Some(.TooLarge) }
+        else {
+            remaining -= 12
+            ids.push(std.bytes.load_u64_be(k, 1))
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    let dir_index = lab_directory(ids)
+    let offsets: Vec<u32> = Vec.with_capacity(ids.len() + 1)
+    let targets: Vec<u32> = []
+    // Prefix keys are already in (source, destination) order.
+    let _ = db.raw.scan_prefix_each_while(prefix, { k, _ =>
+        if k.len() != n + 16 { fault = .Some(.Corrupt) }
+        else if remaining < 4 || targets.len() == std.u32.MAX.to_u64() { fault = .Some(.TooLarge) }
+        else {
+            remaining -= 4
+            let from = std.bytes.load_u64_be(k, n)
+            let to = std.bytes.load_u64_be(k, n + 8)
+            while offsets.len() < ids.len() && ids[offsets.len()] <= from {
+                offsets.push(targets.len().to_u32())
+            }
+            if offsets.is_empty() || ids[offsets.len() - 1] != from { fault = .Some(.Corrupt) }
+            else if lab_locate(ids, to, dir_index) is .Some(dst) { targets.push(dst.to_u32()) }
+            else { fault = .Some(.Corrupt) }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    while offsets.len() <= ids.len() { offsets.push(targets.len().to_u32()) }
+    // Regular graphs may skip indirect loads of per-row offsets. Check all
+    // boundaries once during construction, including empty and trailing rows.
+    let stride: u64 = 0
+    if !ids.is_empty() && targets.len() % ids.len() == 0 {
+        stride = targets.len() / ids.len()
+        for i in 0..ids.len() {
+            if offsets[i].to_u64() != i * stride {
+                stride = 0
+                break
+            }
+        }
+    }
+    Projection { ids, offsets, targets, stride }
+}
+
+priv fn lab_sparse_id(id: u64, mode: str) -> u64 {
+    if mode == "dense" { return id }
+    if mode == "tenant" { return (id%64)*288230376151711744 + (id/64)*7919 + 1 }
+    id*281474976710657 + 7
+}
+
+@derive(std.Json)
+pub struct LabIndex {
+    pub n: u64,
+    pub directory_bytes: u64,
+    pub csr_bytes: u64,
+    pub current: Vec<u64> = [],
+    pub directory: Vec<u64> = [],
+}
+
+pub fn lab_index(mut db: Database, mode: str) -> LabIndex needs { std.sys.Fs } fails { Error, kv.Error } {
+    let n: u64 = 32768
+    for part in 0..32 {
+        let batch = Batch {}
+        for j in 0..1024 {
+            let id = lab_sparse_id(part*1024+j,mode)
+            batch.vertices.push(Vertex { id, kind: "RepoFile" })
+        }
+        db.commit(batch)?
+    }
+    for part in 0..32 {
+        let batch = Batch {}
+        for j in 0..1024 {
+            let i = part*1024+j
+            let src = lab_sparse_id(i,mode)
+            for k in 0..3 {
+                let key = (i*7919+71+k*1367)%n
+                batch.edges.push(Edge { src, dst: lab_sparse_id(key,mode), label: "Imports" })
+            }
+        }
+        db.commit(batch)?
+    }
+    db.flush()?
+    let reference = db.project("Imports",.Out)?
+    let d = lab_directory(reference.ids)
+    let t = LabIndex { n, directory_bytes: 4*d.offsets.len(), csr_bytes: reference.bytes() }
+    if reference.ids.len() != n || reference.targets.len() != n*3 { fail Error.Corrupt }
+    for i in 0..n {
+        let id = reference.ids[i]
+        if lab_locate(reference.ids,id,d) != .Some(i) ||
+           lab_locate(reference.ids,id+1,d) != locate(reference.ids,id+1) { fail Error.Corrupt }
+    }
+    if lab_locate(reference.ids,std.u64.MAX,d).is_some() { fail Error.Corrupt }
+    for trial in 0..11 {
+        for step in 0..2 {
+            let current = (trial+step)%2 == 0
+            let start = std.perf.now_ns()
+            let other = if current { db.project("Imports",.Out)? }
+                        else { lab_project(db,"Imports",.Out,std.u64.MAX)? }
+            let ns = std.perf.now_ns()-start
+            if other.ids != reference.ids || other.offsets != reference.offsets ||
+                other.targets != reference.targets || other.stride != reference.stride { fail Error.Corrupt }
+            if trial != 0 {
+                if current { t.current.push(ns) } else { t.directory.push(ns) }
+            }
+        }
+    }
+    t
+}
