@@ -61,29 +61,29 @@ priv fn pair_kind(mut db: Database, id: u64, kind: str, budget: QueryBudget, mut
 // Scalar queries consume each common ID immediately. Watches also need
 // currently ineligible hubs, whose kind may change in a later revision.
 priv fn pair_hit(mut db: Database, plan: MatchPlan, pair: PairShape, hub: u64, budget: QueryBudget,
-    mut stats: QueryStats, scalar: bool, onmatch: (u64) -> bool)
+    mut stats: QueryStats, onmatch: (u64, bool) -> bool)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     if pair_reuses(plan, pair, hub) { return }
-    if scalar {
-        if pair_kind(mut db, hub, plan.segments[0].end_kind, budget, mut stats)? {
-            stats.matched = stats.matched.checked_add(1) catch { _ => fail Error.TooLarge }
-        }
-    } else if !onmatch(hub) { fail Error.TooLarge }
+    let eligible = pair_kind(mut db, hub, plan.segments[0].end_kind, budget, mut stats)?
+    if eligible {
+        stats.matched = stats.matched.checked_add(1) catch { _ => fail Error.TooLarge }
+    }
+    if !onmatch(hub, eligible) { fail Error.TooLarge }
 }
 
 priv fn pair_probe(mut db: Database, plan: MatchPlan, pair: PairShape, hub: u64, from_left: bool,
-    budget: QueryBudget, mut stats: QueryStats, scalar: bool, onmatch: (u64) -> bool)
+    budget: QueryBudget, mut stats: QueryStats, onmatch: (u64, bool) -> bool)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     pair_charge(budget, mut stats)?
     let key = if from_left { relation(plan.segments[1].label, pair.right)? }
         else { relation(plan.segments[0].label, pair.left)? }
     key.push_u64_be(if from_left { pair.b } else { pair.a })
     key.push_u64_be(hub)
-    if db.raw.contains(key)? { pair_hit(mut db, plan, pair, hub, budget, mut stats, scalar, onmatch)? }
+    if db.raw.contains(key)? { pair_hit(mut db, plan, pair, hub, budget, mut stats, onmatch)? }
 }
 
-priv fn pair_stream(mut db: Database, plan: MatchPlan, pair: PairShape, budget: QueryBudget,
-    mut stats: QueryStats, scalar: bool, onmatch: (u64) -> bool)
+priv fn pair_common(mut db: Database, plan: MatchPlan, pair: PairShape, budget: QueryBudget,
+    mut stats: QueryStats, onmatch: (u64, bool) -> bool)
     needs { std.sys.Fs } fails { Error, kv.Error } {
     if budget.max_buffered_rows == 0 || budget.max_bytes < 8 { fail Error.TooLarge }
     if pair.left == pair.right && pair_reuses(plan, pair, pair.a) { return }
@@ -95,7 +95,7 @@ priv fn pair_stream(mut db: Database, plan: MatchPlan, pair: PairShape, budget: 
     // also avoids opening a second range scan on a busy store.
     if slots == 1 || (a.done && a.ids.len() <= 8) {
         loop {
-            for id in a.ids { pair_probe(mut db, plan, pair, id, true, budget, mut stats, scalar, onmatch)? }
+            for id in a.ids { pair_probe(mut db, plan, pair, id, true, budget, mut stats, onmatch)? }
             if a.done { return }
             pair_page(db.raw, mut a, cap, budget, mut stats)?
         }
@@ -110,11 +110,11 @@ priv fn pair_stream(mut db: Database, plan: MatchPlan, pair: PairShape, budget: 
         if b.at == b.ids.len() && b.done { return }
         if probe_tail && (a.at == a.ids.len() || b.at == b.ids.len()) {
             while a.at < a.ids.len() {
-                pair_probe(mut db, plan, pair, a.ids[a.at], true, budget, mut stats, scalar, onmatch)?
+                pair_probe(mut db, plan, pair, a.ids[a.at], true, budget, mut stats, onmatch)?
                 a.at += 1
             }
             while b.at < b.ids.len() {
-                pair_probe(mut db, plan, pair, b.ids[b.at], false, budget, mut stats, scalar, onmatch)?
+                pair_probe(mut db, plan, pair, b.ids[b.at], false, budget, mut stats, onmatch)?
                 b.at += 1
             }
             return
@@ -129,13 +129,8 @@ priv fn pair_stream(mut db: Database, plan: MatchPlan, pair: PairShape, budget: 
         }
         let x = a.ids[a.at]
         let y = b.ids[b.at]
-        if x == y { pair_hit(mut db, plan, pair, x, budget, mut stats, scalar, onmatch)? }
+        if x == y { pair_hit(mut db, plan, pair, x, budget, mut stats, onmatch)? }
         if x <= y { a.at += 1 }
         if y <= x { b.at += 1 }
     }
-}
-
-priv fn pair_common(mut db: Database, plan: MatchPlan, pair: PairShape, budget: QueryBudget,
-    mut stats: QueryStats, onmatch: (u64) -> bool) needs { std.sys.Fs } fails { Error, kv.Error } {
-    pair_stream(mut db, plan, pair, budget, mut stats, false, onmatch)?
 }
