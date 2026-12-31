@@ -7,6 +7,7 @@ pub struct Projection {
     priv offsets: Vec<u32>,
     priv targets: Vec<u32>,
     priv stride: u64 = 0,
+    priv temporary: u64 = 0,
 }
 
 priv fn locate(ids: Vec<u64>, id: u64) -> Option<u64> {
@@ -28,6 +29,14 @@ pub fn Database.project(db: Database, label: str, dir: Direction) -> Projection
 
 pub fn Database.project_bounded(db: Database, label: str, dir: Direction, max_bytes: u64) -> Projection
     needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.project_with(label,dir,ProjectionOptions { max_bytes })?
+}
+
+/// The temporary directory is optional. Release it before the growing
+/// targets would exceed the budget. A CSR that fits on its own still fits.
+pub fn Database.project_with(db: Database, label: str, dir: Direction, options: ProjectionOptions) -> Projection
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let max_bytes = options.max_bytes
     if max_bytes < 4 { fail Error.TooLarge }
     let remaining = max_bytes - 4
     let prefix = relation(label, dir)?
@@ -44,6 +53,9 @@ pub fn Database.project_bounded(db: Database, label: str, dir: Direction, max_by
         fault.is_none()
     })?
     if fault is .Some(e) { fail e }
+    let directory = projection_directory(ids,options.lookup,remaining)
+    let temporary = 4 * directory.starts.len()
+    let reserved = temporary
     let offsets: Vec<u32> = Vec.with_capacity(ids.len() + 1)
     let targets: Vec<u32> = []
     // Prefix keys are already in (source, destination) order.
@@ -52,13 +64,17 @@ pub fn Database.project_bounded(db: Database, label: str, dir: Direction, max_by
         else if remaining < 4 || targets.len() == std.u32.MAX.to_u64() { fault = .Some(.TooLarge) }
         else {
             remaining -= 4
+            if remaining < reserved {
+                directory = ProjectionDirectory {}
+                reserved = 0
+            }
             let from = std.bytes.load_u64_be(k, n)
             let to = std.bytes.load_u64_be(k, n + 8)
             while offsets.len() < ids.len() && ids[offsets.len()] <= from {
                 offsets.push(targets.len().to_u32())
             }
             if offsets.is_empty() || ids[offsets.len() - 1] != from { fault = .Some(.Corrupt) }
-            else if locate(ids, to) is .Some(dst) { targets.push(dst.to_u32()) }
+            else if locate_destination(ids, to, directory) is .Some(dst) { targets.push(dst.to_u32()) }
             else { fault = .Some(.Corrupt) }
         }
         fault.is_none()
@@ -77,8 +93,11 @@ pub fn Database.project_bounded(db: Database, label: str, dir: Direction, max_by
             }
         }
     }
-    Projection { ids, offsets, targets, stride }
+    Projection { ids, offsets, targets, stride, temporary }
 }
+
+/// Largest temporary directory used while building. No directory is retained.
+pub fn Projection.build_directory_bytes(p: Projection) -> u64 { p.temporary }
 
 /// Logical array payload, excluding allocation slack and traversal scratch.
 pub fn Projection.bytes(p: Projection) -> u64 {
