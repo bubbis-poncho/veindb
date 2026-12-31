@@ -1,0 +1,41 @@
+namespace vein
+
+test "watch journal shares decoding across plans without sharing cursors or bypassing expiry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("watch-log")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [product(1,"a",1,true)] })?
+        let lag = db.watch(Query { kind: "Product" },QueryBudget {})?
+        let start = lag.revision()
+        let fast = db.subscribe("SUBSCRIBE SELECT sku, SUM(price) FROM Product GROUP BY sku")?
+        let slow = db.watch(Query { kind: "Product", columns: ["price"] },QueryBudget {})?
+        for i in 2..=70 {
+            db.commit(Batch { vertices: [product(1,"a",i.to_i64(),true)] })?
+            assert db.poll(mut fast,1)?.len() == 1
+        }
+        assert db.watch_log.slots.len() == WATCH_SLOTS && db.watch_log.hits == 0
+        assert db.poll_rows(mut slow,69)?.len() == 1
+        assert slow.row(1) == .Some([.UInt(70)]) && db.watch_log.hits == WATCH_SLOTS
+        assert db.changes(start,69)?.len() == 69 && db.watch_log.hits == WATCH_SLOTS
+        db.retain_from(69)?
+        let stale: Option<Vec<RowDifference>> = try db.poll_rows(mut lag,69)
+        assert stale.is_none() && lag.revision() == start
+        db.commit(Batch { vertices: [product(1,"b",10,true)] })?
+        assert db.poll_rows(mut slow,1)?.len() == 1 && db.poll(mut fast,1)?.len() == 2
+        assert db.watch_log.hits == WATCH_SLOTS + 1
+    }
+}
+
+test "watch journal charges replacements and bypasses oversized events" {
+    let log = WatchJournal {}
+    keep_change(mut log,WatchEntry { event: Change { revision: 1 }, bytes: WATCH_BYTES })
+    keep_change(mut log,WatchEntry { event: Change { revision: 2 }, bytes: WATCH_BYTES + 1 })
+    assert log.bytes == WATCH_BYTES && log.slots[1].event.revision == 1
+    keep_change(mut log,WatchEntry { event: Change { revision: 65 }, bytes: 42 })
+    assert log.bytes == 42 && log.slots[1].event.revision == 65
+    keep_change(mut log,WatchEntry { event: Change { revision: 2 }, bytes: WATCH_BYTES })
+    assert log.bytes == WATCH_BYTES && log.slots[1].event.revision == 0
+    assert watch_weight(Change { schema: .Some(Catalog { version: 1 }) }) > WATCH_BYTES
+}

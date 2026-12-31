@@ -142,9 +142,9 @@ priv fn watch_page(mut db: Database, w: RowWatch, commits: u64)
     let pos = end
     while pos > w.revision {
         pos -= 1
-        let events = db.changes(pos, 1)?
-        if events.len() != 1 { fail Error.Corrupt }
-        page.apply(w, events[0])?
+        let cached = watch_change(mut db,pos + 1)?
+        page.apply(w, cached.event)?
+        keep_change(mut db.watch_log,move cached)
     }
     if page.untouched_rows > page.remaining_rows ||
         page.untouched_bytes > page.remaining_bytes { fail Error.TooLarge }

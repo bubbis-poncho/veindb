@@ -167,9 +167,8 @@ pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec
     // Validate earlier versions too, as in the original subscription API.
     while pos > s.revision {
         pos -= 1
-        let changes = db.changes(pos, 1)?
-        if changes.len() != 1 { fail Error.Corrupt }
-        let change: view Change = changes[0]
+        let cached = watch_change(mut db,pos + 1)?
+        let change: view Change = cached.event
         for id in change.deleted_ids() {
             if left == 0 { fail Error.TooLarge }
             left -= 1
@@ -190,6 +189,7 @@ pub fn Database.poll(mut db: Database, mut s: Subscription, commits: u64) -> Vec
             }
             final_rows.insert(v.id, move value)
         }
+        keep_change(mut db.watch_log,move cached)
     }
     // Compute before publication so a decode or arithmetic error cannot
     // partially advance the subscription.

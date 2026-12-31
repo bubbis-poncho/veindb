@@ -1,0 +1,63 @@
+namespace vein
+
+// A small direct-mapped cache shared only by watches on the same handle.
+// Journal entries above the retention floor are immutable. Every reader
+// validates owner, head and floor with watch_end before entering this path.
+// No invalidation, decoding or allocation on commit. CDC still reads the log.
+priv const WATCH_SLOTS: u64 = 64
+priv const WATCH_BYTES: u64 = 4194304
+
+priv struct WatchEntry {
+    event: Change = Change {},
+    bytes: u64 = 0,
+}
+
+priv struct WatchJournal {
+    slots: Vec<WatchEntry> = [],
+    bytes: u64 = 0,
+    hits: u64 = 0,
+}
+
+priv fn watch_weight(event: Change) -> u64 {
+    // Schemas have nested, variable-sized collections. Leave them uncached.
+    if event.schema.is_some() { return WATCH_BYTES + 1 }
+    let bytes: u64 = 192
+    if event.merge_deletes is .Some(ids) { bytes += ids.len() * 8 }
+    for v in event.batch.vertices { bytes += 96 + v.kind.len() + v.name.len() + v.props.len() }
+    for e in event.batch.edges { bytes += 80 + e.label.len() + e.props.len() }
+    for e in event.batch.unlinks { bytes += 80 + e.label.len() + e.props.len() }
+    bytes
+}
+
+// Move the entry out during use, so even consumers that need a mutable
+// database (vector lookups) borrow no cache storage. A failed poll merely
+// evicts the entry. No watcher owns another watcher's cursor or state.
+priv fn watch_change(mut db: Database, revision: u64) -> WatchEntry
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let slot = revision % WATCH_SLOTS
+    if slot < db.watch_log.slots.len() && db.watch_log.slots[slot].event.revision == revision {
+        let entry = std.mem.replace(mut db.watch_log.slots[slot], WatchEntry {})
+        db.watch_log.bytes -= entry.bytes
+        db.watch_log.hits += 1
+        return entry
+    }
+    let .Some(raw) = db.raw.get(journal_key(revision))? else { fail Error.Corrupt }
+    let event = decode_change(raw)?
+    if event.revision != revision { fail Error.Corrupt }
+    let bytes = watch_weight(event)
+    WatchEntry { event, bytes }
+}
+
+priv fn keep_change(mut log: WatchJournal, move entry: WatchEntry) {
+    if entry.bytes > WATCH_BYTES { return }
+    let slot = entry.event.revision % WATCH_SLOTS
+    if slot < log.slots.len() { log.bytes -= log.slots[slot].bytes }
+    if entry.bytes > WATCH_BYTES - log.bytes {
+        log.slots = []
+        log.bytes = 0
+    }
+    if log.slots.len() <= slot { log.slots.reserve(WATCH_SLOTS - log.slots.len()) }
+    while log.slots.len() <= slot { log.slots.push(WatchEntry {}) }
+    log.bytes += entry.bytes
+    log.slots[slot] = move entry
+}

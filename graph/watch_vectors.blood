@@ -177,18 +177,18 @@ pub fn Database.poll_vectors(mut db: Database, mut w: VectorWatch, commits: u64)
     let left = w.budget.max_examined
     while pos > w.revision {
         pos -= 1
-        let events = db.changes(pos, 1)?
-        if events.len() != 1 { fail Error.Corrupt }
-        for id in events[0].deleted_ids() {
+        let cached = watch_change(mut db,pos + 1)?
+        for id in cached.event.deleted_ids() {
             if left == 0 { fail Error.TooLarge }
             left -= 1
             if !pending.contains(id) { pending.insert(id, .None) }
         }
-        for v in events[0].batch.vertices {
+        for v in cached.event.batch.vertices {
             if left == 0 { fail Error.TooLarge }
             left -= 1
             if !pending.contains(v.id) { pending.insert(v.id, refreshed_score(mut db, w, v, mut out)?) }
         }
+        keep_change(mut db.watch_log,move cached)
     }
     let count = w.scores.len()
     let updates: Vec<u64> = []

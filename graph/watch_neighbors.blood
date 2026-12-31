@@ -56,9 +56,8 @@ pub fn Database.poll_neighbors(mut db: Database, mut w: NeighborWatch, commits: 
     let pos = w.revision
     let cleared = false
     while pos < end {
-        let changes = db.changes(pos, 1)?
-        if changes.len() != 1 { fail Error.Corrupt }
-        let event: view Change = changes[0]
+        let cached = watch_change(mut db,pos + 1)?
+        let event: view Change = cached.event
         for id in event.deleted_ids() {
             if left == 0 { fail Error.TooLarge }
             left -= 1
@@ -69,6 +68,7 @@ pub fn Database.poll_neighbors(mut db: Database, mut w: NeighborWatch, commits: 
         }
         neighbor_edits(w, event.batch.edges, true, mut pending, mut left)?
         neighbor_edits(w, event.batch.unlinks, false, mut pending, mut left)?
+        keep_change(mut db.watch_log,move cached)
         pos += 1
     }
     // A cascade at the root invalidates even links omitted by the journal.
