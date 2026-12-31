@@ -49,7 +49,6 @@ jobs:
         shell: bash
         run: python3 -B experiments/batched-vectors/verify.py && scripts/certified-check --self-test && scripts/vector-bench --self-test
       - name: Check mathematical cosine against the independent integer oracle
-        if: github.ref != 'refs/heads/ci/w21focus'
         shell: bash
         run: scripts/certified-check
       - name: Measure whole groups and strong scalar controls

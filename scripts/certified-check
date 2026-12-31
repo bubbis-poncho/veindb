@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Wave 23. Compare the public release API with exact integer ordering."""
+import argparse
+from fractions import Fraction
+import hashlib
+from itertools import product
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import random
+import re
+from statistics import median
+import struct
+import subprocess as sp
+import sys
+import tempfile
+
+FIXTURE = Path("scripts/certified-fixture.blood")
+SEED = 20261231
+REPEATS = 3
+BUDGET = 64 * 1024 * 1024
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def bits(x):
+    return int.from_bytes(struct.pack(">d", x), "big")
+
+
+def integer_vector(values):
+    # Apply a single positive scale to the entire vector. All denominators
+    # are powers of two, so the largest is a common multiple.
+    pairs = [float(x).as_integer_ratio() for x in values]
+    scale = max(b for _, b in pairs)
+    coords = [a*(scale//b) for a, b in pairs]
+    squared = sum(a*a for a in coords)
+    require(squared > 0, "oracle requires nonzero inputs")
+    return coords, squared
+
+
+def oracle(q, candidates, minimum, strict, limit):
+    # Compare signed squared cosines as reduced fractions. Unlike the native
+    # incremental top-k, retain and sort the complete list of qualifiers.
+    a, n = integer_vector(q)
+    threshold = Fraction(minimum)
+    threshold *= abs(threshold)
+    hits = []
+    for i, x in candidates:
+        b, m = integer_vector(x)
+        dot = sum(v*w for v, w in zip(a, b, strict=True))
+        score = Fraction(dot*abs(dot), n*m)
+        if score > threshold or (score == threshold and not strict):
+            hits.append((-score, i))
+    hits.sort()
+    return dict(ids=[i for _, i in hits[:limit]], qualified=len(hits))
+
+
+class Group:
+    def __init__(self, name):
+        self.name = name
+        self.rows = []
+        self.queries = []
+        self.expected = []
+
+    def add(self, rows):
+        start = len(self.rows)+1
+        self.rows.extend(rows)
+        return list(range(start, start+len(rows)))
+
+    def ask(self, q, ids=None, minimum=-1., strict=False, limit=1):
+        chosen = list(range(1, len(self.rows)+1)) if ids is None else ids
+        valid = sorted(i for i in set(chosen) if 1 <= i <= len(self.rows))
+        expected = oracle(q, ((i, self.rows[i-1]) for i in valid), minimum, strict, limit)
+        self.expected.append(dict(**expected, refined=len(valid), examined=len(chosen)))
+        self.queries.append(dict(coords=list(map(bits, q)), minimum=bits(minimum),
+                                 strict=strict, limit=limit, filtered=ids is not None, ids=ids or []))
+
+    def case(self, q, rows, minimum=-1., strict=False, limit=1):
+        # Descending ID order forces an exact tie to displace an incumbent.
+        ids = self.add(rows)
+        self.ask(q, ids[::-1]+[ids[-1], 9999999], minimum, strict, limit)
+
+    def inputs(self):
+        rows = [dict(raw=json.dumps(x, separators=(",", ":"), allow_nan=False),
+                     coords=list(map(bits, x))) for x in self.rows]
+        return dict(name=self.name, rows=rows, queries=self.queries,
+                    linked=self.name == "examples")
+
+
+def cases():
+    # The first five groups mirror the original 802-query arithmetic study.
+    group = Group("examples")
+    a = 1 << 27
+    group.case([1,0,0,0], [[a,1,0,0], [a,0,0,0]])
+    group.case([1,0,0,0], [[a,1,0,0], [a,0,0,0]], 1.)
+    group.case([1,1,0,0], [[1,1,0,0], [1,-1,0,0]], 1.)
+    group.case([1,1,1,0], [[3,1,1,0], [1,1,3,0]])
+    group.case([1,1,1,0], [[a,a,3*a,1], [3*a,a,a,0]])
+    group.case([1,0,0,0], [[-a,0,0,0], [-a,1,0,0]], -1., True)
+    group.case([1,1,1,0], [[2**56,1,-2**56,0], [1,0,-1,0]], 0., True)
+    group.case([1e300,1e300,0,0], [[1e300,1e300,0,0], [-1e300,-1e300,0,0]])
+    group.case([0,1,0,0], [[1e300,1e-300,0,0], [1e300,-1e-300,0,0]], 0., True)
+    yield group
+
+    group = Group("permutation_ties")
+    for x in product(range(1, 10), repeat=3):
+        if x != x[::-1]:
+            group.case([1,1,1], [x, x[::-1]])
+    yield group
+
+    group = Group("ordinary")
+    rng = random.Random(SEED)
+
+    def vector(d):
+        return [rng.randrange(-65536, 65536) for _ in range(d)]
+
+    for _ in range(64):
+        group.case(vector(32), [vector(32) for _ in range(48)], 0., True, 8)
+    yield group
+
+    group = Group("power_extremes")
+    for shift in (-1074,-1022,-500,-120,0,120,500,1023):
+        v = 2.**shift
+        ids = group.add([[v,-v],[-v,v],[v,v],[v,0],[-v,0]])
+        for t, strict in product((-1.,-.5,0.,.5,1.), (False,True)):
+            group.ask([v,-v], ids[::-1], t, strict, 3)
+    yield group
+
+    group = Group("dense_ties")
+    group.add([[1,1]]*1024)
+    group.ask([1,1], limit=5)
+    yield group
+
+    # These cosines are exactly -1, -1/2, 0, 1/2, 1. Include the adjacent
+    # representable thresholds on both sides, plus empty and missing lists.
+    group = Group("boundaries")
+    q = [1,0,0,0]
+    group.add([[-1,0,0,0], [-1,1,1,1], [0,1,0,0], [1,1,1,1], q])
+    for t, strict in product((-1.,-.5,0.,.5,1.), (False,True)):
+        for cut in (math.nextafter(t, -math.inf), t, math.nextafter(t, math.inf)):
+            if -1. <= cut <= 1.:
+                group.ask(q, None, cut, strict, 3)
+    group.ask(q, [])
+    group.ask(q, [999,999])
+    yield group
+
+    group = Group("mixed_exponents")
+    hi, tiny = sys.float_info.max, math.ulp(0.)
+    group.add([[hi, tiny, -hi, tiny], [hi,0,-hi,0], [-hi,tiny,hi,0], [tiny,hi,0,0],
+               [tiny,0,0,0], [0,tiny,0,0], [hi,0,0,0], [hi,tiny,0,0]])
+    for q in ([hi,tiny,hi,0], [1,0,0,0], [tiny,-hi,tiny,0], [0,1,0,0]):
+        for t, strict in product((-1.,-tiny,0.,tiny,1.), (False,True)):
+            group.ask(q, None, t, strict, 6)
+    yield group
+
+    # Deliberately use non-power-of-two mantissas and near-full spans in
+    # multiple products so a dropped carry or sign conversion is observable.
+    group = Group("random_span")
+
+    def span():
+        return [math.ldexp(rng.choice((-1,1))*rng.uniform(.5, 1.), rng.randrange(-1073, 1025))
+                for _ in range(13)]
+
+    group.add([span() for _ in range(32)])
+    for i in range(24):
+        group.ask(span(), None, rng.choice((-1.,-tiny,0.,tiny,.5)), i%2 == 0, 10)
+    yield group
+
+    for d in (128,384,768,1536):
+        group = Group(f"wide_{d}")
+        q = vector(d)
+        group.add([q, [-x for x in q], q[::-1], vector(d), vector(d)])
+        group.ask(q, limit=5)
+        group.ask(q, None, 1., False, 1)
+        yield group
+
+
+def inputs(groups):
+    return json.dumps([g.inputs() for g in groups], separators=(",", ":")).encode()
+
+
+def schedule(groups):
+    for rep in range(REPEATS):
+        for g in groups:
+            modes = ("flat", "packed", "hnsw", "hnsw_packed") if g.name == "examples" else ("flat", "packed")
+            for mode in modes:
+                yield rep, g, mode
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def engine():
+    tree = hashlib.sha256()
+    for path in (sorted(Path("graph").glob("*.blood")) + sorted(Path("pilot").glob("*.blood"))
+                 + [Path("workspace.blood"), Path("package.lock"), FIXTURE, Path("scripts/certified-check")]):
+        tree.update(f"{path} {digest(path.read_bytes())}\n".encode())
+    return tree.hexdigest()
+
+
+def cli(*args):
+    return sp.check_output(args, text=True).strip()
+
+
+def run(groups, target):
+    rev = cli("git", "rev-parse", "HEAD")
+    require(not cli("git", "status", "--porcelain", "--untracked-files=no"), "commit tracked edits before qualifying")
+    with tempfile.TemporaryDirectory() as work, tempfile.TemporaryFile() as archive:
+        root = Path(work)
+        sp.run(["git", "archive", rev], stdout=archive, check=True)
+        archive.seek(0)
+        sp.run(["tar", "-xf", "-"], cwd=root, stdin=archive, check=True)
+        (root/"pilot/main.blood").write_bytes((root/FIXTURE).read_bytes())
+        sp.run(["blood", "--frozen", "build", "pilot.main", "--release", "-o", "./certify"], cwd=root, check=True)
+        payload = inputs(groups)
+        (root/"input.json").write_bytes(payload)
+        cpu = next(s.split(":", 1)[1].strip() for s in Path("/proc/cpuinfo").read_text().splitlines()
+                   if s.startswith("model name"))
+        header = dict(rev=rev, cpu=cpu, cpus=len(os.sched_getaffinity(0)), platform=platform.platform(),
+                      python=platform.python_version(), compiler=cli("blood", "--version"),
+                      lock=digest(Path("package.lock").read_bytes()), engine=engine(),
+                      fixture=digest(payload), seed=SEED, binary=digest((root/"certify").read_bytes()))
+        with target.open("x") as stream:
+            print(json.dumps(header), file=stream, flush=True)
+            for rep in range(REPEATS):
+                with tempfile.TemporaryDirectory() as trial:
+                    observations = cli(root/"certify", root/"input.json", trial)
+                for line in observations.splitlines():
+                    row = loads(line)
+                    print(json.dumps(dict(rep=rep, **row), separators=(",", ":")), file=stream, flush=True)
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def loads(line):
+    return json.loads(line, object_pairs_hook=unique)
+
+
+def check_header(header, groups):
+    for field in ("cpu", "platform", "python"):
+        require(isinstance(header[field], str) and header[field], field)
+    require(re.fullmatch(r"[a-f\d]{40}", header["rev"]) and re.fullmatch(r"[a-f\d]{64}", header["binary"])
+            and type(header["cpus"]) is int and header["cpus"] > 0
+            and header["compiler"].startswith("blood 0.0.28 "), "wrong build")
+    require(header["seed"] == SEED and header["engine"] == engine()
+            and header["fixture"] == digest(inputs(groups))
+            and header["lock"] == digest(Path("package.lock").read_bytes()), "input or engine drift")
+
+
+def check_row(row, rep, group, mode):
+    label = (rep, group.name, mode)
+    require(type(row["rep"]) is int and (row["rep"], row["name"], row["mode"]) == label,
+            f"unexpected run, expected {label}")
+    require(type(row["build_ns"]) is int and row["build_ns"] > 0, f"invalid setup time {label}")
+    trials = row["trials"]
+    require(isinstance(trials, list) and len(trials) == len(group.expected), f"incomplete group {label}")
+    for i, (trial, wanted) in enumerate(zip(trials, group.expected)):
+        answer = trial["result"]
+        require(type(trial["ns"]) is int and trial["ns"] > 0, f"missing query time {label} {i}")
+        require(type(answer["peak_bytes"]) is int and 0 <= answer["peak_bytes"] <= BUDGET
+                and (wanted["refined"] == 0 or answer["peak_bytes"] > 0), f"invalid peak {label} {i}")
+        require(all(type(answer[k]) is int for k in ("examined", "refined", "qualified"))
+                and isinstance(answer["ids"], list) and all(type(v) is int for v in answer["ids"])
+                and all(answer[k] == v for k, v in wanted.items()),
+                f"certified mismatch {label} {i}, expected {wanted}, got {answer}")
+
+
+def replay(path, groups):
+    header, *rows = [loads(line) for line in path.read_text().splitlines()]
+    check_header(header, groups)
+    summaries = {}
+    for row, (rep, group, mode) in zip(rows, schedule(groups), strict=True):
+        check_row(row, rep, group, mode)
+        trials = row["trials"]
+        times = [trial["ns"] for trial in trials]
+        costs = [trial["result"] for trial in trials]
+        summaries.setdefault((group.name, mode), []).append(dict(
+            queries=len(trials), examined=sum(c["examined"] for c in costs),
+            refined=sum(c["refined"] for c in costs), peak_bytes=max(c["peak_bytes"] for c in costs),
+            build_ns=row["build_ns"], total_query_ns=sum(times), median_query_ns=median(times)))
+    for (name, mode), samples in summaries.items():
+        print(json.dumps(dict(name=name, mode=mode, samples=samples), separators=(",", ":")))
+    print("verified", sum(len(r["trials"]) for r in rows), "answers and",
+          sum(t["result"]["refined"] for r in rows for t in r["trials"]), "exact refinements")
+
+
+def self_test(groups):
+    require(sum(len(g.queries) for g in groups) == 902 and
+            sum(a["refined"] for g in groups for a in g.expected) == 7068, "coverage")
+    require([a["ids"][0] for a in groups[0].expected] == [2,4,5,7,10,12,13,15,17], "example winners")
+    require([a["qualified"] for a in groups[0].expected] == [2,1,1,2,2,1,1,2,1], "example thresholds")
+    require(groups[4].expected[0]["ids"] == [1,2,3,4,5], "tie truncation")
+    require(oracle([1], [(2, [-1]), (1, [1])], -1, True, 2) == dict(ids=[1], qualified=1), "sign")
+    require(oracle([1,0,0,0], [(1, [-1,1,1,1])], -.5, False, 2) == dict(ids=[1], qualified=1),
+            "negative inclusive minimum")
+    group = groups[4]
+    valid = dict(rep=0, name=group.name, mode="flat", build_ns=1,
+                 trials=[dict(ns=1, result=dict(group.expected[0], peak_bytes=1))])
+    check_row(valid, 0, group, "flat")
+    for key, wrong in (("ids", [2,1,3,4,5]), ("ids", [True,2,3,4,5]), ("qualified", 5),
+                       ("refined", 1023), ("examined", 0), ("peak_bytes", BUDGET+1),
+                       ("ns", 0), ("rep", False), ("mode", "packed"), ("trials", [])):
+        broken = loads(json.dumps(valid))
+        target = broken if key in broken else broken["trials"][0]
+        if key not in target:
+            target = target["result"]
+        target[key] = wrong
+        try:
+            check_row(broken, 0, group, "flat")
+        except ValueError:
+            continue
+        raise ValueError(f"accepted corrupted {key}")
+    print("certified-check oracle controls and adverse observations passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--replay", type=Path)
+    action.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    groups = list(cases())
+    if args.self_test:
+        self_test(groups)
+        return
+    target = args.replay or Path("certified.jsonl")
+    if args.replay is None:
+        run(groups, target)
+    replay(target, groups)
+
+
+if __name__ == "__main__":
+    main()

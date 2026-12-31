@@ -1,0 +1,139 @@
+namespace pilot
+
+// Temporary pilot overlay for scripts/certified-check. Python supplies the
+// inputs and binary64 bit patterns. Only Python computes expected winners.
+@derive(std.Json)
+priv struct SourceVector {
+    raw: str,
+    coords: Vec<u64>,
+}
+
+@derive(std.Json)
+priv struct CosineProbe {
+    coords: Vec<u64>,
+    minimum: u64,
+    strict: bool,
+    limit: u64,
+    filtered: bool,
+    ids: Vec<u64>,
+}
+
+@derive(std.Json)
+priv struct CosineGroup {
+    name: str,
+    rows: Vec<SourceVector>,
+    queries: Vec<CosineProbe>,
+    linked: bool,
+}
+
+@derive(std.Json)
+priv struct CosineTrial {
+    ns: u64,
+    result: vein.CertifiedCosineResult,
+}
+
+@derive(std.Json)
+priv struct CosineRun {
+    name: str,
+    mode: str,
+    build_ns: u64,
+    trials: Vec<CosineTrial> = [],
+}
+
+priv fn check_sources(mut db: vein.Database, group: CosineGroup)
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let start: u64 = 0
+    while start < group.rows.len() {
+        let batch = vein.Batch {}
+        for i in start..std.num.min(group.rows.len(),start+256) {
+            let raw = group.rows[i].raw
+            batch.vertices.push(vein.Vertex { id: i+1, kind: "Doc", props: "{\"vec\":$raw}" })
+        }
+        db.commit(batch)?
+        start += 256
+    }
+    db.flush()?
+    // Validate the entire round trip before accepting arithmetic measurements.
+    for i in 0..group.rows.len() {
+        let .Some(v) = db.vertex(i+1)? else { fail Failure.WrongResult }
+        let cursor = std.json.Cursor.new(v.props)
+        let field = cursor.get_field("vec") catch { _ => fail Failure.WrongResult }
+        let .Some(c) = field else { fail Failure.WrongResult }
+        let bytes = c.raw() catch { _ => fail Failure.WrongResult }
+        let raw = std.text.from_utf8_slice(bytes) catch { _ => fail Failure.WrongResult }
+        let .Vector(x) = vein.typed_value(raw,.Vector)? else { fail Failure.WrongResult }
+        if x.len() != group.rows[i].coords.len() { fail Failure.WrongResult }
+        for j in 0..x.len() {
+            if x[j].to_bits() != group.rows[i].coords[j] { fail Failure.WrongResult }
+        }
+    }
+}
+
+priv fn check_interruption(mut db: vein.Database, index: vein.SearchIndex, q: vein.SearchQuery)
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let _ = db.certified_cosine_until(index,q,vein.QueryBudget {},{ stats => stats.examined >= 1 }) catch {
+        vein.QueryCancelled { .. } => return
+        _ => ?
+    }
+    fail Failure.WrongResult
+}
+
+priv fn check_memory(mut db: vein.Database, index: vein.SearchIndex, q: vein.SearchQuery)
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let _ = db.certified_cosine(index,q,vein.QueryBudget { max_bytes: 1 }) catch {
+        vein.Error.TooLarge => return
+        _ => ?
+    }
+    fail Failure.WrongResult
+}
+
+priv fn measure_cosine(mut db: vein.Database, group: CosineGroup, mode: str, storage: vein.VectorStorage)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    let options = vein.SearchOptions {
+        kind: "Doc", vector_field: "vec", dimensions: group.rows[0].coords.len(), storage,
+    }
+    let before = std.perf.now_ns()
+    let index = db.search_index(options)?
+    let run = CosineRun { name: group.name.clone(), mode: mode.clone(), build_ns: std.perf.now_ns()-before }
+    if index.len() != group.rows.len() { fail Failure.WrongResult }
+    for probe in group.queries {
+        let q = vein.SearchQuery {
+            limit: probe.limit, min_cosine: std.f64.from_bits(probe.minimum), strict_cosine: probe.strict,
+        }
+        for bits in probe.coords { q.vector.push(std.f64.from_bits(bits)) }
+        if probe.filtered { q.ids = .Some(probe.ids.clone()) }
+        if run.trials.is_empty() {
+            check_interruption(mut db,index,q)?
+            check_memory(mut db,index,q)?
+        }
+        let tick = std.perf.now_ns()
+        let result = db.certified_cosine(index,q,vein.QueryBudget {})?
+        let ns = std.perf.now_ns()-tick
+        run.trials.push(CosineTrial { ns, result: move result })
+    }
+    std.sys.Stdio.write_out("${std.json.encode(run)}\n")?
+}
+
+pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "storage-trace" { storage_trace(args)?; return }
+        if args.len() != 2 { fail Failure.Usage }
+        let bytes = std.sys.Fs.read(args[0])?
+        let groups = std.json.decode<Vec<CosineGroup>>(bytes) catch { _ => fail Failure.Usage }
+        for group in groups {
+            let db = vein.Database.create("${args[1]}/${group.name}")?
+            {
+                errdefer db.close_quiet()
+                check_sources(mut db,group)?
+                measure_cosine(mut db,group,"flat",.Flat)?
+                measure_cosine(mut db,group,"packed",.Packed)?
+                if group.linked {
+                    measure_cosine(mut db,group,"hnsw",.Hnsw)?
+                    measure_cosine(mut db,group,"hnsw_packed",.HnswPacked)?
+                }
+            }
+            db.close()?
+        }
+    }
+}

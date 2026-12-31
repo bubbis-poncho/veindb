@@ -88,6 +88,18 @@ def surfaces():
     check({"Database.projection_owner", "Database.changed_vertices", "Database.visit_vertices"} <=
           public.get("projection_source", set()), "missing lexical bridge entry points")
     result["projection_source"] = public["projection_source"]
+    # Even a basic vector consumer must eliminate the independent batch
+    # and mathematical ranking code when it only uses scalar search.
+    for feature, modules, required in [
+        ("batch_retrieval", ("search_batch", "search_batch_bounds", "cached_batch"),
+         {"Database.search_batch", "Database.search_batch_until",
+          "Database.cached_search_batch", "Database.cached_search_batch_until"}),
+        ("certified_cosine", ("certified_math", "certified_cosine"),
+         {"Database.certified_cosine", "Database.certified_cosine_until"}),
+    ]:
+        apis = set().union(*(public[m] for m in modules))
+        check(required <= apis, f"missing {feature} APIs")
+        result[feature] = apis
     return result, known
 
 
