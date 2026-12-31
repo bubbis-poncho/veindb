@@ -1,0 +1,238 @@
+namespace pilot
+
+// Overlay only pilot/main.blood in a disposable archive. The reference
+// SELECT uses the ordinary interruptible executor with all callbacks false.
+@derive(std.Json)
+priv struct Trials {
+    expected: u64 = 0,
+    final_count: u64 = 0,
+    state_bytes: u64 = 0,
+    flat_bytes: u64 = 0,
+    seed_ns: u64 = 0,
+    edit_ns: u64 = 0,
+    reference: Vec<u64> = [],
+    candidate: Vec<u64> = [],
+    flat: Vec<u64> = [],
+    reads: Vec<u64> = [],
+    eligible: Vec<u64> = [],
+}
+
+priv fn count_trial(mut db: vein.Database, mode: str, mut t: Trials)
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let large = mode == "large"
+    let n: u64 = if large { 10000 } else { 1024 }
+    let keys: u64 = if large { 1 } else if mode == "unique" { n } else { 16 }
+    let budget = vein.QueryBudget {}
+    if mode == "duplicates" { budget.max_buffered_rows = 65536 }
+    t.expected = n * n / keys
+    let batch = vein.Batch {}
+    for i in 0..n {
+        let k = i % keys
+        batch.vertices.push(vein.Vertex { id: i+1, kind: "A", props: "{\"k\":$k}" })
+        batch.vertices.push(vein.Vertex { id: i+1+n, kind: "B", props: "{\"k\":$k}" })
+    }
+    db.commit(batch)?
+    let stmt = vein.Select.prepare("SELECT COUNT(*) AS n FROM A JOIN B ON A.k = B.k")?
+    for i in 0..13 {
+        for j in 0..2 {
+            let fast = (i+j)%2 == 0
+            if !fast && large { continue }
+            let start = std.perf.now_ns()
+            let result = if fast { db.select(stmt,budget)? } else {
+                db.select_until(stmt,budget,{ _ => false }) catch {
+                    vein.QueryCancelled { .. } => fail Failure.WrongResult
+                    _ => ?
+                }
+            }
+            let elapsed = std.perf.now_ns()-start
+            if result.stats.matched != t.expected || result.rows.len() != 1 ||
+                result.rows[0][0] != .UInt(t.expected) { fail Failure.WrongResult }
+            if i != 0 {
+                if fast { t.candidate.push(elapsed) } else { t.reference.push(elapsed) }
+            }
+        }
+    }
+    let begin = std.perf.now_ns()
+    let w = db.watch_count_join(stmt,vein.QueryBudget { max_buffered_rows: n*2+10 })?
+    t.seed_ns = std.perf.now_ns()-begin
+    t.state_bytes = w.logical_bytes()
+    if w.count() != t.expected { fail Failure.WrongResult }
+    db.commit(vein.Batch { vertices: [
+        vein.Vertex { id: 1, kind: "A", props: r#"{"k":-1}"# },
+        vein.Vertex { id: n+1, kind: "B", props: r#"{"k":-1}"# },
+    ] })?
+    let edited = std.perf.now_ns()
+    t.final_count = db.poll_count_join(mut w,1)?
+    t.edit_ns = std.perf.now_ns()-edited
+    if t.final_count != t.expected + 2 - 2*(n/keys) || w.revision() != db.revision()? ||
+        db.select(stmt,budget)?.rows[0][0] != .UInt(t.final_count) { fail Failure.WrongResult }
+}
+
+priv fn trail_trial(mut db: vein.Database, mut t: Trials)
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let batch = vein.Batch { vertices: [vein.Vertex { id: 1001, kind: "Org" }] }
+    for i in 1..=1000 {
+        batch.vertices.push(vein.Vertex { id: i, kind: "Person" })
+        batch.edges.push(vein.Edge { src: i, label: "Works", dst: 1001 })
+    }
+    db.commit(batch)?
+    let p = vein.Pattern.prepare("MATCH (a:Person)-[:Works]->(o:Org)<-[:Works]-(b:Person) RETURN COUNT(*) AS n")?
+    let budget = vein.QueryBudget {}
+    t.expected = 999000
+    let start = std.perf.now_ns()
+    let result = db.pattern(p,budget)?
+    t.candidate.push(std.perf.now_ns()-start)
+    if result.rows[0][0] != .UInt(t.expected) { fail Failure.WrongResult }
+    let begin = std.perf.now_ns()
+    let w = db.watch_trails(p,budget)?
+    t.seed_ns = std.perf.now_ns()-begin
+    t.state_bytes = w.logical_bytes()
+    if w.count() != t.expected { fail Failure.WrongResult }
+    db.remove(1,.Cascade)?
+    let edited = std.perf.now_ns()
+    t.final_count = db.poll_trails(mut w,1)?
+    t.edit_ns = std.perf.now_ns()-edited
+    if t.final_count != 999*998 || w.revision() != db.revision()? ||
+        db.pattern(p,budget)?.rows[0][0] != .UInt(t.final_count) { fail Failure.WrongResult }
+}
+
+priv fn group_trial(mut db: vein.Database, reverse: bool, n: u64, mut t: Trials)
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let sql = "SUBSCRIBE SELECT sku, SUM(price) FROM Product WHERE price >= ? GROUP BY sku"
+    let together: Vec<vein.Subscription> = []
+    let single: Vec<vein.Subscription> = []
+    for r in 0..32 {
+        together.push(db.subscribe_bound(sql,[.UInt(r)])?)
+        single.push(db.subscribe_bound(sql,[.UInt(r)])?)
+    }
+    for offset in 0..n/500 {
+        let input = vein.Batch {}
+        for j in 0..500 {
+            let id = offset*500+j+512
+            input.vertices.push(vein.Vertex { id, kind: "Document", name: "doc$id" })
+        }
+        db.commit(input)?
+    }
+    for k in 0..16 {
+        let input = vein.Batch {}
+        for j in 0..16 {
+            let id = k*16+j
+            let price = id%64
+            input.vertices.push(vein.Vertex { id, kind: "Product", props: "{\"sku\":\"a\",\"price\":$price}" })
+        }
+        db.commit(input)?
+    }
+    let a: Vec<Vec<vein.Difference>> = []
+    let b: Vec<Vec<vein.Difference>> = []
+    for i in 0..2 {
+        let start = std.perf.now_ns()
+        if (i == 0) == reverse {
+            b = db.poll_together(mut together,std.u64.MAX)?
+            t.candidate.push(std.perf.now_ns()-start)
+        } else {
+            for r in 0..32 { a.push(db.poll(mut single[r],std.u64.MAX)?) }
+            t.reference.push(std.perf.now_ns()-start)
+        }
+    }
+    if a != b || b.len() != 32 { fail Failure.WrongResult }
+    for r in 0..32 {
+        let count = (64-r)*4
+        let expected = vein.Aggregate { count, sum: (count*(r+63)/2).to_i64() }
+        if together[r].revision() != db.revision()? || together[r].total("a") != .Some(expected) ||
+            single[r].revision() != together[r].revision() || b[r].len() != 1 { fail Failure.WrongResult }
+    }
+    t.expected = n/500+16
+    t.final_count = b.len()
+}
+
+priv fn check_equal(a: Vec<vein.SearchHit>, b: Vec<vein.SearchHit>) fails { Failure } {
+    if a.len() != b.len() { fail Failure.WrongResult }
+    for i in 0..a.len() {
+        if a[i].id != b[i].id || a[i].score != b[i].score || a[i].cosine != b[i].cosine {
+            fail Failure.WrongResult
+        }
+    }
+}
+
+priv fn vector_trial(mut db: vein.Database, shape: str, mut t: Trials)
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let n: u64 = 4096
+    let dims: u64 = 384
+    let same = shape == "identical"
+    for part in 0..16 {
+        let input = vein.Batch {}
+        for j in 0..256 {
+            let id = part*256+j
+            let v = synthetic(if same { 0 } else { id },dims,shape,400009)
+            input.vertices.push(vein.Vertex { id, kind: "Doc", props: "{\"vec\":${std.json.encode(v)}}" })
+        }
+        db.commit(input)?
+    }
+    db.flush()?
+    let opts = vein.SearchOptions { kind: "Doc", vector_field: "vec", dimensions: dims, storage: .Packed }
+    let start = std.perf.now_ns()
+    let index = db.search_index(opts)?
+    t.seed_ns = std.perf.now_ns()-start
+    opts.storage = .Flat
+    let full = db.search_index(opts)?
+    t.state_bytes = index.estimated_bytes()
+    t.flat_bytes = full.estimated_bytes()
+    for i in 0..16 {
+        let expected: u64 = if i%2 == 1 { 512 } else { n }
+        let q = vein.SearchQuery { vector: synthetic(if same { 0 } else { n+i },dims,shape,400009), limit: 5 }
+        if i%2 == 1 {
+            let ids: Vec<u64> = []
+            for j in 0..512 { ids.push(8*j) }
+            q.ids = .Some(move ids)
+        }
+        let work = vein.SearchWork {}
+        let hits: Vec<vein.SearchHit> = []
+        let oracle: Vec<vein.SearchHit> = []
+        let flat: Vec<vein.SearchHit> = []
+        let qualified: u64 = 0
+        for j in 0..3 {
+            let slot = (i+j)%3
+            let begin = std.perf.now_ns()
+            if slot == 0 {
+                hits = db.search_with_policy(mut index,q,vein.SearchPolicy { mode: .BoundedExact },mut work)?
+                t.candidate.push(std.perf.now_ns()-begin)
+                t.reads.push(work.source_reads)
+                if work.strategy != .BoundedExact || work.bounded != expected ||
+                    work.pruned + work.source_reads != expected || work.qualified != expected ||
+                    (same && work.source_reads != expected) { fail Failure.WrongResult }
+                qualified = work.qualified
+            } else if slot == 1 {
+                oracle = db.search_with_policy(mut index,q,vein.SearchPolicy {},mut work)?
+                t.reference.push(std.perf.now_ns()-begin)
+                if work.source_reads != expected { fail Failure.WrongResult }
+                t.eligible.push(work.source_reads)
+            } else {
+                flat = db.search_with_policy(mut full,q,vein.SearchPolicy {},mut work)?
+                t.flat.push(std.perf.now_ns()-begin)
+            }
+        }
+        if qualified != t.eligible[i] || hits.len() != 5 { fail Failure.WrongResult }
+        check_equal(hits,oracle)?
+        check_equal(hits,flat)?
+    }
+}
+
+pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode = args[0]
+        let t = Trials {}
+        let db = vein.Database.create(args[1])?
+        {
+            errdefer db.close_quiet()
+            if mode == "duplicates" || mode == "unique" || mode == "large" {
+                count_trial(mut db,mode,mut t)?
+            } else if mode == "trails" { trail_trial(mut db,mut t)? }
+            else if mode == "groups" {
+                group_trial(mut db,args[2]=="reverse",if args[3]=="100000" { 100000 } else { 1000000 },mut t)?
+            } else { vector_trial(mut db,mode,mut t)? }
+        }
+        db.close()?
+        std.sys.Stdio.write_out("${std.json.encode(t)}\n")?
+    }
+}

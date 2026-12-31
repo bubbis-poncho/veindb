@@ -26,16 +26,16 @@ REQUIRED = {
 }
 CORE = {"Database.commit", "Database.query", "Database.field_json", "Database.migrate"}
 MODULES = {
-    "sql": ["query_sql", "relational", "relational_exec", "relational_plan", "spill"],
+    "sql": ["query_sql", "relational", "relational_exec", "relational_count", "relational_plan", "spill"],
     "graph": ["dynamic", "dynamic_disk", "walk", "projection", "disk_projection",
-              "disk_projection_build", "pattern"],
+              "disk_projection_build", "pattern", "trail_count"],
     "full_text": [],
-    "vector": ["search_policy", "search_vectors", "search_refresh", "search_cache", "search_topology", "adaptive_vectors", "adaptive_vector_search"],
+    "vector": ["search_policy", "search_bounds", "search_vectors", "search_refresh", "search_cache", "search_topology", "adaptive_vectors", "adaptive_vector_search"],
     "geospatial": ["spatial", "filter_time", "tree_refresh"],
     "history": ["history", "history_index", "branch_overlay", "branch_hybrid", "bitemporal", "branch", "history_spill", "relational_history"],
     "columnar": ["columnar", "column_numeric", "column_numeric_exec"],
     "reactive": ["live", "watch", "watch_rank", "watch_neighbors", "watch_vectors", "watch_journal",
-                 "join_watch", "join_watch_poll", "resume"],
+                 "join_watch", "join_watch_poll", "count_join", "trail_watch", "resume"],
 }
 EXTRA = {
     "full_text": {"Database.word_index", "Database.substring_ids"},
