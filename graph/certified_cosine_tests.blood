@@ -102,7 +102,8 @@ test "certified comparison covers the full exponent and dimension bounds" {
 test "certified comparisons distinguish neighbors of representable signed thresholds" {
     let stats = QueryStats { plan: .Scan }
     let q = SearchQuery { vector: [1.0,0.0,0.0,0.0] }
-    for sign in [1.0,-1.0] {
+    let signs: Vec<f64> = [1.0,-1.0]
+    for sign in signs {
         let rank = cert_rank(1,q.vector,[sign,1.0,1.0,1.0],stats,{ _ => false })?
         q.min_cosine = sign * 0.5
         let bits = q.min_cosine.to_bits()
