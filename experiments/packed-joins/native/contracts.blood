@@ -1,0 +1,98 @@
+// Append to graph/cycle_tests.blood in a disposable archive only.
+test "lab rows and words preserve repeated labels across every two-vertex update" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lab-labels")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [Vertex { id: 0, kind: "P" }, Vertex { id: 1, kind: "P" }] })?
+        let q = CycleQuery { ab:"L",cb:"L",cd:"L",ad:"L" }
+        for mask in 0..16 {
+            if mask > 0 {
+                let edit = Batch {}
+                for src in 0..2 {
+                    for dst in 0..2 {
+                        let edge = Edge { src,dst,label:"L" }
+                        if cycle_present(mask,src,dst) { edit.edges.push(edge) }
+                        else if cycle_present(mask-1,src,dst) { edit.unlinks.push(edge) }
+                    }
+                }
+                db.commit(edit)?
+            }
+            let expected = cycle_literal(mask)
+            for slot in 6..14 {
+                let actual: Vec<u64> = []
+                let r = db.lab_each(q,slot,CycleBudget {},{ _ => false },{ a,c =>
+                    actual.push(a)
+                    actual.push(c)
+                    true
+                })?
+                assert actual == expected && r.returned*2 == expected.len() && r.distinct_pairs == r.returned
+            }
+        }
+    }
+}
+
+test "lab rows and words preserve unsigned extremes, limits, early stop, cancellation and missing labels" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lab-contract")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..577 {
+            let id = if i == 576 { std.u64.MAX } else { i*4294967311 }
+            batch.vertices.push(Vertex { id,kind:"Node" })
+            batch.edges.push(Edge { src:id,dst:id,label:"S" })
+            batch.edges.push(Edge { src:id,dst:0,label:"T" })
+            if i%64 == 0 {
+                batch.edges.push(Edge { src:id,dst:id,label:"R" })
+                batch.edges.push(Edge { src:id,dst:0,label:"U" })
+            }
+        }
+        db.commit(batch)?
+        let q = cycle_query(.Auto)
+        for slot in 6..14 {
+            let ids: Vec<u64> = []
+            let r = db.lab_each(q,slot,CycleBudget {},{ _ => false },{ a,c =>
+                ids.push(a)
+                ids.push(c)
+                true
+            })?
+            assert r.returned == 10 && r.distinct_pairs == 10 && !r.stopped
+            for i in 0..10 {
+                assert ids[i*2] == ids[2*i+1]
+                assert ids[2*i] == (if i == 9 { std.u64.MAX } else { i*64*4294967311 })
+            }
+            let exact = CycleBudget { max_bytes:r.peak_bytes,max_examined:r.examined }
+            let early = db.lab_each(q,slot,exact,{ _ => false },{ _,_ => false })?
+            assert early.returned == 1 && early.stopped && early.distinct_pairs == 10
+            for b in [CycleBudget { max_bytes:r.peak_bytes-1 },CycleBudget { max_examined:r.examined-1 },
+                CycleBudget { max_bytes:0 },CycleBudget { max_examined:0 }] {
+                let calls: u64 = 0
+                let refused = try {
+                    let _ = db.lab_each(q,slot,b,{ _ => false },{ _,_ => calls += 1; true })?
+                    false
+                } catch { Error.TooLarge => true, e => fail e }
+                assert refused && calls == 0
+            }
+            for phase in 0..5 {
+                let calls: u64 = 0
+                let stopped = try {
+                    let _ = db.lab_each(q,slot,exact,{ s =>
+                        if phase == 0 { s.examined == 0 }
+                        else if phase == 1 { s.examined == 64 }
+                        else if phase == 2 { s.examined >= 1024 }
+                        else if phase == 3 { s.matched > 0 }
+                        else { s.returned == 3 }
+                    },{ _,_ => calls += 1; true })?
+                    false
+                } catch { QueryCancelled { stats } => stats.returned == calls, e => fail e }
+                assert stopped && calls == (if phase == 4 { 3 } else { 0 })
+            }
+            let missing = CycleQuery { ab:"R",cb:"missing",cd:"T",ad:"U" }
+            let empty = db.lab_each(missing,slot,CycleBudget {},{ _ => false },{ _,_ => false })?
+            assert empty.distinct_pairs == 0 && !empty.stopped
+        }
+    }
+}

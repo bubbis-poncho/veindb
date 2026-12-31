@@ -1,0 +1,4 @@
+pcheck: local: heavy (no Forgejo remote)
+heavy: local queue: waiting for one slot
+heavy: waited 23 s for slot 1 of 2
+ok listed=0 picked=6 executed=6 passed=6 failed=0 skipped=0 refused=0

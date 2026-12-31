@@ -1,0 +1,155 @@
+// Standalone timing controls for three existentially quantified witnesses.
+// Trusted inputs only. No cancellation, output stopping or common budget policy.
+priv fn tri_close(x: CycleArm, y: CycleArm, a: u64, c: u64) -> bool {
+    let .Some(u) = x.forward.get_view(a) else { return false }
+    let .Some(v) = y.forward.get_view(c) else { return false }
+    if u.len() <= v.len() {
+        for t in u { if cycle_contains(v.view_of(),t) { return true } }
+    } else {
+        for t in v { if cycle_contains(u.view_of(),t) { return true } }
+    }
+    false
+}
+
+priv fn tri_emit(idx: LabIndex, words: [LabHit], each: (u64,u64) -> ()) {
+    for h in words {
+        let bits = h.bits
+        while bits != 0 {
+            each(h.root,idx.ids[64*h.index+bits.trailing_zeros()])
+            bits = bits & (bits-1)
+        }
+    }
+}
+
+priv fn tri_apply(arm: CycleArm, cols: Map<u64,Vec<LabWord>>, a: u64, first: bool,
+    mut target: Vec<u64>, source: [u64], mut touched: Vec<u64>) -> bool {
+    let .Some(xs) = arm.forward.get_view(a) else { return false }
+    let any = false
+    for x in xs {
+        let .Some(ws) = cols.get_view(x) else { continue }
+        for item in ws {
+            let i = item.index
+            let b = if first { item.bits } else { item.bits & source[i] }
+            if b != 0 {
+                any = true
+                if first && target[i] == 0 { touched.push(i) }
+                target[i] = target[i] | b
+            }
+        }
+    }
+    any
+}
+
+// Branch on the arm before passing references. Selecting maps as owned
+// expression results in the inner loop made the first experiment impractical.
+priv fn tri_step(idx: LabIndex,k: u64,a: u64,first: bool,mut target: Vec<u64>,
+    source: [u64],mut touched: Vec<u64>) -> bool {
+    if k == 0 { return tri_apply(idx.ab,idx.left,a,first,mut target,source,mut touched) }
+    if k == 1 { return tri_apply(idx.ad,idx.right,a,first,mut target,source,mut touched) }
+    tri_apply(idx.ae,idx.third,a,first,mut target,source,mut touched)
+}
+
+priv fn tri_fused(idx: LabIndex, local: bool, each: (u64,u64) -> ()) {
+    let n = (idx.ids.len()+63)/64
+    let x = Vec.filled<u64>(n,0)
+    let y = Vec.filled<u64>(n,0)
+    let z = Vec.filled<u64>(n,0)
+    let touched: Vec<u64> = []
+    let results: Vec<LabHit> = []
+    let roots = idx.ab.forward.keys_view().to_vec()
+    roots.sort()
+    for a in roots {
+        let .Some(bs) = idx.ab.forward.get_view(a) else { continue }
+        let .Some(ds) = idx.ad.forward.get_view(a) else { continue }
+        let .Some(es) = idx.ae.forward.get_view(a) else { continue }
+        let lengths = [bs.len(),ds.len(),es.len()]
+        let order = [0u64,1,2]
+        if local {
+            for j in 1..3 {
+                let t = j
+                while t > 0 && lengths[order[t]] < lengths[order[t-1]] {
+                    let before = order[t-1]
+                    order[t-1] = order[t]
+                    order[t] = before
+                    t -= 1
+                }
+            }
+        }
+        let ok = true
+        for j in 0..3 {
+            let k = order[j]
+            if j == 0 { ok = tri_step(idx,k,a,true,mut x,y.view_of(),mut touched) }
+            else if j == 1 { ok = tri_step(idx,k,a,false,mut y,x.view_of(),mut touched) }
+            else { ok = tri_step(idx,k,a,false,mut z,y.view_of(),mut touched) }
+            if !ok { break }
+        }
+        if ok { touched.sort() }
+        for i in touched {
+            if z[i] != 0 { results.push(LabHit { root:a,index:i,bits:z[i] }) }
+            x[i] = 0
+            y[i] = 0
+            z[i] = 0
+        }
+        touched.clear()
+    }
+    tri_emit(idx,results.view_of(),each)
+}
+
+pub fn Database.tri_lab(db: Database, slot: u64, each: (u64,u64) -> ())
+    needs { std.sys.Fs } fails { Error,kv.Error,QueryCancelled } {
+    let left = ["A","B","C"]
+    let right = ["a","b","c"]
+    let i = if slot == 15 { 0 } else { slot%3 }
+    let j = (i+(if slot >= 3 && slot < 6 { 2 } else { 1 }))%3
+    let k = 3-i-j
+    let q = CycleQuery { ab:left[i].clone(),cb:right[i].clone(),ad:left[j].clone(),cd:right[j].clone() }
+    let budget = CycleBudget { max_bytes:134217728,max_examined:100000000 }
+    let w = CycleWork { budget,stats:CycleStats { plan:.Auto } }
+    let idx = LabIndex {}
+    let more = LabIndex {}
+    if slot >= 12 {
+        lab_scan(db.raw,q.ab,0,true,mut idx,mut w,{ _ => false })?
+        lab_scan(db.raw,q.cb,1,true,mut idx,mut w,{ _ => false })?
+        lab_scan(db.raw,q.ad,3,true,mut idx,mut w,{ _ => false })?
+        lab_scan(db.raw,q.cd,2,true,mut idx,mut w,{ _ => false })?
+        lab_scan(db.raw,left[k],4,true,mut idx,mut w,{ _ => false })?
+        lab_scan(db.raw,right[k],5,true,mut idx,mut w,{ _ => false })?
+        tri_fused(idx,slot == 15,each)
+        return
+    }
+    lab_scan(db.raw,left[k],0,false,mut more,mut w,{ _ => false })?
+    lab_scan(db.raw,right[k],3,false,mut more,mut w,{ _ => false })?
+    if slot >= 9 {
+        let _ = db.lab_each(q,12,budget,{ _ => false },{ a,c =>
+            if tri_close(more.ab,more.ad,a,c) { each(a,c) }
+            true
+        })?
+    } else if slot >= 6 {
+        let _ = db.cycle_each(q,budget,{ _ => false },{ a,c =>
+            if tri_close(more.ab,more.ad,a,c) { each(a,c) }
+            true
+        })?
+    } else {
+        lab_scan(db.raw,q.ab,0,false,mut idx,mut w,{ _ => false })?
+        lab_scan(db.raw,q.cb,6,false,mut idx,mut w,{ _ => false })?
+        lab_scan(db.raw,q.ad,3,false,mut idx,mut w,{ _ => false })?
+        lab_scan(db.raw,q.cd,4,false,mut idx,mut w,{ _ => false })?
+        let roots = idx.ab.forward.keys_view().to_vec()
+        roots.sort()
+        for a in roots {
+            let .Some(mids) = idx.ab.forward.get_view(a) else { continue }
+            let cs: Set<u64> = Set.new()
+            for b in mids {
+                if idx.cb.reverse.get_view(b) is .Some(row) {
+                    for c in row { let _ = cs.insert(c) }
+                }
+            }
+            let hits: Vec<u64> = []
+            for c in cs.items_view() {
+                if tri_close(idx.ad,idx.ae,a,c) && tri_close(more.ab,more.ad,a,c) { hits.push(c) }
+            }
+            hits.sort()
+            for c in hits { each(a,c) }
+        }
+    }
+}

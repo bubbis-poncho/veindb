@@ -1,0 +1,333 @@
+namespace vein
+
+// Disposable experiment for trusted, bounded inputs. This is not a public plan.
+// 6,7 fixed B,D / 8 local / 9 local without unused reverse maps.
+// 10 full scan, 11 touched words, 12 adaptive, 13 full scan staging pairs.
+@derive(Copy)
+priv struct LabWord { index: u64, bits: u64 }
+@derive(Copy)
+priv struct LabHit { root: u64, index: u64, bits: u64 }
+priv struct LabIndex {
+    ab: CycleArm = CycleArm {},
+    ad: CycleArm = CycleArm {},
+    cb: CycleArm = CycleArm {},
+    cd: CycleArm = CycleArm {},
+    ids: Vec<u64> = [],
+    ranks: Map<u64,u64> = Map.new(),
+    left: Map<u64,Vec<LabWord>> = Map.new(),
+    right: Map<u64,Vec<LabWord>> = Map.new(),
+}
+
+priv fn lab_post(mut cols: Map<u64,Vec<LabWord>>, target: u64, rank: u64, mut w: CycleWork)
+    fails { Error } {
+    let list = cols.remove(target) ?? []
+    let index = rank >> 6
+    let bits = 1u64 << (rank & 63)
+    let n = list.len()
+    if n == 0 { cycle_reserve(mut w,16,16,0)? }
+    if n == 0 || list[n-1].index != index {
+        cycle_reserve(mut w,16,0,0)?
+        list.push(LabWord { index,bits })
+    } else {
+        list[n-1].bits = list[n-1].bits | bits
+    }
+    cols.insert(target,move list)
+}
+
+// Label scans return unsigned source then target. First C scan assigns ranks
+// in source order. The second can safely skip C's absent from the first.
+priv fn lab_scan(raw: StorageEngine, label: str, side: u64, packed: bool,
+    mut idx: LabIndex, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let prefix = relation(label,.Out)?
+    let n = prefix.len()
+    let fault: Option<Error> = .None
+    let stop: Option<QueryCancelled> = .None
+    let _ = raw.scan_prefix_each_while(prefix,{ key,_ =>
+        let _ = try {
+            if key.len() != n+16 { fail Error.Corrupt }
+            cycle_tick(mut w,cancel)?
+            w.stats.inputs += 1
+            let src = std.bytes.load_u64_be(key,n)
+            let dst = std.bytes.load_u64_be(key,n+8)
+            if side == 0 { cycle_append(mut idx.ab.forward,src,dst,mut w)? }
+            else if side == 3 { cycle_append(mut idx.ad.forward,src,dst,mut w)? }
+            else if !packed {
+                if side == 1 {
+                    cycle_append(mut idx.cb.forward,src,dst,mut w)?
+                    cycle_append(mut idx.cb.reverse,dst,src,mut w)?
+                } else {
+                    cycle_append(mut idx.cd.forward,src,dst,mut w)?
+                    cycle_append(mut idx.cd.reverse,dst,src,mut w)?
+                }
+            } else if side == 1 {
+                if idx.ids.is_empty() || idx.ids[idx.ids.len()-1] != src {
+                    cycle_reserve(mut w,24,16,0)?
+                    idx.ranks.insert(src,idx.ids.len())
+                    idx.ids.push(src)
+                }
+                lab_post(mut idx.left,dst,idx.ids.len()-1,mut w)?
+            } else if idx.ranks.get_view(src) is .Some(rank) {
+                lab_post(mut idx.right,dst,rank,mut w)?
+            }
+        } catch {
+            QueryCancelled { stats } => { stop = .Some(QueryCancelled { stats }) }
+            e => { fault = .Some(e) }
+        }
+        fault.is_none() && stop.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    if stop is .Some(e) { fail e }
+}
+
+priv fn lab_cost(xs: [u64], arm: CycleArm, limit: u64,
+    mut w: CycleWork, cancel: (QueryStats) -> bool) -> u64 fails { Error, QueryCancelled } {
+    let score: u64 = 0
+    for x in xs {
+        cycle_tick(mut w,cancel)?
+        if arm.reverse.get_view(x) is .Some(row) {
+            if row.len() >= limit-score { return limit }
+            score += row.len()
+        }
+    }
+    score
+}
+
+priv fn lab_sort(mut ids: Vec<u64>, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    fails { Error, QueryCancelled } {
+    ids.sort_unstable_by { x,y =>
+        cycle_tick(mut w,cancel)?
+        number_order(x,y)
+    }?
+}
+
+priv fn lab_row(a: u64, xs: [u64], ys: [u64], drive: CycleArm, close: CycleArm,
+    mut output: Vec<CyclePair>, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    fails { Error, QueryCancelled } {
+    let seen: Set<u64> = Set.new()
+    let hits: Vec<u64> = []
+    for x in xs {
+        cycle_tick(mut w,cancel)?
+        let .Some(cs) = drive.reverse.get_view(x) else { continue }
+        for c in cs {
+            cycle_candidate(mut w,cancel)?
+            if seen.contains(c) { w.stats.duplicates += 1; continue }
+            cycle_reserve(mut w,8,8,8)?
+            let _ = seen.insert(c)
+            let .Some(zs) = close.forward.get_view(c) else { continue }
+            let hit = if ys.len() <= zs.len() { cycle_exists(ys,zs.view_of(),mut w,cancel)? }
+                else { cycle_exists(zs.view_of(),ys,mut w,cancel)? }
+            if hit {
+                cycle_reserve(mut w,8,0,0)?
+                hits.push(c)
+            }
+        }
+    }
+    lab_sort(mut hits,mut w,cancel)?
+    w.stats.sort_bytes = std.num.max(w.stats.sort_bytes,hits.len()*8)
+    for c in hits {
+        cycle_tick(mut w,cancel)?
+        cycle_reserve(mut w,16,0,0)?
+        output.push(CyclePair { x:a,y:c })
+    }
+    w.used -= 8*(seen.len()+hits.len())
+    w.hashed -= 8*seen.len()
+    w.dedup -= 8*seen.len()
+}
+
+priv fn lab_rows(idx: LabIndex, roots: [u64], slot: u64, mut w: CycleWork,
+    cancel: (QueryStats) -> bool) -> Vec<CyclePair> fails { Error, QueryCancelled } {
+    let out: Vec<CyclePair> = []
+    for a in roots {
+        cycle_tick(mut w,cancel)?
+        let bs = idx.ab.forward.get_view(a) ?? fail Error.Corrupt
+        let .Some(ds) = idx.ad.forward.get_view(a) else { continue }
+        let first = slot == 6
+        if slot >= 8 {
+            let b = lab_cost(bs.view_of(),idx.cb,std.u64.MAX,mut w,cancel)?
+            if b == 0 { continue }
+            let d = lab_cost(ds.view_of(),idx.cd,b,mut w,cancel)?
+            if d == 0 { continue }
+            first = b <= d
+        }
+        if first { lab_row(a,bs.view_of(),ds.view_of(),idx.cb,idx.cd,mut out,mut w,cancel)? }
+        else { lab_row(a,ds.view_of(),bs.view_of(),idx.cd,idx.cb,mut out,mut w,cancel)? }
+    }
+    out
+}
+
+priv fn lab_score_words(xs: [u64], cols: Map<u64,Vec<LabWord>>, limit: u64,
+    mut w: CycleWork, cancel: (QueryStats) -> bool) -> u64 fails { Error, QueryCancelled } {
+    let count: u64 = 0
+    for x in xs {
+        cycle_tick(mut w,cancel)?
+        if cols.get_view(x) is .Some(row) {
+            if row.len() >= limit-count { return limit }
+            count += row.len()
+        }
+    }
+    count
+}
+
+// Look up one compressed word, just as a binary search in the scalar plans
+// costs one logical probe. The block index is unique within each posting.
+priv fn lab_find(blocks: [LabWord], i: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        if blocks[mid].index < i { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < blocks.len() && blocks[lo].index == i { blocks[lo].bits } else { 0 }
+}
+
+priv fn lab_match_words(bs: [u64], ds: [u64], left: Map<u64,Vec<LabWord>>,
+    right: Map<u64,Vec<LabWord>>, sparse: bool, adaptive: bool, mut seen: Vec<u64>,
+    mut hit: Vec<u64>, mut touched: Vec<u64>, mut w: CycleWork, cancel: (QueryStats) -> bool)
+    fails { Error,QueryCancelled } {
+        for b in bs {
+            cycle_tick(mut w,cancel)?
+            if left.get_view(b) is .Some(blocks) {
+                for block in blocks {
+                    cycle_candidate(mut w,cancel)?
+                    let i = block.index
+                    if sparse && seen[i] == 0 { touched.push(i) }
+                    seen[i] = seen[i] | block.bits
+                }
+            }
+        }
+        if sparse && touched.is_empty() { return }
+        for d in ds {
+            cycle_tick(mut w,cancel)?
+            if right.get_view(d) is .Some(blocks) {
+                if adaptive && touched.len() <= blocks.len()/8 {
+                    for i in touched {
+                        cycle_lookup(mut w,cancel)?
+                        hit[i] = hit[i] | (seen[i] & lab_find(blocks.view_of(),i))
+                    }
+                } else {
+                    for block in blocks {
+                        cycle_lookup(mut w,cancel)?
+                        let i = block.index
+                        hit[i] = hit[i] | (seen[i] & block.bits)
+                    }
+                }
+            }
+        }
+}
+
+priv fn lab_pack(idx: LabIndex, roots: [u64], slot: u64, mut pairs: Vec<CyclePair>,
+    mut w: CycleWork, cancel: (QueryStats) -> bool) -> Vec<LabHit> fails { Error, QueryCancelled } {
+    let n = (idx.ids.len()+63)/64
+    let adaptive = slot == 12 && n > 8
+    let sparse = slot == 11 || adaptive
+    cycle_reserve(mut w,n*(if sparse { 24 } else { 16 }),0,0)?
+    let seen = Vec.filled<u64>(n,0)
+    let hit = Vec.filled<u64>(n,0)
+    let touched: Vec<u64> = []
+    let out: Vec<LabHit> = []
+    for a in roots {
+        cycle_tick(mut w,cancel)?
+        let bs = idx.ab.forward.get_view(a) ?? fail Error.Corrupt
+        let .Some(ds) = idx.ad.forward.get_view(a) else { continue }
+        let flip = false
+        if adaptive {
+            let lb = lab_score_words(bs.view_of(),idx.left,std.u64.MAX,mut w,cancel)?
+            if lb == 0 { continue }
+            let rd = lab_score_words(ds.view_of(),idx.right,lb,mut w,cancel)?
+            if rd == 0 { continue }
+            flip = rd < lb
+        }
+        if flip {
+            lab_match_words(ds.view_of(),bs.view_of(),idx.right,idx.left,sparse,adaptive,
+                mut seen,mut hit,mut touched,mut w,cancel)?
+        } else {
+            lab_match_words(bs.view_of(),ds.view_of(),idx.left,idx.right,sparse,adaptive,
+                mut seen,mut hit,mut touched,mut w,cancel)?
+        }
+        if sparse {
+            lab_sort(mut touched,mut w,cancel)?
+            w.stats.sort_bytes = std.num.max(w.stats.sort_bytes,touched.len()*8)
+        }
+        let count = if sparse { touched.len() } else { n }
+        for j in 0..count {
+            cycle_tick(mut w,cancel)?
+            let i = if sparse { touched[j] } else { j }
+            if slot == 13 {
+                let bits = hit[i]
+                while bits != 0 {
+                    cycle_tick(mut w,cancel)?
+                    cycle_reserve(mut w,16,0,0)?
+                    pairs.push(CyclePair { x:a,y:idx.ids[i*64+bits.trailing_zeros()] })
+                    w.stats.distinct_pairs += 1
+                    bits = bits & (bits-1)
+                }
+            } else if hit[i] != 0 {
+                cycle_reserve(mut w,24,0,0)?
+                out.push(LabHit { root:a,index:i,bits:hit[i] })
+                w.stats.distinct_pairs += hit[i].popcount()
+            }
+            seen[i] = 0
+            hit[i] = 0
+        }
+        touched.clear()
+    }
+    out
+}
+
+pub fn Database.lab_each(db: Database, q: CycleQuery, slot: u64, budget: CycleBudget,
+    cancel: (QueryStats) -> bool, each: (u64,u64) -> bool)
+    -> CycleStats needs { std.sys.Fs } fails { Error,kv.Error,QueryCancelled } {
+    let w = CycleWork { budget,stats:CycleStats { plan:.Auto } }
+    cycle_poll(w.stats,cancel)?
+    let start = std.perf.now_ns()
+    let idx = LabIndex {}
+    if slot <= 8 {
+        idx.ab = cycle_arm(db.raw,q.ab,mut w,cancel)?
+        idx.cb = cycle_arm(db.raw,q.cb,mut w,cancel)?
+        idx.cd = cycle_arm(db.raw,q.cd,mut w,cancel)?
+        idx.ad = cycle_arm(db.raw,q.ad,mut w,cancel)?
+    } else {
+        lab_scan(db.raw,q.ab,0,slot >= 10,mut idx,mut w,cancel)?
+        lab_scan(db.raw,q.cb,1,slot >= 10,mut idx,mut w,cancel)?
+        lab_scan(db.raw,q.cd,2,slot >= 10,mut idx,mut w,cancel)?
+        lab_scan(db.raw,q.ad,3,slot >= 10,mut idx,mut w,cancel)?
+    }
+    w.stats.build_ns = std.perf.now_ns()-start
+    w.stats.input_bytes = w.used
+    let size = idx.ab.forward.len()*8
+    cycle_reserve(mut w,size,0,0)?
+    w.stats.sort_bytes = size
+    let roots = idx.ab.forward.keys_view().to_vec()
+    lab_sort(mut roots,mut w,cancel)?
+    if slot >= 10 {
+        let expanded: Vec<CyclePair> = []
+        let hits = lab_pack(idx,roots.view_of(),slot,mut expanded,mut w,cancel)?
+        cycle_poll(w.stats,cancel)?
+        for p in expanded {
+            cycle_poll(w.stats,cancel)?
+            w.stats.returned += 1
+            if !each(p.x,p.y) { w.stats.stopped = true; return w.stats }
+        }
+        for h in hits {
+            let bits = h.bits
+            while bits != 0 {
+                cycle_poll(w.stats,cancel)?
+                let c = idx.ids[h.index*64 + bits.trailing_zeros()]
+                w.stats.returned += 1
+                if !each(h.root,c) { w.stats.stopped = true; return w.stats }
+                bits = bits & (bits-1)
+            }
+        }
+    } else {
+        let pairs = lab_rows(idx,roots.view_of(),slot,mut w,cancel)?
+        w.stats.distinct_pairs = pairs.len()
+        cycle_poll(w.stats,cancel)?
+        for p in pairs {
+            cycle_poll(w.stats,cancel)?
+            w.stats.returned += 1
+            if !each(p.x,p.y) { w.stats.stopped = true; break }
+        }
+    }
+    w.stats
+}

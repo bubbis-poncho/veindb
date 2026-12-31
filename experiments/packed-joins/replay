@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# From the pinned VeinDB checkout. All generated files go in fresh temp space.
+set -euo pipefail
+lab=$(cd -- "$(dirname -- "$0")" && pwd)
+rev=c10cf22053584157fc57a2fe686d6b544c385743
+test "$(git rev-parse HEAD)" = "$rev"
+test "$(git rev-parse --is-shallow-repository)" = false
+git diff --quiet "$rev" -- scripts graph experiments/instance-sensitive evidence/wave-18-20
+work=$(mktemp -d)
+echo "Replay results in $work"
+export PYTHONHASHSEED=0
+case "${1:-audit}" in
+  audit)
+    (cd "$lab" && sha256sum --quiet -c SHA256SUMS)
+    python3 -B "$lab/native/report.py" "$lab/native/observations.jsonl.gz" > "$work/metrics.csv"
+    cmp "$work/metrics.csv" "$lab/native/metrics.csv"
+    python3 -B "$lab/native/audit.py" "$lab/native/observations.jsonl.gz" > "$work/audit.csv"
+    cmp "$work/audit.csv" "$lab/native/audit.csv"
+    python3 -B "$lab/native/rotation/report.py" "$lab/native/rotation/observations.jsonl.gz" > "$work/rotation.csv"
+    cmp "$work/rotation.csv" "$lab/native/rotation/metrics.csv"
+    python3 -B "$lab/projection/cycle_probe.py" "$PWD" > "$work/counts.jsonl"
+    python3 -B "$lab/three/witnesses.py" > "$work/final.json"
+    python3 -B "$lab/three/minimal.py" > "$work/minimal.json"
+    python3 -B "$lab/verify.py" "$work"
+    if test -f "$lab/six/observations.jsonl"; then
+      python3 -B "$lab/six/report.py" "$lab/six/observations.jsonl" > "$work/six.csv"
+      cmp "$work/six.csv" "$lab/six/metrics.csv"
+    fi
+    echo "Receipt checks passed"
+    ;;
+  native|six)
+    suite=$1
+    mkdir "$work/source"
+    git archive "$rev" | tar -xf - -C "$work/source"
+    (
+      cd "$work/source"
+      python3 -B "$lab/native/prepare.py"
+      if test "$suite" = six; then
+        python3 -B "$lab/six/prepare.py"
+      else
+        cat "$lab/native/contracts.blood" >> graph/cycle_tests.blood
+        blood --frozen test graph/cycle_tests.blood
+      fi
+      blood --frozen check
+      blood --frozen lint
+      blood --frozen build pilot.main --release -o ./bench
+    )
+    if test "$suite" = native; then
+      python3 -B "$lab/native/run.py" "$work/source/bench" 3 > "$work/raw.jsonl"
+      gzip -cn "$work/raw.jsonl" > "$work/observations.jsonl.gz"
+      python3 -B "$lab/native/report.py" "$work/observations.jsonl.gz" > "$work/metrics.csv"
+      python3 -B "$lab/native/audit.py" "$work/observations.jsonl.gz" > "$work/audit.csv"
+    else
+      python3 -B "$lab/six/run.py" "$work/source/bench" > "$work/observations.jsonl"
+      python3 -B "$lab/six/report.py" "$work/observations.jsonl" > "$work/metrics.csv"
+    fi
+    rm -rf -- "$work/source"
+    echo "Fresh measurements in $work/metrics.csv"
+    ;;
+  *) echo "Use audit, native or six" >&2; exit 2 ;;
+esac
