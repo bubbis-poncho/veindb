@@ -135,6 +135,9 @@ pub fn Database.cycle_spill_each(mut db: Database, path: str, q: CycleQuery, bud
     let report = {
         errdefer { let _ = try std.sys.Fs.remove_tree(path) }
         let cfg = config()
+        // This store exists only for this execution. Flush before delivery
+        // and discard it after close. Source database durability is unchanged.
+        cfg.durability = .Async
         cfg.memtable_bytes = 65536
         cfg.block_cache_slots = 2
         let raw = open_engine(path, cfg, 12, false)?

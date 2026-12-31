@@ -91,6 +91,10 @@ A disposable key-value store deduplicates results by a tag and two
 big-endian IDs. Scanning the resulting keys delivers sorted pairs.
 No candidate set or complete result needs to reside in memory.
 
+Only the disposable store uses asynchronous writes. Its contents are
+flushed before delivery and are never reused for recovery. The source
+database keeps its configured durability.
+
 Scratch creation is exclusive. An existing path yields
 `Error.AlreadyExists`. The executor closes the scratch handle and removes
 the directory on completion. Errors and cancellation trigger best-effort

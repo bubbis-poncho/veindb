@@ -69,7 +69,8 @@ priv fn row_trial(mut db: vein.Database, a: u64, b: u64, expected: u64, four: bo
     let t = RowTimes { a, b, rows: reference.rows.len(), hops: if four { 4 } else { 2 },
         dfs_work: reference.stats.examined, dfs_default: fits }
     let width: u64 = if four { 4 } else { 2 }
-    let rounds: u64 = if four { 4 } else { 12 }
+    // Spend more rounds on sub-millisecond empty frontiers to reduce noise.
+    let rounds: u64 = if !four { 12 } else if reference.stats.examined <= 16 { 48 } else { 4 }
     for trial in 0..rounds+1 {
         for step in 0..width {
             let strategy = (trial+step)%width
@@ -82,6 +83,10 @@ priv fn row_trial(mut db: vein.Database, a: u64, b: u64, expected: u64, four: bo
             if answer.rows != reference.rows || answer.columns != reference.columns ||
                 answer.stats.matched != reference.stats.matched ||
                 answer.stats.returned != reference.stats.returned { fail Failure.WrongResult }
+            if (four && strategy == 2) || (!four && strategy == 1) {
+                if answer.observation.operator == .General ||
+                    answer.observation.examined != answer.stats.examined { fail Failure.WrongResult }
+            }
             if trial == 0 { continue }
             if strategy == 0 { t.dfs.push(elapsed) }
             else if strategy == 1 { t.joint.push(elapsed); t.joint_work = answer.stats.examined }
