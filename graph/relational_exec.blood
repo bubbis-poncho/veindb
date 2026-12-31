@@ -350,6 +350,20 @@ priv fn finish_select(stmt: Select, move plan: RelationalPlan, left: Vec<Vec<Sql
         return count_pairs(move plan, left, right, budget, before)?
     }
     let stats = before
+    let observation = QueryObservation { examined: before.examined,
+        fallback: if allow_count { .Shape } else { .Cancellation } }
+    if allow_count && left_group_count(stmt,plan) {
+        let stage = try count_left_groups(plan, left, right, budget, mut stats, mut observation)
+        match move stage {
+            .Ok(result) => {
+                return finish_relation(stmt, move plan, move result, stats, observation, cancel)?
+            }
+            .Err(e) => {
+                if e != Error.TooLarge { fail e }
+                observation.fallback = .Budget
+            }
+        }
+    }
     let members: Set<str> = Set.new()
     for row in move subset {
         relation_poll(stats,cancel)?
@@ -360,6 +374,12 @@ priv fn finish_select(stmt: Select, move plan: RelationalPlan, left: Vec<Vec<Sql
     let result = if plan.grouped { aggregate_until(plan, data, budget, stats, cancel)? }
         else { project_until(plan, data, budget, stats, cancel)? }
     relation_poll(stats,cancel)?
+    finish_relation(stmt, move plan, move result, stats, observation, cancel)?
+}
+
+priv fn finish_relation(stmt: Select, move plan: RelationalPlan, move result: Relation, before: QueryStats,
+    observation: QueryObservation, cancel: (QueryStats) -> bool) -> QueryResult fails { QueryCancelled } {
+    let stats = before
     if plan.order != NO_COLUMN {
         let sort_stats = stats
         let key = plan.order
@@ -373,10 +393,15 @@ priv fn finish_select(stmt: Select, move plan: RelationalPlan, left: Vec<Vec<Sql
             if stmt.descending { sql_order(b[key], a[key]) } else { sql_order(a[key], b[key]) }
         }?
     }
+    // Keep the grouped operator's shared payload cap through LIMIT.
+    // The ordinary path continues to release excess vector capacity.
+    if observation.operator == .GroupCount && result.rows.len() > stmt.limit {
+        result.rows.truncate(stmt.limit)
+    }
     let rows = if result.rows.len() > stmt.limit { result.rows.slice(0, stmt.limit) }
         else { move result.rows }
     stats.returned = rows.len()
-    QueryResult { columns: move plan.columns, rows, stats }
+    QueryResult { columns: move plan.columns, rows, stats, observation }
 }
 
 

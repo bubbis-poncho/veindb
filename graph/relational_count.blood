@@ -1,7 +1,7 @@
 namespace vein
 
-// A global COUNT(*) needs the multiplicity of each matching key. Keep all
-// other projections, grouping, membership and ordering on the general path.
+// The scalar shortcut and the absolute count watch have the same shape.
+// Grouped counts use a separate eligibility check below.
 priv fn scalar_join_count(stmt: Select) -> bool {
     stmt.join.is_some() && stmt.membership.is_none() && stmt.group_by.is_empty() &&
         stmt.order_by.is_empty() && !stmt.descending && stmt.limit == std.u64.MAX &&
@@ -12,22 +12,8 @@ priv fn count_pairs(move plan: RelationalPlan, left: Vec<Vec<SqlValue>>, right: 
     budget: QueryBudget, before: QueryStats) -> QueryResult fails { Error } {
     if budget.max_buffered_rows == 0 || budget.max_bytes < 32 { fail Error.TooLarge }
     let stats = before
-    let counts: Map<str, u64> = Map.new()
     let remaining = budget.max_bytes
-    for row in right {
-        let value = row[plan.right_key]
-        if value is .Null { continue }
-        let key = sql_hash_key(value)
-        let n = counts.lookup(key) ?? 0
-        if n == 0 {
-            // Logical payload per entry is the encoded key and a u64.
-            let bytes = 8 + key.len()
-            if counts.len() == budget.max_buffered_rows || bytes > remaining { fail Error.TooLarge }
-            remaining -= bytes
-        }
-        // Each increment consumes one previously uncounted input row.
-        counts.insert(move key, n + 1)
-    }
+    let counts = join_frequencies(right, plan.right_key, budget.max_buffered_rows, mut remaining)?
     for row in left {
         let value = row[plan.left_key]
         if value is .Null { continue }
@@ -36,4 +22,93 @@ priv fn count_pairs(move plan: RelationalPlan, left: Vec<Vec<SqlValue>>, right: 
     }
     stats.returned = 1
     QueryResult { columns: move plan.columns, rows: [[.UInt(stats.matched)]], stats }
+}
+
+// Both aggregate paths use the same typed key and charge a counter and
+// its encoded key once per distinct, non-NULL right-hand value.
+priv fn join_frequencies(right: Vec<Vec<SqlValue>>, column: u64, max_rows: u64, mut remaining: u64)
+    -> Map<str, u64> fails { Error } {
+    let counts: Map<str, u64> = Map.new()
+    for row in right {
+        let value = row[column]
+        if value is .Null { continue }
+        let key = sql_hash_key(value)
+        let n = counts.lookup(key) ?? 0
+        if n == 0 {
+            // Logical payload per entry is the encoded key and a u64.
+            let bytes = 8 + key.len()
+            if counts.len() == max_rows || bytes > remaining { fail Error.TooLarge }
+            remaining -= bytes
+        }
+        // Each increment consumes one previously uncounted input row.
+        counts.insert(move key, n + 1)
+    }
+    counts
+}
+
+priv fn left_group_count(stmt: Select, plan: RelationalPlan) -> bool {
+    stmt.join.is_some() && stmt.membership.is_none() &&
+        plan.group < plan.sources.left.columns.len() && plan.ops.len() == 2 &&
+        plan.ops[0].op == .Field && plan.ops[0].field == plan.group &&
+        plan.ops[1].op == .Count && stmt.terms[1].field == "*"
+}
+
+// The grouped operator shares one logical byte limit across the already
+// selected inputs, both maps and the output. Existing SELECT limits apply
+// per relation, so failing this stronger check permits an ordinary retry.
+priv fn charge_group_input(rows: Vec<Vec<SqlValue>>, mut remaining: u64) fails { Error } {
+    for row in rows {
+        if row.len() > remaining / 32 { fail Error.TooLarge }
+        remaining -= row.len() * 32
+        for value in row {
+            let bytes = text_bytes(value)
+            if bytes > remaining { fail Error.TooLarge }
+            remaining -= bytes
+        }
+    }
+}
+
+priv fn add_group_count(mut out: Relation, mut groups: Map<str, u64>, value: SqlValue, weight: u64,
+    max_rows: u64) fails { Error } {
+    let key = sql_hash_key(value)
+    if groups.lookup(key) is .Some(i) {
+        let .UInt(before) = out.rows[i][1] else { fail Error.Corrupt }
+        let n = before.checked_add(weight) catch { _ => fail Error.TooLarge }
+        out.rows[i][1] = .UInt(n)
+        return
+    }
+    // A group starts at its first actual match. NULL is a valid group.
+    // Charge its lookup key and row number separately from its two cells.
+    let bytes = 8 + key.len()
+    if bytes > out.remaining { fail Error.TooLarge }
+    out.remaining -= bytes
+    let index = out.rows.len()
+    let cells: Vec<SqlValue> = [value.clone(),.UInt(weight)]
+    out.add(move cells, max_rows)?
+    groups.insert(move key, index)
+}
+
+priv fn count_left_groups(plan: RelationalPlan, left: Vec<Vec<SqlValue>>, right: Vec<Vec<SqlValue>>,
+    budget: QueryBudget, mut stats: QueryStats, mut observation: QueryObservation)
+    -> Relation fails { Error } {
+    let out = Relation { remaining: budget.max_bytes }
+    charge_group_input(left, mut out.remaining)?
+    charge_group_input(right, mut out.remaining)?
+    let counts = join_frequencies(right, plan.right_key, budget.max_buffered_rows, mut out.remaining)?
+    let groups: Map<str, u64> = Map.new()
+    let matched: u64 = 0
+    let witnesses: u64 = 0
+    for row in left {
+        if row[plan.left_key] is .Null { continue }
+        let .Some(weight) = counts.lookup(sql_hash_key(row[plan.left_key])) else { continue }
+        matched = matched.checked_add(weight) catch { _ => fail Error.TooLarge }
+        add_group_count(mut out, mut groups, row[plan.group], weight, budget.max_buffered_rows)?
+        witnesses += 1
+    }
+    // A fallback must start from the original source counters. Publish
+    // only after every allocation, charge and count has succeeded.
+    stats.matched = matched
+    observation = QueryObservation { operator: .GroupCount, examined: stats.examined,
+        distinct_keys: counts.len(), witnesses, peak_bytes: budget.max_bytes - out.remaining }
+    out
 }

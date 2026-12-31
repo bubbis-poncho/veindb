@@ -1,0 +1,58 @@
+namespace vein
+
+// Archived qualification build only. Build the ordinary ordered chains,
+// traverse every matching link, and emit the accumulated weight once per
+// matched left row. Do not copy pairs or hash the group once per pair.
+pub fn Database.stream_control(mut db: Database, stmt: Select, budget: QueryBudget)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    let plan = plan_relations(stmt)?
+    if !left_group_count(stmt,plan) || !stmt.order_by.is_empty() || stmt.limit != std.u64.MAX {
+        fail Error.InvalidRecord
+    }
+    for p in stmt.predicates { if p.value is .Param { fail Error.InvalidRecord } }
+    let stats = QueryStats { plan: .Scan }
+    let left = relation_source(mut db, plan.sources.left, budget, mut stats, true, { _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+    let right = relation_right(mut db, plan, left, budget, mut stats, { _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+    let out = Relation { remaining: budget.max_bytes }
+    charge_group_input(left, mut out.remaining)?
+    charge_group_input(right, mut out.remaining)?
+    let members: Set<str> = Set.new()
+    let index = build_join_index(right, plan.right_key, NO_COLUMN, members)
+    if index.next.len() > out.remaining / 8 { fail Error.TooLarge }
+    out.remaining -= index.next.len() * 8
+    for key in index.first.keys_view() {
+        let bytes = 8 + key.len()
+        if bytes > out.remaining { fail Error.TooLarge }
+        out.remaining -= bytes
+    }
+    let groups: Map<str, u64> = Map.new()
+    for row in left {
+        if row[plan.left_key] is .Null { continue }
+        let .Some(first) = index.first.lookup(sql_hash_key(row[plan.left_key])) else { continue }
+        let i = first
+        let weight: u64 = 0
+        while i != NO_COLUMN {
+            weight += 1
+            i = index.next[i]
+        }
+        stats.matched = stats.matched.checked_add(weight) catch { _ => fail Error.TooLarge }
+        add_group_count(mut out, mut groups, row[plan.group], weight, budget.max_buffered_rows)?
+    }
+    stats.returned = out.rows.len()
+    QueryResult { columns: move plan.columns, rows: move out.rows, stats }
+}
+
+// Retain the ordinary ordered pair materialization for the reference run.
+pub fn Database.control_select(mut db: Database, stmt: Select, budget: QueryBudget)
+    -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    db.select_until(stmt,budget,{ _ => false }) catch {
+        QueryCancelled { .. } => fail Error.Corrupt
+        _ => ?
+    }
+}
