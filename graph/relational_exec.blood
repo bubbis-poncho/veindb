@@ -63,6 +63,26 @@ priv fn Relation.add(mut t: Relation, move cells: Vec<SqlValue>, max_rows: u64) 
     t.rows.push(move cells)
 }
 
+priv fn add_group_count(mut out: Relation, mut groups: Map<str, u64>, value: SqlValue, weight: u64,
+    max_rows: u64) fails { Error } {
+    let key = sql_hash_key(value)
+    if groups.lookup(key) is .Some(i) {
+        let .UInt(before) = out.rows[i][1] else { fail Error.Corrupt }
+        let n = before.checked_add(weight) catch { _ => fail Error.TooLarge }
+        out.rows[i][1] = .UInt(n)
+        return
+    }
+    // A group starts at its first actual match. NULL is a valid group.
+    // Charge its lookup key and row number separately from its two cells.
+    let bytes = 8 + key.len()
+    if bytes > out.remaining { fail Error.TooLarge }
+    out.remaining -= bytes
+    let index = out.rows.len()
+    let cells: Vec<SqlValue> = [value.clone(),.UInt(weight)]
+    out.add(move cells, max_rows)?
+    groups.insert(move key, index)
+}
+
 priv struct JoinIndex {
     priv first: Map<str, u64> = Map.new(),
     priv next: Vec<u64> = [],
