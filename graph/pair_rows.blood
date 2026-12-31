@@ -1,0 +1,26 @@
+namespace vein
+
+// A given pair has at most one qualifying trail per middle ID. The
+// intersection presents these IDs in the same order as root-first DFS.
+priv fn pair_rows(mut db: Database, p: Pattern, plan: MatchPlan, pair: PairShape,
+    budget: QueryBudget, n: u64) -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    let stats = QueryStats { plan: .Primary }
+    let rows: Vec<Vec<SqlValue>> = []
+    let meter = PairMeter { rows: true, right: n }
+    // Reserve room for two 256-ID pages. The ordinary executor charges at
+    // least 104 bytes per complete two-hop match, so this cannot displace
+    // a formerly fitting result when the admitted budget is at least 8 KiB.
+    let cap = std.num.min(budget.max_buffered_rows, (budget.max_bytes-4096)/32)
+    if pair_endpoints(mut db, plan, pair, budget, mut stats)? {
+        pair_stream(mut db, plan, pair, budget, mut stats, mut meter, { hub, eligible =>
+            if !eligible { true }
+            else if rows.len() == cap { false }
+            else { rows.push([.UInt(hub)]); true }
+        })?
+    }
+    meter.page(0,stats)
+    stats.returned = rows.len()
+    let observation = QueryObservation { operator: .PairRows, distinct_keys: rows.len(),
+        witnesses: rows.len(), peak_bytes: meter.peak, examined: stats.examined }
+    QueryResult { columns: p.columns.clone(), rows, stats, observation }
+}

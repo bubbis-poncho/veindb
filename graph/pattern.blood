@@ -339,7 +339,18 @@ pub fn Database.pattern(mut db: Database, p: Pattern, budget: QueryBudget) -> Qu
         }
         return pair_result(p, stats)
     }
-    run_pattern(mut db, p, plan, budget, { _ => false }) catch {
+    let reason: PlanFallback = .Shape
+    if !p.order_by.is_empty() || p.descending || p.limit != std.u64.MAX { reason = .Ordering }
+    else if middle_shape(plan, 2) is .Some(pair) {
+        let n = std.num.min(budget.max_buffered_rows, budget.max_bytes/16)
+        // The general executor buffers every first-hop child before
+        // applying endpoint filters. Prior successes have at most n.
+        if n > 0 && budget.max_bytes >= 8192 && budget.max_examined >= 2 + 4*n {
+            return pair_rows(mut db, p, plan, pair, budget, n)?
+        }
+        reason = .Budget
+    }
+    general_pattern(mut db, p, plan, budget, reason, { _ => false }) catch {
         QueryCancelled { .. } => fail Error.Corrupt
         _ => ?
     }
@@ -349,7 +360,15 @@ pub fn Database.pattern_until(mut db: Database, p: Pattern, budget: QueryBudget,
     -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     // Keep cancellation on the input-by-input scan contract.
     let plan = match_plan(p)?
-    run_pattern(mut db, p, plan, budget, cancel)?
+    general_pattern(mut db, p, plan, budget, .Cancellation, cancel)?
+}
+
+priv fn general_pattern(mut db: Database, p: Pattern, plan: MatchPlan, budget: QueryBudget,
+    reason: PlanFallback, cancel: (QueryStats) -> bool) -> QueryResult
+    needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let result = run_pattern(mut db, p, plan, budget, cancel)?
+    result.observation = QueryObservation { fallback: reason, examined: result.stats.examined }
+    result
 }
 
 priv fn run_pattern(mut db: Database, p: Pattern, plan: MatchPlan, budget: QueryBudget,

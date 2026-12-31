@@ -91,3 +91,40 @@ page budgets and skew can change how much work a particular pair takes.
 enumeration of stored edge pairs, a row query and the general scalar scan.
 They cover loops, sparse IDs up to the maximum unsigned 64-bit value,
 skewed degrees, tight limits and projection freshness.
+
+## Listing shared neighbors
+
+On main, the same endpoint intersection can answer a row query directly.
+
+```cypher
+MATCH (a:Project)-[:Uses]->(h:Tech)<-[:Uses]-(b:Project)
+WHERE a.id=$a AND b.id=$b RETURN h.id AS shared
+```
+
+This applies to two fixed one-hop segments, one projected middle vertex
+ID, two bound outer IDs, kind checks and unnamed edges. Both labels and
+directions may differ. The result preserves DFS middle-ID order. For this
+shape each eligible middle ID has exactly one trail. Other row shapes,
+additional predicates, named edges, sorting, limits and `pattern_until`
+keep the regular matcher. See [graph patterns](pattern.md) for its
+cumulative expansion charges.
+
+The faster path requires at least one buffered row, 8,192 bytes and
+`2 + 4n` examinations, where `n = min(max_buffered_rows, max_bytes/16)`
+with integer division. These are selection criteria. Smaller budgets may
+still succeed on DFS. The regular matcher stages the entire first
+neighborhood, charging at least 16 bytes per child. A successful request
+therefore has at most `n` first-hop keys. We reserve two endpoint reads
+plus at most `n` keys per arm, `n` probes and `n` middle kind checks.
+The right scan switches to ordered probes of the remaining left IDs when
+a refill would exceed its allowance. Page and result row limits apply
+separately. Two pages require at most 4,096 bytes together, and each
+result needs 32 bytes. DFS charges at least 104 expansion bytes for each
+complete match, so an admitted request that fit DFS still fits.
+
+The Blood result exposes `observation.operator == .PairRows`.
+`distinct_keys` and `witnesses` both equal the number of eligible middle
+IDs. `peak_bytes` includes the maximum simultaneous logical payload of
+the adjacency pages and output cells. `examined` is the actual work in
+`stats.examined`. A regular row query reports `.General` and a fallback
+reason for shape, ordering, limits, budget or cancellation support.
