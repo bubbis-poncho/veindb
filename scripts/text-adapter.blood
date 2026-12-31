@@ -1,0 +1,93 @@
+namespace pilot
+
+// Synthetic comparison of a widening ANY request with an eligible ALL
+// request. Both paths hydrate returned rows. The caller owns a trusted store.
+@derive(std.Json)
+priv struct Article { body: str, org: str }
+
+priv fn read_article(mut db: vein.Database, id: u64) -> Article
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let .Some(v) = db.vertex(id)? else { fail Failure.WrongResult }
+    std.json.decode<Article>(v.props) catch { _ => fail Failure.WrongResult }
+}
+
+priv fn widen(mut db: vein.Database) -> Vec<u64> needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let limit: u64 = 56
+    let at: u64 = 0
+    let ids: Vec<u64> = []
+    loop {
+        let hits = db.search_postings("terms", vein.SearchQuery { text: "report topic17", limit })?
+        while at < hits.len() {
+            let id = hits[at].id
+            at += 1
+            let row = read_article(mut db, id)?
+            let common = false
+            let topic = false
+            for token in lexical.tokenize(row.body, .Legacy) {
+                if token.term == "report" { common = true }
+                if token.term == "topic17" { topic = true }
+            }
+            if common && topic && row.org == "2" { ids.push(id) }
+            if ids.len() == 10 { return ids }
+        }
+        if hits.len() < limit { return ids }
+        limit *= 8
+    }
+}
+
+priv fn direct(mut db: vein.Database, mut cache: vein_text.Cache, mode: str) -> Vec<u64>
+    needs { std.sys.Fs } fails { Failure, vein.Error, kv.Error } {
+    let req = vein_text.Request {
+        config: vein_text.Config { kind: "Doc", options: lexical.Options {
+            fields: [lexical.Field { name: "body" }], positions: mode == "positions",
+        } },
+        filters: [vein_text.Equals { field: "org", value: "2" }],
+        query: lexical.Query { text: "report topic17", mode: .All, limit: 10 },
+    }
+    if mode != "all" { req.query.phrases = ["report topic17"] }
+    let ids: Vec<u64> = []
+    for hit in vein_text.search(mut db, mut cache, req)? {
+        let row = read_article(mut db, hit.id)?
+        if row.org != "2" || !row.body.starts_with("report topic17 ") { fail Failure.WrongResult }
+        ids.push(hit.id)
+    }
+    ids
+}
+
+pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let db = vein.Database.open(args[0])?
+        {
+            errdefer db.close_quiet()
+            let expected: Vec<u64> = []
+            for mode in ["widen", "all", "phrase", "positions"] {
+                let cache = vein_text.Cache.new()
+                for i in 0..23 {
+                    let start = std.perf.now_ns()
+                    let ids = if mode == "widen" { widen(mut db)? } else { direct(mut db, mut cache, mode)? }
+                    let ns = std.perf.now_ns() - start
+                    if i == 0 && mode == "widen" { expected = ids.clone() }
+                    if ids.len() != 10 || ids != expected { fail Failure.WrongResult }
+                    let data = std.json.encode(ids)
+                    let bytes = cache.stats().bytes
+                    std.sys.Stdio.write_out("$mode $ns $bytes $data\n")?
+                }
+            }
+            let cache = vein_text.Cache.new()
+            let _ = direct(mut db, mut cache, "all")?
+            let id = expected[0]
+            db.remove(id, .Restrict)?
+            let start = std.perf.now_ns()
+            let refreshed = direct(mut db, mut cache, "all")?
+            let ns = std.perf.now_ns() - start
+            if cache.stats().refreshes != 1 || refreshed.contains(id) || refreshed != widen(mut db)? {
+                fail Failure.WrongResult
+            }
+            let data = std.json.encode(refreshed)
+            let bytes = cache.stats().bytes
+            std.sys.Stdio.write_out("refresh $ns $bytes $data\n")?
+        }
+        db.close()?
+    }
+}

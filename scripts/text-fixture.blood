@@ -19,8 +19,9 @@ pub fn main() fails { Failure, vein.Error, kv.Error, std.sys.IoError } {
                     let batch = vein.Batch {}
                     for _ in 0..500 {
                         let group = id % 100
+                        let org = id % 11
                         let tail = if id % 7 == 0 { " report" } else if id % 3 == 0 { " extra detail" } else { "" }
-                        batch.vertices.push(vein.Vertex { id, kind: "Doc", props: "{\"body\":\"report topic$group item$id$tail\"}" })
+                        batch.vertices.push(vein.Vertex { id, kind: "Doc", props: "{\"org\":\"$org\",\"body\":\"report topic$group item$id$tail\"}" })
                         id += 1
                     }
                     db.commit(batch)?

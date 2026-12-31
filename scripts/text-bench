@@ -11,6 +11,7 @@ import tempfile
 
 BASE = "9780a8ee4e35189ba90fdce8387527cbce87b65c"
 FIXTURE = Path(__file__).with_name("text-fixture.blood").read_bytes()
+ADAPTER = Path(__file__).with_name("text-adapter.blood").read_bytes()
 CASES = ("write", "item117", "topic17", "report", "restricted")
 TIERS = (100000, 1000000)
 
@@ -30,6 +31,16 @@ def build(path, rev):
     (path/"pilot/main.blood").write_bytes(FIXTURE)
     sp.run(["blood", "--frozen", "build", "pilot.main", "--release", "-o", "./bench"], cwd=path, check=True)
     return path/"bench"
+
+
+def adapter(path):
+    manifest = path/"pilot/package.blood"
+    manifest.write_text(manifest.read_text().replace("deps: [", """deps: [
+        Dep { name: "vein_text", caps: [.Fs] }
+        Dep { name: "lexical" }"""))
+    (path/"pilot/main.blood").write_bytes(ADAPTER)
+    sp.run(["blood", "--frozen", "build", "pilot.main", "--release", "-o", "./adapter"], cwd=path, check=True)
+    return path/"adapter"
 
 
 def sample(binary, root, n, case):
@@ -64,10 +75,12 @@ def run(out):
     head = sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     with tempfile.TemporaryDirectory() as tmp:
         binaries = {s: build(Path(tmp)/s, rev) for s, rev in (("base", BASE), ("new", head))}
-        save(dict(base=BASE, new=head, compiler=sp.check_output(["blood", "--version"], text=True).strip(),
+        demo = adapter(Path(tmp)/"new")
+        save(dict(adapter=digest(ADAPTER), adapter_binary=digest(demo.read_bytes()), base=BASE, new=head, compiler=sp.check_output(["blood", "--version"], text=True).strip(),
                   cpu=next(s for s in Path("/proc/cpuinfo").read_text().splitlines() if s.startswith("model name")),
                   kernel=platform.release(), fixture=digest(FIXTURE), lock=digest(Path("package.lock").read_bytes()),
                   binaries={s: digest(b.read_bytes()) for s, b in binaries.items()}))
+        trials = []
         for n, pair, side in order():
             with tempfile.TemporaryDirectory(dir=tmp) as db:
                 for case in CASES:
@@ -76,11 +89,22 @@ def run(out):
                     print(n, pair, side, case, data["ns"][0], data["rss_kib"], flush=True)
 
 
+                if n == 100000 and side == "new":
+                    raw = sp.check_output([demo, Path(db)/"store"], text=True)
+                    for line in raw.splitlines():
+                        mode, ns, size, ids = line.split(maxsplit=3)
+                        trials.append(dict(pair=pair, mode=mode, ns=int(ns), size=int(size), ids=json.loads(ids)))
+        for trial in trials:
+            save(trial)
+
+
 def report(path):
     header, *rows = [json.loads(line) for line in path.read_text().splitlines()]
     if header["base"] != BASE or header["fixture"] != digest(FIXTURE):
         raise ValueError("unknown fixture or baseline")
     expected = [(n, pair, side, case) for n, pair, side in order() for case in CASES]
+    samples = rows[len(expected):]
+    rows = rows[:len(expected)]
     if len(rows) != len(expected):
         raise ValueError("missing samples")
     by_key = {}
@@ -109,6 +133,28 @@ def report(path):
                 ratios.append((a["ns"][0]/b["ns"][0], median(a["ns"][3:] or a["ns"])/median(b["ns"][3:] or b["ns"]),
                                b["rss_kib"]/a["rss_kib"]))
             print(n, case, "median base/new cold, warm and new/base RSS", *map(median, zip(*ratios)))
+
+
+    if header["adapter"] != digest(ADAPTER):
+        raise ValueError("adapter mismatch")
+    if len(samples) != 3 * 93:
+        raise ValueError("incomplete adapter benchmark")
+    for p in (1, 2, 3):
+        group = [r for r in samples if r["pair"] == p]
+        for mode in ("widen", "all", "phrase", "positions", "refresh"):
+            trials = [r for r in group if r["mode"] == mode]
+            if len(trials) != (1 if mode == "refresh" else 23):
+                raise ValueError("wrong number of trials")
+            for r in trials:
+                if r["ns"] <= 0 or len(set(r["ids"])) != 10 or any(i % 11 != 2 or i % 100 != 17 for i in r["ids"]):
+                    raise ValueError("bad adapter sample")
+                if mode != "refresh" and r["ids"] != samples[0]["ids"]:
+                    raise ValueError("adapter disagreement")
+                if mode == "refresh" and samples[0]["ids"][0] in r["ids"]:
+                    raise ValueError("deleted result")
+            warm = sorted(r["ns"] for r in trials[3:])
+            print("adapter", p, mode, "bytes", trials[0]["size"], "first", trials[0]["ns"],
+                  "warm p95", warm[18] if warm else None)
 
 
 if __name__ == "__main__":
