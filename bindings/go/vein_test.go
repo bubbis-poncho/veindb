@@ -175,6 +175,9 @@ func TestWorkflows(t *testing.T) {
 		t.Fatalf("bad join delta %s", page)
 	}
 	read(s.Unwatch(join.Token))
+	if counts.Token == trails.Token {
+		t.Fatal("join count and trail watches must use different tokens")
+	}
 	for token, name := range map[uint64]string{counts.Token: "count_page", trails.Token: "trail_page"} {
 		if page := read(s.Poll(token, 1)); string(page) != string(input(name)) {
 			t.Fatalf("bad %s: %s", name, page)

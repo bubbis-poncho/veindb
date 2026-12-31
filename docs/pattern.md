@@ -1,6 +1,6 @@
 # Directed graph patterns
 
-Use the typed Pattern API or prepare one Cypher-style MATCH. The first node's predicates compile into an ordinary [Query](query.md). Expansion reads forward or reverse adjacency keys directly. Every qualifying trail produces a row. This differs from a breadth-first walk, which visits an endpoint once at minimum depth.
+Use the typed Pattern API or prepare one Cypher-style MATCH. The first node's predicates compile into an ordinary [Query](query.md). Expansion reads forward or reverse adjacency keys directly. For row projections, every qualifying trail produces a row. This differs from a breadth-first walk, which visits an endpoint once at minimum depth.
 
 ```blood
 let stmt = vein.Pattern.prepare(r#"MATCH p = (a:Person)-[:Knows*1..3]->(b:Person) WHERE a.name = $person RETURN b.name, length(p) AS depth ORDER BY depth LIMIT 20"#)?

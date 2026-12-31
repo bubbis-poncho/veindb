@@ -359,6 +359,13 @@ if __name__ == "__main__":
             assert db.storage_stats()["descriptor_budget"] == 12
             args = dict(options=dict(kind="Note", dimensions=2, vector_field="vec"),
                         query=dict(vector=[1, 1], limit=1), policy={})
+            packed = dict(args, options=dict(args["options"], storage="Packed"))
+            exact = db.vector_search(**packed)
+            bounded = db.vector_search(**dict(packed, policy={"mode": "BoundedExact"}))
+            assert bounded["cached"] and bounded["hits"] == exact["hits"]
+            counters = bounded["work"]
+            assert (counters["strategy"], counters["bounded"], counters["source_reads"],
+                    counters["pruned"], counters["qualified"]) == ("BoundedExact", 2, 1, 1, 2)
             with status(-12):
                 db.vector_search(**args, max_examined=1)
             assert db.vector_search(**args, max_examined=2)["hits"][0]["id"] == 1
