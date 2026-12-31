@@ -97,10 +97,11 @@ priv fn batch_compact(queries: Vec<SearchQuery>, mut lanes: Vec<BatchLane>, mut 
 priv fn batch_source(mut db: Database, index: SearchIndex, id: u64, plan: BatchPlan,
     mut out: SearchBatchResult) -> Vec<f64> needs { std.sys.Fs } fails { Error, kv.Error } {
     let .Some(bytes) = db.raw.get(vertex_key(id))? else { fail Error.Corrupt }
-    // Logical payload for the original record, decoded vertex and field.
+    // Native strings can expand into JSON escapes. Reserve room for
+    // reconstruction and field extraction before decoding a source.
     // The storage layer has already supplied the original byte buffer.
-    if bytes.len() > (plan.budget.max_bytes - plan.bytes) / 3 { fail Error.TooLarge }
-    out.peak_bytes = std.num.max(out.peak_bytes, plan.bytes + 3 * bytes.len())
+    if bytes.len() > (plan.budget.max_bytes - plan.bytes) / 12 { fail Error.TooLarge }
+    out.peak_bytes = std.num.max(out.peak_bytes, plan.bytes + 12 * bytes.len())
     let .Some(vector) = adaptive_unit(index.options, id, bytes)? else { fail Error.Corrupt }
     vector
 }
