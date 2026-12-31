@@ -72,8 +72,9 @@ The primary plan reports the following `QueryStats` values.
   The general scalar scan reports `Scan`.
 
 A scalar result needs at least one buffered row and 32 bytes. While
-processing direct adjacency the executor keeps up to 65 IDs per arm,
-limited in total by `max_buffered_rows` and `max_bytes / 8`. One slot
+processing direct adjacency the executor samples up to 65 IDs per arm.
+When both samples fill, subsequent pages hold up to 256 IDs per arm.
+The combined limit is the smaller of `max_buffered_rows` and `max_bytes / 8`. One slot
 suffices by probing the second arm after each first-arm ID. Each page is
 released before constructing the result. The logical payload excludes
 allocator slack, cursor keys, one decoded vertex and a caller-owned

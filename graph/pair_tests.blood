@@ -109,7 +109,7 @@ test "pair cursors merge multiple pages, probe either tail and stop at sparse ma
             for b in [0u64,1,2,std.u64.MAX] {
                 let p = prepared.bind([.UInt(a), .UInt(b)])?
                 let scan = db.pattern_until(p, QueryBudget {}, { _ => false })?
-                for slots in [1u64,2,7,130] {
+                for slots in [1u64,2,7,130,512] {
                     let budget = QueryBudget { max_buffered_rows: slots }
                     let direct = db.pattern(p, budget)?
                     assert direct.rows == scan.rows && direct.stats.plan == .Primary
@@ -217,5 +217,37 @@ test "projected count requires owner and revision and reads only compatible clea
         db.refresh_projection(mut out)?
         let updated = db.pattern_projected(q, out, QueryBudget {})?
         assert updated.rows[0][0] == .UInt(0) && updated.stats == db.pattern(q, QueryBudget {})?.stats
+    }
+}
+
+test "full pair samples refill within the work, byte and row limits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pair-refill")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let batch = Batch { vertices: [Vertex { id: 0, kind: "P" }, Vertex { id: 1, kind: "P" }] }
+        // 160 and 192 neighbors, 16 shared, disjoint interleaved tails.
+        for i in 0..336 {
+            batch.vertices.push(Vertex { id: i + 2, kind: "H" })
+            if i < 32 || (i >= 80 && i%2 == 0) {
+                batch.edges.push(Edge { src: 0, label: "L", dst: i + 2 })
+            }
+            if (i >= 16 && i < 80) || (i >= 80 && i%2 == 1) {
+                batch.edges.push(Edge { src: 1, label: "L", dst: i + 2 })
+            }
+        }
+        db.commit(batch)?
+        let p = Pattern.prepare("MATCH (a:P)-[:L]->(m:H)<-[:L]-(b:P) WHERE a.id = 0 AND b.id = 1 RETURN COUNT(*)")?
+        for budget in [QueryBudget { max_examined: 370 }, QueryBudget { max_bytes: 1040 },
+                QueryBudget { max_buffered_rows: 132 }] {
+            let r = db.pattern(p, budget)?
+            assert r.stats.examined == 2 + 160 + 192 + 16 && r.rows[0][0] == .UInt(16)
+        }
+        let short = try {
+            let _ = db.pattern(p, QueryBudget { max_examined: 369 })?
+            false
+        } catch { Error.TooLarge => true, e => fail e }
+        assert short
     }
 }
