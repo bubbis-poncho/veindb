@@ -68,9 +68,13 @@ priv fn hub_times(mut db: vein.Database, n: u64, sparse: bool) -> HubTimes
         t.walk.push(end_walk-middle)
         t.cost.push(p.overlay_cost())
         // candidate telemetry
+        let fresh = db.project("Uses",.Out)?
+        let short = db.walk([0],"Uses",.Out,1,9)?
         if p.revision() != db.revision()? || count != walks*direct.rows.len() ||
             direct != p.walk(mut scratch,[0],1,n+10)? ||
-            db.walk([0],"Uses",.Out,1,9)? != p.walk(mut scratch,[0],1,9)? { fail Failure.WrongResult }
+            direct != fresh.walk(mut scratch,[0],1,n+10)? ||
+            short != fresh.walk(mut scratch,[0],1,9)? ||
+            short != p.walk(mut scratch,[0],1,9)? { fail Failure.WrongResult }
         t.matches.push(direct.rows.len()-1)
     }
     if p.changed_rows() != 0 || t.matches[rounds-1] != n { fail Failure.WrongResult }
