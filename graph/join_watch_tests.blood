@@ -1,0 +1,265 @@
+namespace vein
+
+priv fn join_stmt() -> Select fails { Error } {
+    let stmt = Select.prepare("SELECT Team.team, COUNT(*) AS n, SUM(Item.amount) AS total FROM Item JOIN Team ON Item.owner = Team.id WHERE Item.active = ? AND Team.active = ? GROUP BY Team.team")?
+    stmt.bind([.Bool(true), .Bool(true)])?
+}
+
+priv fn join_team(id: u64, key: str, enabled: bool = true) -> Vertex {
+    Vertex { id, kind: "Team", props: "{\"team\":$key,\"active\":$enabled}" }
+}
+
+priv fn join_item(id: u64, parent: u64, amount: str, enabled: bool = true) -> Vertex {
+    Vertex { id, kind: "Item", props: "{\"owner\":$parent,\"amount\":$amount,\"active\":$enabled}" }
+}
+
+priv fn expected_groups(mut db: Database, stmt: Select, revision: u64)
+    -> Vec<JoinGroup> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let history = db.as_of(revision)?
+    let result = history.select(stmt, QueryBudget {})?
+    let groups: Vec<JoinGroup> = []
+    for row in result.rows {
+        let .UInt(count) = row[1] else { fail Error.Corrupt }
+        let sum: Option<i64> = .None
+        if row.len() == 3 && !(row[2] is .Null) {
+            let .Int(n) = row[2] else { fail Error.Corrupt }
+            sum = .Some(n)
+        }
+        groups.push(JoinGroup { key: row[0].clone(), count, sum })
+    }
+    groups.sort_by { a, b => sql_order(a.key, b.key) }
+    groups
+}
+
+// Reconstruct the watch from its differences and independently compare with
+// a SQL query at the delivered boundary, even when newer commits exist.
+priv fn compare_join(mut db: Database, mut watch: JoinWatch, stmt: Select, commits: u64)
+    -> Vec<JoinDifference> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let rows: Map<str, JoinGroup> = Map.new()
+    for row in watch.groups() { rows.insert(sql_hash_key(row.key), row.clone()) }
+    let changes = db.poll_join(mut watch, commits)?
+    for i in 0..changes.len() {
+        let key = sql_hash_key(changes[i].key)
+        if i > 0 { assert sql_order(changes[i - 1].key, changes[i].key) is .Less }
+        assert changes[i].before != changes[i].after
+        assert rows.remove(key) == changes[i].before
+        if changes[i].after is .Some(row) { rows.insert(move key, row.clone()) }
+    }
+    let expected = expected_groups(mut db, stmt, watch.revision())?
+    assert expected == watch.groups()
+    assert rows.len() == expected.len()
+    for row in expected { assert rows.lookup(sql_hash_key(row.key)) == .Some(row.clone()) }
+    if watch.revision() == db.revision()? {
+        let fresh = db.watch_join(stmt, QueryBudget {})?
+        assert fresh.logical_bytes() == watch.logical_bytes()
+        assert fresh.groups() == expected
+    }
+    changes
+}
+
+test "join watch coalesces both sides, duplicate amounts, late parents, NULL groups and atomic deletes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("joined")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            join_team(1, "\"A\""), join_team(2, "\"A\""), join_team(3, "null", false),
+            join_item(10, 1, "7"), join_item(11, 1, "7"), join_item(12, 2, "-14"),
+            join_item(13, 9, "3"), join_item(14, 3, "8"), join_item(15, 1, "null"),
+            join_item(16, 1, "999", false),
+            Vertex { id: 17, kind: "Item", props: r#"{"owner":null,"amount":5,"active":true}"# },
+        ] })?
+        let stmt = join_stmt()?
+        let watch = db.watch_join(stmt, QueryBudget {})?
+        assert watch.groups() == [JoinGroup { key: .Text("A"), count: 4, sum: .Some(0) }]
+        let old = watch.revision()
+        db.commit(Batch { vertices: [
+            join_team(1, "\"B\""), join_team(9, "\"C\""), join_team(3, "null"),
+            join_item(10, 2, "7"), join_item(11, 1, "null"), join_item(12, 1, "null"),
+            join_item(16, 1, "1"),
+        ] })?
+        db.commit_with(Batch { vertices: [join_item(16, 1, "null"), join_team(3, "\"B\"")] },
+            [2, 13], .Restrict)?
+        db.remove(3, .Restrict)?
+        let changes = compare_join(mut db, mut watch, stmt, 1)?
+        assert watch.revision() == old + 1 && changes.len() == 4 && changes[0].key == .Null
+        let _ = compare_join(mut db, mut watch, stmt, 2)?
+        assert watch.groups() == [JoinGroup { key: .Text("B"), count: 4, sum: .None }]
+        db.commit(Batch { vertices: [join_item(1, 9, "5"), join_team(11, "true")] })?
+        let _ = compare_join(mut db, mut watch, stmt, 1)?
+        assert watch.groups() == [JoinGroup { key: .Text("C"), count: 1, sum: .Some(5) }]
+    }
+}
+
+test "count-only joined watches follow filters, branch merges, name keys and maximum IDs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("joined")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let stmt = Select.prepare("SELECT Author.name, COUNT(*) FROM Note JOIN Author ON Author.id=Note.author WHERE Note.stamp>=? GROUP BY Author.name")?.bind([.UInt(4)])?
+        let watch = db.watch_join(stmt, QueryBudget {})?
+        db.commit(Batch { vertices: [
+            Vertex { id: std.u64.MAX, kind: "Author", name: "Å" },
+            Vertex { id: 0, kind: "Note", props: r#"{"author":18446744073709551615,"stamp":5}"# },
+            Vertex { id: 1, kind: "Note", props: r#"{"author":18446744073709551615,"stamp":3}"# },
+            Vertex { id: 2, kind: "Note", props: r#"{"author":"18446744073709551615","stamp":6}"# },
+        ] })?
+        let _ = compare_join(mut db, mut watch, stmt, 1)?
+        assert watch.groups() == [JoinGroup { key: .Text("Å"), count: 1, sum: .None }]
+        db.name_snapshot("pin")?
+        db.branch("proposal", "pin")?
+        db.revise_branch("proposal", BranchDelta { deleted: [0], batch: Batch { vertices: [
+            Vertex { id: std.u64.MAX, kind: "Author", name: "B" },
+            Vertex { id: 1, kind: "Note", props: r#"{"author":18446744073709551615,"stamp":4}"# },
+        ] } }, .Restrict)?
+        assert db.poll_join(mut watch, 1)?.is_empty()
+        db.merge("proposal")?
+        assert compare_join(mut db, mut watch, stmt, 1)?.len() == 2
+        assert watch.groups() == [JoinGroup { key: .Text("B"), count: 1, sum: .None }]
+    }
+}
+
+priv fn rejected_join(mut db: Database, mut watch: JoinWatch, count: u64) -> Error
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let old = watch.groups()
+    let bytes = watch.logical_bytes()
+    let revision = watch.revision()
+    let failure = Error.Corrupt
+    let _ = db.poll_join(mut watch, count) catch {
+        Error.Conflict => { failure = .Conflict; Vec.new<JoinDifference>() }
+        Error.InvalidLimit => { failure = .InvalidLimit; Vec.new<JoinDifference>() }
+        Error.TooLarge => { failure = .TooLarge; Vec.new<JoinDifference>() }
+        Error.InvalidRecord => { failure = .InvalidRecord; Vec.new<JoinDifference>() }
+        e => fail e
+    }
+    assert watch.groups() == old && watch.logical_bytes() == bytes && watch.revision() == revision
+    failure
+}
+
+test "joined watch enforces seed and page budgets, retries coalesced edits and rejects stale owners" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("joined")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let other = Database.create(tmp.join("other")?)?
+        defer other.close_quiet()
+        let stmt = join_stmt()?
+        db.commit(Batch { vertices: [join_item(10, 1, "7"), join_team(1, "\"A\"")] })?
+        let exact = QueryBudget { max_buffered_rows: 2, max_examined: 2,
+            max_bytes: 32 + 40 + 1 + 56 + 64 + 6 + 1 }
+        let watch = db.watch_join(stmt, exact)?
+        assert watch.logical_bytes() == exact.max_bytes
+        for small in [
+            QueryBudget { max_buffered_rows: 1 }, QueryBudget { max_bytes: exact.max_bytes - 1 },
+            QueryBudget { max_examined: 1 },
+        ] {
+            let refused: Option<JoinWatch> = try db.watch_join(stmt, small)
+            assert refused.is_none()
+        }
+        assert rejected_join(mut db, mut watch, 0)? == .InvalidLimit
+        assert rejected_join(mut other, mut watch, 1)? == .Conflict
+        db.commit(Batch { vertices: [join_team(1, "\"larger\"")] })?
+        assert rejected_join(mut db, mut watch, 1)? == .TooLarge
+        db.commit(Batch { vertices: [join_team(1, "\"B\"")] })?
+        assert compare_join(mut db, mut watch, stmt, 2)?.len() == 2
+        db.commit(Batch { vertices: [join_item(11, 1, "1")] })?
+        assert rejected_join(mut db, mut watch, 1)? == .TooLarge
+        db.remove(11, .Restrict)?
+        db.commit(Batch { vertices: [join_item(10, 1, "8")] })?
+        assert rejected_join(mut db, mut watch, 3)? == .TooLarge
+        assert compare_join(mut db, mut watch, stmt, 2)?.is_empty()
+        assert compare_join(mut db, mut watch, stmt, 1)?.len() == 1
+        db.remove(1, .Restrict)?
+        let head = db.revision()?
+        db.retain_from(head)?
+        assert rejected_join(mut db, mut watch, 1)? == .Conflict
+        assert db.watch_join(stmt, exact)?.groups().is_empty()
+    }
+}
+
+test "only final joined SUMs narrow, invalid scalar amounts remain harmless while unmatched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("joined")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let stmt = join_stmt()?
+        db.commit(Batch { vertices: [
+            join_team(1, "\"A\""), join_team(2, "\"A\""),
+            join_item(10, 1, "9223372036854775807"), join_item(11, 2, "-1"), join_item(12, 1, "1"),
+            join_item(13, 3, "\"bad\""),
+        ] })?
+        let watch = db.watch_join(stmt, QueryBudget {})?
+        assert watch.groups() == expected_groups(mut db, stmt, watch.revision())?
+        assert watch.groups()[0].sum == .Some(std.i64.MAX)
+        // The subtotal for owner 1 exceeds i64. Splitting the key exposes it.
+        db.commit(Batch { vertices: [join_team(2, "\"B\"")] })?
+        assert rejected_join(mut db, mut watch, 1)? == .TooLarge
+        db.commit(Batch { vertices: [join_item(12, 1, "0")] })?
+        let _ = compare_join(mut db, mut watch, stmt, 2)?
+        db.commit(Batch { vertices: [join_team(3, "null")] })?
+        assert rejected_join(mut db, mut watch, 1)? == .InvalidRecord
+        db.commit(Batch { vertices: [join_item(13, 3, "-9223372036854775808")] })?
+        let _ = compare_join(mut db, mut watch, stmt, 2)?
+        assert watch.groups()[0].sum == .Some(std.i64.MIN)
+        db.commit(Batch { vertices: [join_item(13, 3, "null")] })?
+        let _ = compare_join(mut db, mut watch, stmt, 1)?
+        assert watch.groups()[0].sum.is_none()
+    }
+}
+
+test "join watch rejects unsupported SELECT shapes and unbound parameters" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("joined")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        for sql in [
+            "SELECT team, COUNT(*) FROM Team GROUP BY team",
+            "SELECT Item.active, COUNT(*) FROM Item JOIN Team ON Item.owner=Team.id GROUP BY Item.active",
+            "SELECT Team.team, COUNT(*) FROM Item JOIN Team ON Item.owner=Team.name GROUP BY Team.team",
+            "SELECT Team.team, COUNT(Item.amount) FROM Item JOIN Team ON Item.owner=Team.id GROUP BY Team.team",
+            "SELECT Team.team, COUNT(*), SUM(Team.id) FROM Item JOIN Team ON Item.owner=Team.id GROUP BY Team.team",
+            "SELECT Team.team, COUNT(*) FROM Item JOIN Team ON Item.owner=Team.id WHERE active=? GROUP BY Team.team",
+            "SELECT Team.team, COUNT(*) FROM Item JOIN Team ON Item.owner=Team.id GROUP BY Team.team LIMIT 1",
+            "SELECT Team.team, COUNT(*) FROM Item JOIN Team ON Item.owner=Team.id GROUP BY Team.team ORDER BY Team.team",
+        ] {
+            let stmt = Select.prepare(sql)?
+            let refused: Option<JoinWatch> = try db.watch_join(stmt, QueryBudget {})
+            assert refused.is_none()
+        }
+    }
+}
+
+test "join watch agrees with retained SELECT and fresh seeds after mixed pages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("joined")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let stmt = join_stmt()?
+        let watch = db.watch_join(stmt, QueryBudget {})?
+        let keys = ["null", "true", "3", "\"3\"", "\"多\"", "false", "\"A\""]
+        for page in 0..24 {
+            for j in 0..3 {
+                let step = page * 3 + j
+                let fk = step % 5
+                let id = (step * 7) % 17 + 10
+                let amount = if step % 4 == 0 { "null" } else { std.json.encode(step.to_i64() - 31) }
+                let changes = Batch { vertices: [
+                    join_team(fk, keys[step % keys.len()], step % 6 != 0),
+                    join_item(id, (step * 3) % 7, amount, step % 7 != 0),
+                    join_item(44, fk, "4"),
+                ] }
+                if step % 5 == 4 && db.vertex(id + 1)?.is_some() {
+                    db.commit_with(changes, [id + 1], .Restrict)?
+                } else { db.commit(changes)? }
+            }
+            if page % 3 == 0 { let _ = compare_join(mut db, mut watch, stmt, 1)? }
+            let _ = compare_join(mut db, mut watch, stmt, 3)?
+        }
+    }
+}

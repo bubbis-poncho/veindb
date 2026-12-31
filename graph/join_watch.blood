@@ -1,0 +1,222 @@
+namespace vein
+
+/// COUNT(*) includes rows whose SUM input is NULL. A missing sum means that
+/// SUM was omitted or all contributing amounts were NULL.
+@derive(std.Eq)
+pub struct JoinGroup { pub key: SqlValue, pub count: u64, pub sum: Option<i64> }
+
+@derive(std.Eq)
+pub struct JoinDifference {
+    pub key: SqlValue,
+    pub before: Option<JoinGroup>,
+    pub after: Option<JoinGroup>,
+}
+
+priv struct JoinShape {
+    left: Query,
+    right: Query,
+    foreign: str,
+    group: str,
+    amount: str,
+}
+
+priv fn join_shape(stmt: Select) -> JoinShape fails { Error } {
+    if stmt.kind.is_empty() || stmt.join.is_none() || stmt.membership.is_some() ||
+        !stmt.order_by.is_empty() || stmt.descending || stmt.limit != std.u64.MAX ||
+        stmt.group_by.is_empty() || (stmt.terms.len() != 2 && stmt.terms.len() != 3) ||
+        stmt.terms[0].op != .Field || stmt.terms[1].op != .Count || stmt.terms[1].field != "*" ||
+        (stmt.terms.len() == 3 && stmt.terms[2].op != .Sum) { fail Error.InvalidRecord }
+    for p in stmt.predicates { if p.value is .Param { fail Error.InvalidRecord } }
+    let plan = plan_relations(stmt)?
+    let width = plan.sources.left.columns.len()
+    // Both sources start with the vertex ID. The parser permits either
+    // direction for the ON equality, so check the resolved slots.
+    if plan.right_key != 0 || plan.group == NO_COLUMN || plan.group < width ||
+        plan.ops[0].field != plan.group { fail Error.InvalidRecord }
+    let amount = ""
+    if plan.ops.len() == 3 {
+        if plan.ops[2].field >= width { fail Error.InvalidRecord }
+        amount = plan.sources.left.columns[plan.ops[2].field].clone()
+        if amount.is_empty() { fail Error.InvalidRecord }
+    }
+    let foreign = plan.sources.left.columns[plan.left_key].clone()
+    let group = plan.sources.right.columns[plan.group - width].clone()
+    if foreign.is_empty() || group.is_empty() { fail Error.InvalidRecord }
+    JoinShape { left: move plan.sources.left, right: move plan.sources.right, foreign, group, amount }
+}
+
+@derive(Copy)
+priv struct JoinLine {
+    parent: u64,
+    amount: i64 = 0,
+    present: bool = false,
+    invalid: bool = false,
+}
+
+// A key can be temporarily unmatched, or have a subtotal outside i64 even
+// when the final group fits. Delay signed type and range checks until joined.
+@derive(Copy)
+priv struct JoinMeasure {
+    count: u64 = 0,
+    present: u64 = 0,
+    invalid: u64 = 0,
+    sum: WideSum = WideSum {},
+}
+
+priv struct JoinCell { group: JoinGroup, present: u64 }
+
+priv struct JoinState {
+    lines: Map<u64, JoinLine> = Map.new(),
+    parents: Map<u64, SqlValue> = Map.new(),
+    buckets: Map<u64, JoinMeasure> = Map.new(),
+    totals: Map<str, JoinCell> = Map.new(),
+    bytes: u64 = 0,
+}
+
+/// Main-head grouped FK-to-ID inner join bound to one open database.
+pub struct JoinWatch {
+    priv owner: u64,
+    priv revision: u64,
+    priv shape: JoinShape,
+    priv budget: QueryBudget,
+    priv data: JoinState = JoinState {},
+}
+
+pub fn JoinWatch.revision(w: JoinWatch) -> u64 { w.revision }
+pub fn JoinWatch.logical_bytes(w: JoinWatch) -> u64 { w.data.bytes }
+
+pub fn JoinWatch.groups(w: JoinWatch) -> Vec<JoinGroup> {
+    let rows: Vec<JoinGroup> = []
+    w.data.totals.for_each { _, value => rows.push(value.group.clone()) }
+    rows.sort_by { a, b => sql_order(a.key, b.key) }
+    rows
+}
+
+priv fn charge_join(mut used: u64, extra: u64, limit: u64) fails { Error } {
+    if extra > limit - used { fail Error.TooLarge }
+    used += extra
+}
+
+priv fn join_row_count(data: JoinState) -> u64 { data.lines.len() + data.parents.len() }
+
+priv fn join_foreign(cell: SqlValue) -> Option<u64> {
+    if cell is .UInt(n) { return .Some(n) }
+    if cell is .Int(n) { if n >= 0 { return .Some(n.to_u64()) } }
+    .None
+}
+
+priv fn join_matches(v: Vertex, source: Query) -> bool fails { Error } {
+    for p in source.predicates {
+        if !satisfies(sql_field(v, p.field)?, p) { return false }
+    }
+    true
+}
+
+priv fn join_input(mut data: JoinState, shape: JoinShape, budget: QueryBudget, v: Vertex) fails { Error } {
+    if v.kind == shape.left.kind {
+        if !join_matches(v, shape.left)? { return }
+        let fk = join_foreign(sql_field(v, shape.foreign)?)
+        let amount = if shape.amount.is_empty() { SqlValue.Null } else { sql_field(v, shape.amount)? }
+        let .Some(parent) = fk else { return }
+        let line = JoinLine { parent }
+        if !(amount is .Null) {
+            match try signed_value(amount) {
+                .Ok(n) => { line.amount = n; line.present = true }
+                .Err(_) => { line.invalid = true }
+            }
+        }
+        if join_row_count(data) == budget.max_buffered_rows { fail Error.TooLarge }
+        charge_join(mut data.bytes, 32, budget.max_bytes)?
+        data.lines.insert(v.id, line)
+    } else if v.kind == shape.right.kind {
+        if !join_matches(v, shape.right)? { return }
+        let key = sql_field(v, shape.group)?
+        if join_row_count(data) == budget.max_buffered_rows { fail Error.TooLarge }
+        charge_join(mut data.bytes, 40 + text_bytes(key), budget.max_bytes)?
+        data.parents.insert(v.id, move key)
+    }
+}
+
+priv fn join_adjust(a: JoinMeasure, b: JoinMeasure, add: bool) -> JoinMeasure {
+    let sum = wide_adjust(a.sum, b.sum, add)
+    if add {
+        return JoinMeasure { count: a.count + b.count, present: a.present + b.present,
+            invalid: a.invalid + b.invalid, sum }
+    }
+    JoinMeasure { count: a.count - b.count, present: a.present - b.present,
+        invalid: a.invalid - b.invalid, sum }
+}
+
+priv fn join_line_total(line: JoinLine) -> JoinMeasure {
+    JoinMeasure { count: 1, present: if line.present { 1 } else { 0 },
+        invalid: if line.invalid { 1 } else { 0 }, sum: wide_i64(line.amount) }
+}
+
+priv struct JoinPending { key: SqlValue, total: JoinMeasure }
+
+priv fn join_group_delta(mut pending: Map<str, JoinPending>, prior: Map<str, JoinCell>,
+    key: SqlValue, amount: JoinMeasure, add: bool) {
+    if amount.count == 0 { return }
+    let hash = sql_hash_key(key)
+    let total = JoinMeasure {}
+    if pending.get_view(hash) is .Some(item) { total = item.total }
+    else if prior.get_view(hash) is .Some(cell) {
+        total.count = cell.group.count
+        total.present = cell.present
+        total.sum = wide_i64(cell.group.sum ?? 0)
+    }
+    pending.insert(move hash, JoinPending { key: key.clone(), total: join_adjust(total, amount, add) })
+}
+
+priv fn join_cell_size(hash: str, key: SqlValue) -> u64 { 64 + hash.len() + text_bytes(key) }
+
+priv fn finish_join_groups(mut data: JoinState, pending: Map<str, JoinPending>, budget: QueryBudget)
+    fails { Error } {
+    for hash in pending.keys_view() {
+        let .Some(item) = pending.get_view(hash) else { fail Error.Corrupt }
+        let total = item.total
+        if total.invalid != 0 { fail Error.InvalidRecord }
+        if total.count > 0 { charge_join(mut data.bytes, join_cell_size(hash, item.key), budget.max_bytes)? }
+        let sum: Option<i64> = if total.present == 0 { .None } else { .Some(wide_narrow(total.sum)?) }
+        let group = JoinGroup { key: item.key.clone(), count: total.count, sum }
+        data.totals.insert(hash.clone(), JoinCell { group, present: total.present })
+    }
+}
+
+/// Seed both sides under one exclusive borrow, including unmatched foreign
+/// keys. The right side maps each vertex ID to at most one group.
+pub fn Database.watch_join(mut db: Database, stmt: Select, budget: QueryBudget) -> JoinWatch
+    needs { std.sys.Fs } fails { Error, kv.Error } {
+    let shape = join_shape(stmt)?
+    let data = JoinState {}
+    let left = budget.max_examined
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(b"V", { k, bytes =>
+        if left == 0 { fault = .Some(.TooLarge) }
+        else if k.len() != 9 { fault = .Some(.Corrupt) }
+        else {
+            left -= 1
+            let result = try {
+                let v = decode_vertex(bytes, std.bytes.load_u64_be(k, 1))?
+                join_input(mut data, shape, budget, v)?
+            }
+            if result is .Err(e) { fault = .Some(e) }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    for id in data.lines.keys_view() {
+        let .Some(line) = data.lines.lookup(id) else { fail Error.Corrupt }
+        let bucket = data.buckets.lookup(line.parent) ?? JoinMeasure {}
+        if bucket.count == 0 { charge_join(mut data.bytes, 56, budget.max_bytes)? }
+        data.buckets.insert(line.parent, join_adjust(bucket, join_line_total(line), true))
+    }
+    let pending: Map<str, JoinPending> = Map.new()
+    for fk in data.buckets.keys_view() {
+        let .Some(key) = data.parents.get_view(fk) else { continue }
+        let .Some(bucket) = data.buckets.lookup(fk) else { fail Error.Corrupt }
+        join_group_delta(mut pending, data.totals, key, bucket, true)
+    }
+    finish_join_groups(mut data, pending, budget)?
+    JoinWatch { owner: db.instance, revision: db.revision()?, shape, budget, data }
+}

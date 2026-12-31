@@ -1,0 +1,129 @@
+namespace vein
+
+// A page holds only edited IDs, affected foreign keys and affected groups.
+// Zero counts are tombstones until publication. Original state stays readable
+// for exact old/new comparisons and rollback on any error.
+priv struct JoinPage {
+    remaining: u64,
+    changed: Set<u64> = Set.new(),
+    next: JoinState = JoinState {},
+}
+
+priv fn JoinPage.first(mut page: JoinPage, id: u64) -> bool fails { Error } {
+    if page.remaining == 0 { fail Error.TooLarge }
+    page.remaining -= 1
+    page.changed.insert(id)
+}
+
+priv fn JoinPage.stage(mut page: JoinPage, w: JoinWatch, event: Change) fails { Error } {
+    for id in event.deleted_ids() { let _ = page.first(id)? }
+    for v in event.batch.vertices {
+        if page.first(v.id)? { join_input(mut page.next, w.shape, w.budget, v)? }
+    }
+}
+
+priv fn join_touch(mut next: JoinState, base: JoinState, fk: u64) {
+    if !next.buckets.contains(fk) {
+        next.buckets.insert(fk, base.buckets.lookup(fk) ?? JoinMeasure {})
+    }
+}
+
+priv fn join_edit_line(mut next: JoinState, base: JoinState, line: JoinLine, add: bool) {
+    let fk = line.parent
+    let bucket = next.buckets.lookup(fk) ?? (base.buckets.lookup(fk) ?? JoinMeasure {})
+    next.buckets.insert(fk, join_adjust(bucket, join_line_total(line), add))
+}
+
+priv fn join_repair(mut page: JoinPage, w: JoinWatch) fails { Error } {
+    let bytes = w.data.bytes
+    let rows = join_row_count(w.data)
+    for id in page.changed.items_view() {
+        if w.data.lines.lookup(id) is .Some(line) {
+            rows -= 1
+            bytes -= 32
+            join_edit_line(mut page.next, w.data, line, false)
+        }
+        if w.data.parents.get_view(id) is .Some(key) {
+            rows -= 1
+            bytes -= 40 + text_bytes(key)
+            join_touch(mut page.next, w.data, id)
+        }
+    }
+    if rows > w.budget.max_buffered_rows - join_row_count(page.next) { fail Error.TooLarge }
+    for id in page.next.lines.keys_view() {
+        let .Some(line) = page.next.lines.lookup(id) else { fail Error.Corrupt }
+        join_edit_line(mut page.next, w.data, line, true)
+    }
+    for id in page.next.parents.keys_view() { join_touch(mut page.next, w.data, id) }
+
+    // Replace each changed key's *entire* old contribution by its final
+    // contribution. This includes the cross term when both sides change.
+    let pending: Map<str, JoinPending> = Map.new()
+    for fk in page.next.buckets.keys_view() {
+        if w.data.buckets.lookup(fk) is .Some(old) {
+            bytes -= 56
+            if w.data.parents.get_view(fk) is .Some(key) {
+                join_group_delta(mut pending, w.data.totals, key, old, false)
+            }
+        }
+    }
+    for fk in page.next.buckets.keys_view() {
+        let .Some(now) = page.next.buckets.lookup(fk) else { fail Error.Corrupt }
+        if now.count == 0 { continue }
+        charge_join(mut page.next.bytes, 56, w.budget.max_bytes)?
+        let parent = if page.changed.contains(fk) { page.next.parents.get_view(fk) }
+            else { w.data.parents.get_view(fk) }
+        if parent is .Some(key) { join_group_delta(mut pending, w.data.totals, key, now, true) }
+    }
+    for hash in pending.keys_view() {
+        if w.data.totals.get_view(hash) is .Some(old) { bytes -= join_cell_size(hash, old.group.key) }
+    }
+    charge_join(mut page.next.bytes, bytes, w.budget.max_bytes)?
+    finish_join_groups(mut page.next, pending, w.budget)?
+}
+
+priv fn publish_join(mut w: JoinWatch, page: JoinPage, end: u64) -> Vec<JoinDifference> {
+    let out: Vec<JoinDifference> = []
+    for id in page.changed.items_view() {
+        let _ = w.data.lines.remove(id)
+        let _ = w.data.parents.remove(id)
+    }
+    page.next.lines.for_each { id, line => w.data.lines.insert(id, line) }
+    page.next.parents.for_each { id, key => w.data.parents.insert(id, key.clone()) }
+    page.next.buckets.for_each { fk, total =>
+        if total.count == 0 { let _ = w.data.buckets.remove(fk) }
+        else { w.data.buckets.insert(fk, total) }
+    }
+    page.next.totals.for_each { hash, cell =>
+        let before: Option<JoinGroup> = if w.data.totals.remove(hash) is .Some(old) {
+            .Some(move old.group)
+        } else { .None }
+        let after: Option<JoinGroup> = .None
+        if cell.group.count != 0 {
+            after = .Some(cell.group.clone())
+            w.data.totals.insert(hash.clone(), cell.clone())
+        }
+        if before != after { out.push(JoinDifference { key: cell.group.key.clone(), before, after }) }
+    }
+    w.data.bytes = page.next.bytes
+    w.revision = end
+    out.sort_by { a, b => sql_order(a.key, b.key) }
+    out
+}
+
+/// Consume at most count complete committed revisions. Only the final
+/// version of each ID contributes at the delivered page boundary.
+pub fn Database.poll_join(mut db: Database, mut w: JoinWatch, count: u64)
+    -> Vec<JoinDifference> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let end = watch_end(mut db, w.owner, w.revision, count)?
+    let page = JoinPage { remaining: w.budget.max_examined }
+    let pos = end
+    while pos > w.revision {
+        pos -= 1
+        let events = db.changes(pos, 1)?
+        if events.len() != 1 { fail Error.Corrupt }
+        page.stage(w, events[0])?
+    }
+    join_repair(mut page, w)?
+    publish_join(mut w, page, end)
+}
