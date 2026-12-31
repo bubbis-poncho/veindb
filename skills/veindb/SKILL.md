@@ -7,7 +7,9 @@ description: Build apps, queries, and embedded storage with VeinDB — a compact
 
 In-process embedded multi-model database written in [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). One application owns each store directory. The core uses filesystem access only (`caps: [.Fs]`).
 
-> **VeinDB 0.3.0 alpha.** Use a trusted local filesystem and keep source data rebuildable. Blood 0.0.25 stores can contain incompatible SST v3 files. Preserve those directories and rebuild from source in fresh directories.
+> **VeinDB 0.4.0 alpha.** Use a trusted local filesystem and keep source data rebuildable. Blood 0.0.25 stores can contain incompatible SST v3 files. Preserve those directories and rebuild from source in fresh directories.
+
+For all-word, phrase or weighted text search, see the [lexical guide](../../docs/LEXICAL.md). Keep a `vein_text.Cache` across requests on committed main. Use `db.search_postings` for direct lookups on a declared word index. [Client operation 41](../../bindings/WORKFLOWS.md#lexical-search) requires an idle v2 writer.
 
 ## Quick Setup
 

@@ -16,7 +16,7 @@ Copy the resulting wheel to the application machine. With Python 3.9+
 and pip in a fresh virtual environment, install it offline.
 
 ```sh
-python3 -m pip install --no-index ./veindb-0.3.0-py3-none-linux_x86_64.whl
+python3 -m pip install --no-index ./veindb-0.4.0-py3-none-linux_x86_64.whl
 ```
 
 ```python
