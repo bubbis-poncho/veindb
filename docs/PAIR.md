@@ -23,7 +23,8 @@ traversing a relationship out and back contributes zero. Going around a
 two-edge cycle is valid. Following a single self-loop twice is forbidden.
 
 Additional predicates, including filters on the middle vertex or either edge,
-use the general count scan. Row queries keep the ordinary trail matcher.
+use the general count scan. See [listing shared neighbors](#listing-shared-neighbors)
+for middle-ID rows.
 `Database.pattern_until` always uses the scan for a count so callbacks retain
 per-input cancellation and progress. For counts that track changes as they
 commit, see [watch_trails](TRAIL_COUNTS.md#following-commits).

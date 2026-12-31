@@ -199,7 +199,7 @@ pub fn Database.pattern_adaptive_until(mut db: Database, p: Pattern, budget: Que
     cancel: (QueryStats) -> bool) -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     let plan = match_plan(p)?
     let reason: PlanFallback = .Shape
-    if !p.order_by.is_empty() || p.descending || p.limit != std.u64.MAX { reason = .Ordering }
+    if plan.order != NO_COLUMN || p.descending || p.limit != std.u64.MAX { reason = .Ordering }
     else if bridge_shape(plan) is .Some(pair) {
         if budget.max_buffered_rows > 0 && budget.max_bytes >= 32 {
             return bridge_rows(mut db,p,plan,pair,budget,cancel)?

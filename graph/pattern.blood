@@ -340,7 +340,7 @@ pub fn Database.pattern(mut db: Database, p: Pattern, budget: QueryBudget) -> Qu
         return pair_result(p, stats)
     }
     let reason: PlanFallback = .Shape
-    if !p.order_by.is_empty() || p.descending || p.limit != std.u64.MAX { reason = .Ordering }
+    if plan.order != NO_COLUMN || p.descending || p.limit != std.u64.MAX { reason = .Ordering }
     else if middle_shape(plan, 2) is .Some(pair) {
         let n = std.num.min(budget.max_buffered_rows, budget.max_bytes/16)
         // The general executor buffers every first-hop child before
