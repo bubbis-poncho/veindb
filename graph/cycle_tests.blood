@@ -1,0 +1,100 @@
+namespace vein
+
+priv fn cycle_query(plan: CyclePlan) -> CycleQuery {
+    CycleQuery { ab: "R", cb: "S", cd: "T", ad: "U", plan }
+}
+
+priv fn cycle_seed(mut db: Database) needs { std.sys.Fs } fails { Error, kv.Error } {
+    let source = Batch {}
+    for id in [0u64, 1, 2, 3, 4, 5, 6, 7, std.u64.MAX] {
+        source.vertices.push(Vertex { id, kind: "Node" })
+    }
+    for id in [0u64, std.u64.MAX, 2, 3] {
+        for b in [4u64, 5] {
+            source.edges.push(Edge { src: id, dst: b, label: if id == 2 || id == 3 { "S" } else { "R" } })
+        }
+        source.edges.push(Edge { src: id, dst: 6, label: if id == 2 || id == 3 { "T" } else { "U" } })
+    }
+    source.edges.push(Edge { src: 1, dst: 4, label: "R" })
+    source.edges.push(Edge { src: 1, dst: 7, label: "U" })
+    db.commit(source)?
+}
+
+test "projected cycles have set semantics, full-width IDs, ordering and repeatable work limits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cycle")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        cycle_seed(mut db)?
+        let plans: Vec<CyclePlan> = [.Expand, .Intersect, .ProbeB, .ProbeD, .Group, .Auto]
+        for plan in plans {
+            let q = cycle_query(plan)
+            let ids: Vec<u64> = []
+            let r = db.cycle_each(q, CycleBudget {}, { _ => false }, { a, c =>
+                ids.push(a)
+                ids.push(c)
+                true
+            })?
+            assert ids == [0,2,0,3,std.u64.MAX,2,std.u64.MAX,3]
+            assert r.returned == 4 && r.distinct_pairs == 4 && r.inputs == 14 && !r.stopped
+            assert r.peak_bytes >= r.hash_bytes && r.dedup_bytes >= 64 && r.sort_bytes == 64
+            assert r.input_bytes > 0 && r.examined >= r.inputs + r.candidates + r.probes
+            if plan == .Auto {
+                assert r.plan == .ProbeD && r.score_b == 10 && r.score_d == 4 && r.score_group == 9
+            } else { assert r.plan == plan }
+            let exact = CycleBudget { max_bytes: r.peak_bytes, max_examined: r.examined }
+            let same = db.cycle_each(q, exact, { _ => false }, { _, _ => true })?
+            assert same.returned == r.returned
+            for b in [CycleBudget { max_bytes: r.peak_bytes - 1 }, CycleBudget { max_examined: r.examined - 1 }] {
+                let refused = try {
+                    let _ = db.cycle_each(q, b, { _ => false }, { _, _ => true })?
+                    false
+                } catch { Error.TooLarge => true, e => fail e }
+                assert refused
+            }
+        }
+    }
+}
+
+test "disk cycles stream more results than fit in RAM and clean up exclusive scratch paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cycle-spill")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        cycle_seed(mut db)?
+        let q = cycle_query(.Auto)
+        let budget = CycleBudget { max_bytes: 48, max_spill_bytes: 72 }
+        let ids: Vec<u64> = []
+        let path = tmp.join("scratch")?
+        let r = db.cycle_spill_each(path, q, budget, { _ => false }, { a, c =>
+            ids.push(a)
+            ids.push(c)
+            true
+        })?
+        assert ids == [0,2,0,3,std.u64.MAX,2,std.u64.MAX,3]
+        assert r.plan == .Expand && r.peak_bytes == 48 && r.spill_bytes == 72 && r.duplicates == 4
+        assert !std.sys.Fs.exists(path)?
+        let short = try {
+            let _ = db.cycle_spill_each(path, q, CycleBudget { max_spill_bytes: 71 },
+                { _ => false }, { _, _ => true })?
+            false
+        } catch { Error.TooLarge => true, e => fail e }
+        assert short && !std.sys.Fs.exists(path)?
+        let cancelled = try {
+            let _ = db.cycle_spill_each(path, q, budget, { s => s.matched > 1 }, { _, _ => true })?
+            false
+        } catch { QueryCancelled { .. } => true, e => fail e }
+        assert cancelled && !std.sys.Fs.exists(path)?
+        let early = db.cycle_spill_each(path, q, budget, { _ => false }, { _, _ => false })?
+        assert early.stopped && early.returned == 1 && early.distinct_pairs == 4
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Fs.create_dir(path)?
+        let exists = try {
+            let _ = db.cycle_spill_each(path, q, budget, { _ => false }, { _, _ => true })?
+            false
+        } catch { Error.AlreadyExists => true, e => fail e }
+        assert exists && std.sys.Fs.exists(path)?
+    }
+}
