@@ -1,0 +1,129 @@
+namespace vein
+
+@derive(Copy)
+priv struct BatchPending { node: u64, query: u64, upper: f64, certain: bool }
+
+// Every floor is from a distinct, definitely qualifying ID. The kth
+// largest floor lower-bounds the final kth score, even before decoding.
+// Equality is never sufficient for exclusion because a lower ID can win.
+priv fn batch_loses(lane: BatchLane, k: u64, upper: f64) -> bool {
+    (lane.hits.len() == k && upper < lane.hits[k-1].score) ||
+    (lane.floors.len() == k && upper < lane.floors[k-1])
+}
+
+priv fn batch_floor(mut floors: Vec<f64>, k: u64, lower: f64) {
+    if floors.len() == k && lower <= floors[k-1] { return }
+    if floors.len() < k { floors.push(lower) }
+    let i = floors.len() - 1
+    while i > 0 && floors[i-1] < lower {
+        floors[i] = floors[i-1]
+        i -= 1
+    }
+    floors[i] = lower
+}
+
+priv fn batch_exclude(mut lane: BatchLane, k: u64, upper: f64) -> bool {
+    if !batch_loses(lane, k, upper) { return false }
+    lane.work.qualified += 1
+    lane.work.pruned += 1
+    true
+}
+
+// Same binary64 enclosure as skip_bounded. Any interval straddling
+// the membership threshold requires an original score for the count.
+priv fn batch_interval(node: VectorNode, n: u64, j: u64, q: SearchQuery, mut lane: BatchLane,
+    mut pending: Vec<BatchPending>, score: f64) {
+    let radius = node.residual * lane.norm.upper + 4.0 * lane.norm.guard
+    if !radius.is_finite() || radius >= 2.0 || !score.is_finite() {
+        pending.push(BatchPending { node: n, query: j, upper: 1.0, certain: false })
+        return
+    }
+    lane.work.cosines += 1
+    lane.work.bounded += 1
+    let upper = std.num.min(1.0, score + radius)
+    if upper < q.min_cosine || (q.strict_cosine && upper == q.min_cosine) {
+        lane.work.pruned += 1
+        return
+    }
+    let lower = std.num.max(-1.0, score - radius)
+    let certain = lower > q.min_cosine || (!q.strict_cosine && lower == q.min_cosine)
+    if certain {
+        batch_floor(mut lane.floors, q.limit, lower)
+        if batch_exclude(mut lane, q.limit, upper) { return }
+    } else {
+        lane.ambiguous += 1
+    }
+    pending.push(BatchPending { node: n, query: j, upper, certain })
+}
+
+priv fn batch_screen(node: VectorNode, n: u64, queries: Vec<SearchQuery>, group: BatchRange,
+    plan: BatchPlan, mut lanes: Vec<BatchLane>, mut pending: Vec<BatchPending>) {
+    if !plan.bounded || node.packed.len() != lanes[group.first].unit.len() || !node.full.is_empty() ||
+       !node.residual.is_finite() || node.residual <= 0.0 || !node.gain.is_finite() || node.gain <= 0.0 {
+        for j in group.first..group.end {
+            pending.push(BatchPending { node: n, query: j, upper: 1.0, certain: false })
+        }
+        return
+    }
+    let j = group.first
+    while j + 4 <= group.end {
+        let v = batch_four(node, lanes[j].unit, lanes[j+1].unit, lanes[j+2].unit, lanes[j+3].unit, true)
+        batch_interval(node, n, j, queries[j], mut lanes[j], mut pending, v.a)
+        batch_interval(node, n, j+1, queries[j+1], mut lanes[j+1], mut pending, v.b)
+        batch_interval(node, n, j+2, queries[j+2], mut lanes[j+2], mut pending, v.c)
+        batch_interval(node, n, j+3, queries[j+3], mut lanes[j+3], mut pending, v.d)
+        j += 4
+    }
+    while j < group.end {
+        let score = cosine(node, lanes[j].unit)
+        batch_interval(node, n, j, queries[j], mut lanes[j], mut pending, score)
+        j += 1
+    }
+}
+
+// Stable compaction keeps a vector's survivors adjacent for a single get.
+// Count each proven qualifier exactly once when its pending pair leaves.
+priv fn batch_compact(queries: Vec<SearchQuery>, mut lanes: Vec<BatchLane>, mut pending: Vec<BatchPending>) {
+    let kept: u64 = 0
+    for i in 0..pending.len() {
+        let w = pending[i]
+        if w.certain && batch_exclude(mut lanes[w.query], queries[w.query].limit, w.upper) { continue }
+        pending[kept] = w
+        kept += 1
+    }
+    pending.truncate(kept)
+}
+
+priv fn batch_source(mut db: Database, index: SearchIndex, id: u64, plan: BatchPlan,
+    mut out: SearchBatchResult) -> Vec<f64> needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .Some(bytes) = db.raw.get(vertex_key(id))? else { fail Error.Corrupt }
+    // Logical payload for the original record, decoded vertex and field.
+    // The storage layer has already supplied the original byte buffer.
+    if bytes.len() > (plan.budget.max_bytes - plan.bytes) / 3 { fail Error.TooLarge }
+    out.peak_bytes = std.num.max(out.peak_bytes, plan.bytes + 3 * bytes.len())
+    let .Some(vector) = adaptive_unit(index.options, id, bytes)? else { fail Error.Corrupt }
+    vector
+}
+
+priv fn batch_verify(mut db: Database, index: SearchIndex, queries: Vec<SearchQuery>, plan: BatchPlan,
+    mut lanes: Vec<BatchLane>, mut pending: Vec<BatchPending>, mut out: SearchBatchResult,
+    cancel: (QueryStats) -> bool) needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
+    let last = std.u64.MAX
+    let vector: Vec<f64> = []
+    for w in pending {
+        let j = w.query
+        if w.certain && batch_exclude(mut lanes[j], queries[j].limit, w.upper) { continue }
+        let id = index.docs[index.graph.nodes[w.node].slot].id
+        if last != w.node {
+            batch_tick(mut out, plan, 1, cancel)?
+            vector = []
+            vector = batch_source(mut db, index, id, plan, mut out)?
+            last = w.node
+            out.source_reads += 1
+        }
+        let score = exact_cosine(vector, lanes[j].unit)
+        lanes[j].work.source_reads += 1
+        batch_hit(mut lanes[j], queries[j], id, score)
+    }
+    pending.clear()
+}
