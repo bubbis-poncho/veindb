@@ -5,7 +5,7 @@ namespace vein
 @derive(Copy)
 priv struct TrailRoles { left: bool = false, hub: bool = false, right: bool = false }
 
-priv fn TrailRoles.any(r: TrailRoles) -> bool { r.left || r.hub || r.right }
+priv fn has_trail_roles(r: TrailRoles) -> bool { r.left || r.hub || r.right }
 
 priv fn trail_roles(plan: MatchPlan, v: Vertex) -> TrailRoles fails { Error } {
     let r = TrailRoles {
@@ -61,7 +61,7 @@ priv fn trail_link(plan: MatchPlan, e: Edge, present: bool) -> TrailLink fails {
 @derive(Copy)
 priv struct TrailBucket { left: u64 = 0, right: u64 = 0, shared: u64 = 0 }
 
-priv fn TrailBucket.any(b: TrailBucket) -> bool { b.left != 0 || b.right != 0 }
+priv fn occupied_trail_bucket(b: TrailBucket) -> bool { b.left != 0 || b.right != 0 }
 
 priv fn trail_product(b: TrailBucket) -> u64 fails { Error } {
     if b.left == 0 { return 0 }
@@ -146,7 +146,7 @@ priv fn seed_trails(db: Database, plan: MatchPlan, budget: QueryBudget, mut stat
                     if key.len() != 9 { fail Error.Corrupt }
                     let v = decode_vertex(data, std.bytes.load_u64_be(key, 1))?
                     let r = trail_roles(plan, v)?
-                    if r.any() {
+                    if has_trail_roles(r) {
                         state.usage.charge(16, budget)?
                         state.roles.insert(v.id, r)
                     }
