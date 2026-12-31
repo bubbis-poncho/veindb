@@ -1,0 +1,273 @@
+namespace vein
+
+priv fn batch_compare(oracle: SearchIndex, queries: Vec<SearchQuery>, result: SearchBatchResult,
+    packed: bool) fails { Error } {
+    if queries.len() != result.hits.len() || queries.len() != result.work.len() ||
+       queries.len() != result.ambiguous.len() { fail Error.Corrupt }
+    let logical: u64 = 0
+    for j in 0..queries.len() {
+        let w = SearchWork {}
+        let hits = oracle.search_analyze(queries[j], mut w)?
+        let actual = result.hits[j]
+        let work = result.work[j]
+        if w.qualified != work.qualified || hits.len() != actual.len() ||
+           work.visited != 0 || work.audited { fail Error.Corrupt }
+        if packed {
+            if work.pruned + work.source_reads != w.cosines ||
+               work.bounded + work.source_reads != work.cosines ||
+               result.ambiguous[j] > work.source_reads { fail Error.Corrupt }
+            logical += work.source_reads
+        } else if work.cosines != w.cosines || work.source_reads != 0 ||
+            work.bounded != 0 || work.pruned != 0 || result.ambiguous[j] != 0 { fail Error.Corrupt }
+        for i in 0..hits.len() {
+            if actual[i].id != hits[i].id || actual[i].score.to_bits() != hits[i].score.to_bits() ||
+               actual[i].cosine.to_bits() != hits[i].cosine.to_bits() ||
+               actual[i].lexical != hits[i].lexical { fail Error.Corrupt }
+        }
+    }
+    if result.source_reads > logical { fail Error.Corrupt }
+}
+
+test "batch scan preserves score bits and thresholds in four lanes and every scalar remainder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-batch-lanes")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let input = Batch {}
+        for id in 0..42 {
+            let vec = std.json.encode(fixture_vector(id))
+            input.vertices.push(Vertex { id, kind: "Sample", props: "{\"v\":$vec}" })
+        }
+        input.vertices.push(Vertex { id: 42, kind: "Sample", props: r#"{"v":[1e300,1e-300,1,0,0,0,0,0]}"# })
+        input.vertices.push(Vertex { id: 43, kind: "Sample", props: r#"{"v":[1e-300,-1e-300,0,0,0,0,0,0]}"# })
+        db.commit(input)?
+        let opts = SearchOptions { kind: "Sample", vector_field: "v", dimensions: 8 }
+        let oracle = db.search_index(opts)?
+        let queries: Vec<SearchQuery> = []
+        for j in 0..32 {
+            let q = SearchQuery { vector: fixture_vector(j+120), limit: 1 + j%7 }
+            let kth = oracle.search(q)?[q.limit-1].score
+            let bits = kth.to_bits()
+            if j%4 == 0 { q.min_cosine = kth }
+            if j%4 == 1 { q.min_cosine = std.f64.from_bits(bits + 1) }
+            if j%4 == 2 && bits > 0 { q.min_cosine = std.f64.from_bits(bits - 1) }
+            q.strict_cosine = j%3 == 0
+            queries.push(move q)
+        }
+        for storage in [VectorStorage.Flat, .Packed, .Hnsw, .HnswPacked] {
+            opts.storage = storage
+            let index = db.search_index(opts)?
+            let packed = storage == .Packed || storage == .HnswPacked
+            for width in [1u64, 2, 3, 4, 5, 7, 8, 15, 16, 31, 32] {
+                let qs = queries.slice(0, width)
+                let result = db.search_batch(index, qs, SearchBatchOptions {})?
+                batch_compare(oracle, qs, result, packed)?
+                assert result.groups == 1 && result.examined == 44 * width + result.source_reads
+                assert result.source_reads <= 44 && result.peak_pending <= 511 + width
+            }
+        }
+    }
+}
+
+test "adjacent identical filters coalesce while permutations, subsets, misses and empty filters stay independent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-batch-filter")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(search_fixture())?
+        let oracle = db.search_index(search_config(.Flat))?
+        let q = SearchQuery { vector: [1.0,0.0], limit: 1, ids: .Some([4,1,3,2,2,5,999]) }
+        let qs = [q.clone(),q.clone(),q.clone(),q.clone(),q.clone(),q.clone(),q.clone(),q.clone(),q.clone()]
+        qs[0].min_cosine = 0.0
+        qs[1].min_cosine = 0.0
+        qs[1].strict_cosine = true
+        qs[2].vector = [0.0,1.0]
+        qs[4].ids = .Some([1,2,3,4,5,999])
+        qs[5].ids = .Some([2,4])
+        qs[6].ids = .Some([3])
+        qs[7].ids = .Some([])
+        qs[8].ids = .None
+        for storage in [VectorStorage.Flat, .Packed] {
+            let index = db.search_index(search_config(storage))?
+            let result = db.search_batch(index, qs, SearchBatchOptions {})?
+            batch_compare(oracle, qs, result, storage == .Packed)?
+            assert result.groups == 6 && result.examined == 41 + result.source_reads
+            assert result.work[0].id_probes == 6 && result.work[0].qualified == 3
+            assert result.work[1].qualified == 2 && result.work[2].qualified == 4
+            assert result.hits[7].is_empty() && result.work[7].cosines == 0
+            if storage == .Packed {
+                assert result.ambiguous[0] == 1 && result.ambiguous[1] == 1
+                assert result.work[0].source_reads == 2 && result.work[1].source_reads == 2
+            }
+        }
+    }
+}
+
+test "packed batches never split a row, preserve kth ties and adjust pending capacity under pressure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-batch-ties")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        let b = Batch {}
+        let ids: Vec<u64> = []
+        for id in 0..128 {
+            ids.push(127-id)
+            b.vertices.push(Vertex { id, kind: "Doc", props: r#"{"vec":[1,0]}"# })
+        }
+        db.commit(b)?
+        let oracle = db.search_index(search_config(.Flat))?
+        let packed = db.search_index(search_config(.Packed))?
+        let qs: Vec<SearchQuery> = []
+        for _ in 0..32 {
+            qs.push(SearchQuery { vector: [1.0,0.0], limit: 100, ids: .Some(ids.clone()) })
+        }
+        let small = SearchBatchOptions { pending_limit: 512 }
+        let group = qs.slice(0, 7)
+        let odd = db.search_batch(packed, group, small)?
+        batch_compare(oracle, group, odd, true)?
+        assert odd.peak_pending == 518 && odd.source_reads == 128 && odd.work[0].source_reads == 128
+        assert odd.hits[0][0].id == 0 && odd.hits[0][99].id == 99
+        let full = db.search_batch(packed, qs, SearchBatchOptions {})?
+        batch_compare(oracle, qs, full, true)?
+        assert full.pending_limit == 2048 && full.peak_pending == 2048 && full.source_reads == 128
+        let reduced = SearchBatchOptions { budget: QueryBudget { max_buffered_rows: full.peak_rows-1 } }
+        let tight = db.search_batch(packed, qs, reduced)?
+        batch_compare(oracle, qs, tight, true)?
+        assert tight.pending_limit == 512 && tight.source_reads == 128
+        reduced.pending_limit = 2048
+        let denied = try {
+            let _ = db.search_batch(packed, qs, reduced)?
+            false
+        } catch { Error.TooLarge => true, e => fail e }
+        assert denied
+    }
+}
+
+test "batch reservations include decoded source, filter, output, rank and scan work and fail before overflow" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-batch-budget")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(search_fixture())?
+        let q = SearchQuery { vector: [1.0,0.0], limit: std.u64.MAX, ids: .Some([4,1,2,2,3,99]) }
+        let qs = [q.clone(),q.clone()]
+        for storage in [VectorStorage.Flat, .Packed] {
+            let index = db.search_index(search_config(storage))?
+            let out = db.search_batch(index, qs, SearchBatchOptions {})?
+            let exact = QueryBudget { max_examined: out.examined, max_bytes: out.peak_bytes,
+                max_buffered_rows: out.peak_rows }
+            let fit = db.search_batch(index, qs, SearchBatchOptions { budget: exact })?
+            assert fit.hits[0].len() == 4 && fit.examined == 12 + fit.source_reads
+            for budget in [QueryBudget { max_bytes: out.peak_bytes-1 },
+                           QueryBudget { max_buffered_rows: out.peak_rows-1 },
+                           QueryBudget { max_examined: out.examined-1 }] {
+                let refused = try {
+                    let _ = db.search_batch(index, qs, SearchBatchOptions { budget })?
+                    false
+                } catch { Error.TooLarge => true, e => fail e }
+                assert refused
+            }
+        }
+        let p = BatchPlan { budget: QueryBudget { max_bytes: std.u64.MAX }, packed: false, bounded: false }
+        let refused = try {
+            p.reserve(0, std.u64.MAX, 8)?
+            false
+        } catch { Error.TooLarge => true, e => fail e }
+        assert refused
+    }
+}
+
+test "batch cancellation covers validation, duplicate probes, verification and the final handoff" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-batch-stop")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(search_fixture())?
+        let index = db.search_index(search_config(.Packed))?
+        let q = SearchQuery { vector: [1.0,0.0], ids: .Some([2,2,1,999]) }
+        for tick in [0u64, 2, 4, 5, 6] {
+            let stops: u64 = 0
+            let stopped = try {
+                let _ = db.search_batch_until(index, [q.clone()], SearchBatchOptions {}, { s =>
+                    if s.examined == tick { stops += 1 }
+                    stops == (if tick == 6 { 2 } else { 1 })
+                })?
+                false
+            } catch { QueryCancelled { stats } => stats.examined == tick && stats.returned == 0, e => fail e }
+            assert stopped
+        }
+        assert db.search_batch(index, [q.clone()], SearchBatchOptions {})?.work[0].qualified == 2
+    }
+}
+
+test "invalid bounds fall back to authoritative reads and a required missing or corrupt source fails the batch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-batch-source")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(search_fixture())?
+        let index = db.search_index(search_config(.Packed))?
+        let oracle = db.search_index(search_config(.Flat))?
+        let q = SearchQuery { vector: [1.0,0.0], limit: 1 }
+        let qs = [q.clone(),q.clone(),q.clone(),q.clone(),q.clone()]
+        index.graph.nodes[0].residual = -1.0
+        index.graph.nodes[1].packed.clear()
+        index.graph.nodes[2].gain = std.f64.from_bits(9218868437227405312)
+        index.graph.nodes[3].residual = std.f64.from_bits(9221120237041090560)
+        let result = db.search_batch(index, qs, SearchBatchOptions {})?
+        batch_compare(oracle, qs, result, true)?
+        assert result.source_reads == 4 && result.work[0].bounded == 0 && result.work[0].source_reads == 4
+        db.raw.put(vertex_key(2), b"bad")?
+        for deleted in [false,true] {
+            if deleted { db.raw.delete(vertex_key(2))? }
+            let refused = try {
+                let _ = db.search_batch(index, qs, SearchBatchOptions {})?
+                false
+            } catch { Error.Corrupt => true, e => fail e }
+            assert refused
+        }
+    }
+}
+
+test "batch rejects invalid dimensions, limits, text, beam, zero and nonfinite query coordinates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-batch-invalid")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("source")?)?
+        defer db.close_quiet()
+        db.commit(search_fixture())?
+        let index = db.search_index(search_config(.Flat))?
+        let q = SearchQuery { vector: [1.0,0.0] }
+        let many: Vec<SearchQuery> = []
+        for _ in 0..33 { many.push(q.clone()) }
+        for bad in [many, [], [SearchQuery { vector: [1.0,0.0], limit: 0 }],
+            [SearchQuery { vector: [1.0,0.0], ef: 1 }],
+            [SearchQuery { vector: [1.0,0.0], min_cosine: std.f64.from_bits(9221120237041090560) }]] {
+            let failed = try {
+                let _ = db.search_batch(index, bad, SearchBatchOptions {})?
+                false
+            } catch { Error.InvalidLimit => true, e => fail e }
+            assert failed
+        }
+        let refused = try {
+            let _ = db.search_batch(index, [q.clone()], SearchBatchOptions { pending_limit: 1 })?
+            false
+        } catch { Error.InvalidLimit => true, e => fail e }
+        assert refused
+        for bad in [SearchQuery {}, SearchQuery { text: "hello", vector: [1.0,0.0] },
+            SearchQuery { vector: [1.0] }, SearchQuery { vector: [0.0,0.0] },
+            SearchQuery { vector: [1.0,std.f64.from_bits(9218868437227405312)] }] {
+            let failed = try {
+                let _ = db.search_batch(index, [q.clone(),bad.clone()], SearchBatchOptions {})?
+                false
+            } catch { Error.InvalidRecord => true, e => fail e }
+            assert failed
+        }
+    }
+}
