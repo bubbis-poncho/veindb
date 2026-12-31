@@ -159,11 +159,13 @@ priv fn trail_patch(w: TrailWatch, page: TrailPage) -> TrailState fails { Error 
     for id in next.buckets.keys_view() {
         if w.state.buckets.lookup(id) is .Some(b) {
             release_trail_usage(mut next.usage, 32)
-            if w.state.roles.lookup(id) is .Some(r) && r.hub { next.total -= trail_product(b)? }
+            let old = w.state.roles.lookup(id) ?? TrailRoles {}
+            if old.hub { next.total -= trail_product(b)? }
         }
     }
     for id in page.roles.keys_view() {
-        if page.roles.lookup(id) is .Some(r) && has_trail_roles(r) { charge_trail_usage(mut next.usage, 16, w.budget)? }
+        let .Some(r) = page.roles.lookup(id) else { fail Error.Corrupt }
+        if has_trail_roles(r) { charge_trail_usage(mut next.usage, 16, w.budget)? }
     }
     for key in page.links.keys_view() {
         let .Some(link) = page.links.lookup(key) else { fail Error.Corrupt }
