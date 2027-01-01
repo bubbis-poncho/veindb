@@ -220,7 +220,7 @@ is 64 MiB. On a cold build, max_examined limits the number of vertices
 visited across all kinds and defaults to one million. A cache hit needs
 no reconstruction and consumes no build examinations. Branch search continues to use the hybrid workflow.
 
-On main after 0.5.0, use `"storage": "Packed"` in options and
+In 0.6.0, use `"storage": "Packed"` in options and
 `"mode": "BoundedExact"` in policy for [exact packed bounds](../docs/PACKED_BOUNDS.md).
 Inspect `work.source_reads` and `work.pruned` to see how many full records
 were read or skipped. The cache holds one projection per session.

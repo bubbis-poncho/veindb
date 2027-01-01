@@ -7,7 +7,7 @@ description: Build apps, queries, and embedded storage with VeinDB — a compact
 
 In-process embedded multi-model database written in [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). One application owns each store directory. The core uses filesystem access only (`caps: [.Fs]`).
 
-> **VeinDB 0.5.0 alpha.** Use a trusted local filesystem and keep source data rebuildable. Blood 0.0.25 stores can contain incompatible SST v3 files. Preserve those directories and rebuild from source in fresh directories.
+> **VeinDB 0.6.0 alpha.** Use a trusted local filesystem and keep source data rebuildable. Blood 0.0.25 stores can contain incompatible SST v3 files. Preserve those directories and rebuild from source in fresh directories.
 
 For all-word, phrase or weighted text search, see the [lexical guide](../../docs/LEXICAL.md). Keep a `vein_text.Cache` across requests on committed main. Use `db.search_postings` for direct lookups on a declared word index. [Client operation 41](../../bindings/WORKFLOWS.md#lexical-search) requires an idle v2 writer.
 
@@ -157,21 +157,21 @@ For historical point reads, use `db.vertex_as_of(id, revision)?` or `WHERE id=? 
 
 Use [incremental watches](../../docs/WATCH.md) for ordered windows (`watch_ranked`), single-hop links (`watch_neighbors`) and exact cosine results (`watch_vectors`). Size the ranked watch budget for all qualifying rows. Use [watch_join](../../docs/JOIN_WATCH.md) for a foreign-key join grouped by a parent field. A native row watch can [acknowledge a checkpoint and resume](../../docs/RESUME.md) while its revision is retained and the store identity matches. Reseed other watches after reopening. Use an ordered change feed when every transition matters.
 
-On main after 0.5.0, use [watch_count_join](../../docs/COUNT_JOIN.md) and
+Use [watch_count_join](../../docs/COUNT_JOIN.md) and
 [watch_trails](../../docs/TRAIL_COUNTS.md) for absolute counts. Client
 watch modes are `count_join` and `trails`. [poll_together](../../docs/WATCH.md#coordinated-grouped-polls)
 advances aligned Blood group subscriptions atomically. For packed vector
 search, [.BoundedExact](../../docs/PACKED_BOUNDS.md) can avoid fetching
 originals for proven losers. The default stays exhaustive.
 
-On main, [search_batch](../../docs/SEARCH_BATCH.md) accepts 1–32 vector-only
+In Blood, [search_batch](../../docs/SEARCH_BATCH.md) accepts 1–32 vector-only
 queries on one current projection with a shared work budget. Use
 `cached_search_batch` for a declared projection. Both preserve the existing
 binary64 ordering and counts. Use [certified_cosine](../../docs/CERTIFIED_COSINE.md)
 for mathematical ordering and threshold decisions over the original
 decoded coordinates. That separate Blood call returns IDs and counts.
 
-On main, bind both endpoint IDs in a [two-hop count](../../docs/PAIR.md)
+Bind both endpoint IDs in a [two-hop count](../../docs/PAIR.md)
 to limit work to those neighborhoods. Use `db.pattern_projected` with a
 current projection on the same handle. Use `watch_trails` for a count that
 advances at commit boundaries. For [dynamic walks](../../docs/dynamic.md),
@@ -179,12 +179,15 @@ advances at commit boundaries. For [dynamic walks](../../docs/dynamic.md),
 Inspect `last_refresh()` for reread work. [Projection construction](../../docs/WALK-V2.md)
 selects an optional temporary directory for well-spread sparse IDs.
 
-On main, return the middle ID in a bound two-hop MATCH to list shared
+Return the middle ID in a bound two-hop MATCH to list shared
 neighbors. Use [grouped COUNT(*)](../../docs/GROUP_COUNTS.md) for counts
 by a left-side key. Inspect [result.observation](../../docs/QUERY_OBSERVATIONS.md)
 in Blood. Opt into [pattern_adaptive](../../docs/BRIDGE.md) for ordered
 four-hop trails. For distinct pairs sharing two witnesses, use
 [cycle_each](../../docs/CYCLE.md) or its explicit disk variant.
+For the in-memory call, compare `plan: .Packed` against Auto under the
+caller's actual budgets. Each plan can fit requests that the other rejects.
+See the [0.6.0 upgrade notes](../../docs/RELEASE-0.6.0.md) for enum changes.
 
 ### Transactions, Savepoints & Optimistic Concurrency
 ```blood

@@ -2,6 +2,13 @@
 
 All notable changes to **VeinDB** are documented here.
 
+## [0.6.0](https://github.com/bubbis-poncho/veindb/releases/tag/v0.6.0) — Alpha
+
+- [Release and upgrade guide](docs/RELEASE-0.6.0.md). The store format and KV lock stay unchanged. Blood consumers with exhaustive search enum matches need to handle `BoundedExact`.
+- SQL and MATCH can count supported joins and two-hop trails without materializing every pair. [Live counts](bindings/WORKFLOWS.md#scalar-count-watches) work in C, C++, Go, Python and Rust.
+- Blood adds [ordered distinct pairs](docs/CYCLE.md), opt-in packed execution, [adaptive four-hop traversal](docs/BRIDGE.md) and [plan observations](docs/QUERY_OBSERVATIONS.md).
+- [Bounded exact search](docs/PACKED_BOUNDS.md) can skip full vector reads. Blood also adds [batch retrieval](docs/SEARCH_BATCH.md) and [certified cosine decisions](docs/CERTIFIED_COSINE.md).
+
 ## [0.5.0](https://github.com/bubbis-poncho/veindb/releases/tag/v0.5.0) — Alpha
 
 - [Release measurements and upgrade guide](docs/RELEASE-0.5.0.md).

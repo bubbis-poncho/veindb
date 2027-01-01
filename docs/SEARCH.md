@@ -64,7 +64,7 @@ The initial beam is at least the requested limit and at most `max_ef` (1–65,53
 | Up to 32 requests on one current projection | [`db.search_batch`](SEARCH_BATCH.md) or `db.cached_search_batch` | Same ordered scores and threshold counts as the exhaustive policy for each input |
 | A decision at a sensitive threshold or a mathematical tie | [`db.certified_cosine`](CERTIFIED_COSINE.md) | Exact order and count on decoded binary64 coordinates, returning IDs without rounded scores |
 
-The last two are explicit native operations on main. They work with all four vector storage modes. Supply vector-only queries with `ef = 0`. The two guarantees can produce different IDs near a rounding boundary. Existing SQL, client bindings and approximate search retain their behavior. The [retrieval pilot](WAVES-21-23.md) compares alternatives on disposable stores.
+The last two are explicit Blood operations. They work with all four vector storage modes. Supply vector-only queries with `ef = 0`. The two guarantees can produce different IDs near a rounding boundary. Existing SQL, client bindings and approximate search retain their behavior. The [retrieval pilot](WAVES-21-23.md) compares alternatives on disposable stores.
 
 ## Reusing a declared search index
 

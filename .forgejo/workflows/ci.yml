@@ -70,12 +70,22 @@ jobs:
           if [[ "$GITHUB_REF" != refs/heads/ci/release ]]; then
             exec scripts/abi-check
           fi
+          repo=$PWD
           out=$(mktemp -d)
           trap 'rm -r -- "$out"' EXIT
           scripts/abi-check --release "$out/dist"
           cd "$out/dist"
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
+          # Run the published predecessor and the candidate in separate processes.
+          previous=veindb-0.5.0-linux-x86_64
+          curl -fsSL --retry 3 "https://github.com/bubbis-poncho/veindb/releases/download/v0.5.0/$previous.tar.gz" -o "$out/previous.tar.gz"
+          printf '%s  %s\n' 42b9d49da39ae4cd631dd92444c6c9399b453b227f55f9a34d5682b85afc1538 "$out/previous.tar.gz" | sha256sum -c -
+          tar -xzf "$out/previous.tar.gz" -C "$out"
+          candidate=$(basename veindb-*-linux-x86_64.tar.gz .tar.gz)
+          tar -xzf "$candidate.tar.gz" -C "$out"
+          test "$(cat "$out/$candidate/REVISION")" = "$(git -C "$repo" rev-parse HEAD)"
+          python3 -IB "$repo/scripts/release-compare" "$out/$previous" "$out/$candidate" | sed 's/^/release-comparison /'
           # Keep the tested public binaries with this private release run.
           tar -cf - SHA256SUMS *.tar.gz *.whl | base64 -w 1024 | sed 's/^/release-data /'
       - name: Release examples

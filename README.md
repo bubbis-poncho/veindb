@@ -21,21 +21,28 @@ Say you want to find articles about energy, filter them by vector similarity, an
 within two hops of a collaborator. [One SQL query](#one-engine-every-model) can do all three
 against the same snapshot. You can also branch the store, try an edit, and inspect the diff before merging.
 
-> **[v0.5.0 alpha](https://github.com/bubbis-poncho/veindb/releases/tag/v0.5.0)** · One process owns each store on a trusted local filesystem. The disk format can still change.
+> **[v0.6.0 alpha](https://github.com/bubbis-poncho/veindb/releases/tag/v0.6.0)** · One process owns each store on a trusted local filesystem. The disk format can still change.
 > See the [current limits](#honest-boundaries-alpha) before using VeinDB with data you need to keep.
 >
 > **Upgrading from Blood 0.0.25?** Keep your old directories untouched. Rebuild stores and disk projections from source data in fresh directories. The [new `kv` table format](https://github.com/anomalyco/blood/releases/tag/v0.0.26) rejects SST v3 tables with `Error.Corrupt`.
 
 ## The Receipts
 
-**Exact vector retrieval on main.** Submit up to 32 vector queries in
+**VeinDB 0.6.0 · Graph queries and exact vector search.** In Blood,
+use the [packed cycle plan](docs/CYCLE.md#packed-execution) to find
+distinct pairs that share two witnesses. On the VeinDB file workload
+it returned 10,334 ordered pairs in 849.5 µs versus 2,709.9 µs for Auto.
+Auto remains the default. See the [release and upgrade guide](docs/RELEASE-0.6.0.md)
+for workload limits and compatibility.
+
+**Exact vector retrieval.** Submit up to 32 vector queries in
 one [native batch](docs/SEARCH_BATCH.md) and get an ordered answer and
 pre-limit match count for each. For applications where rounding can
 change a hard cutoff, [certified cosine](docs/CERTIFIED_COSINE.md)
 compares the original decoded coordinates and returns ordered IDs.
 See the [qualification plan and results](docs/WAVES-21-23.md).
 
-**On main, after 0.5.0.** Ask for [join counts](docs/COUNT_JOIN.md)
+**Live counts.** Ask for [join counts](docs/COUNT_JOIN.md)
 or [two-hop trail counts](docs/TRAIL_COUNTS.md) without building the
 matching pairs. Follow either count through changes, [poll grouped readers
 together](docs/WATCH.md#coordinated-grouped-polls), or opt into
@@ -310,10 +317,10 @@ blood --frozen run web_explorer.main -- --db "$(mktemp -d)/atlas" --port 8080
 | Binary codec (`EV04`, `EV03`), typed scalars & schemas | [docs/CODEC.md](docs/CODEC.md) · [docs/catalog.md](docs/catalog.md) |
 | MVCC, savepoints & 64 optimistic concurrent txns | [docs/transaction.md](docs/transaction.md) · [docs/WRITE-V2.md](docs/WRITE-V2.md) |
 | SQL, historical SQL (`AS OF`), Cypher `MATCH` & spill | [docs/query.md](docs/query.md) · [docs/relational.md](docs/relational.md) · [docs/pattern.md](docs/pattern.md) · [docs/SPILL.md](docs/SPILL.md) |
-| Shared neighbors, incremental counts and sparse projection builds on main | [Two-endpoint queries](docs/PAIR.md) · [Waves 15–17 evaluation](docs/WAVES-15-17.md) |
-| Exact vector retrieval on main | [Batch requests](docs/SEARCH_BATCH.md) · [Certified cosine](docs/CERTIFIED_COSINE.md) · [Waves 21–23](docs/WAVES-21-23.md) |
-| Join and graph execution on main | [Grouped counts](docs/GROUP_COUNTS.md) · [Four-hop rows](docs/BRIDGE.md) · [Distinct cycles](docs/CYCLE.md) · [Plan observations](docs/QUERY_OBSERVATIONS.md) · [Waves 18–20](docs/WAVES-18-20.md) |
-| Packed distinct pairs and source/test discovery on main | [Opt-in plan](docs/CYCLE.md#packed-execution) · [Three conditions](docs/JOIN-SIX.md) · [Waves 24–26](docs/WAVES-24-26.md) |
+| Shared neighbors, incremental counts and sparse projection builds | [Two-endpoint queries](docs/PAIR.md) · [Waves 15–17 evaluation](docs/WAVES-15-17.md) |
+| Exact vector retrieval | [Batch requests](docs/SEARCH_BATCH.md) · [Certified cosine](docs/CERTIFIED_COSINE.md) · [Waves 21–23](docs/WAVES-21-23.md) |
+| Join and graph execution | [Grouped counts](docs/GROUP_COUNTS.md) · [Four-hop rows](docs/BRIDGE.md) · [Distinct cycles](docs/CYCLE.md) · [Plan observations](docs/QUERY_OBSERVATIONS.md) · [Waves 18–20](docs/WAVES-18-20.md) |
+| Packed distinct pairs and source/test discovery | [Opt-in plan](docs/CYCLE.md#packed-execution) · [Three conditions](docs/JOIN-SIX.md) · [Waves 24–26](docs/WAVES-24-26.md) |
 | Live adjacency pages, reusable walks & disk projections | [docs/WALK-V2.md](docs/WALK-V2.md) · [docs/dynamic.md](docs/dynamic.md) · [docs/DISK.md](docs/DISK.md) |
 | Optional Blood lexical search, phrases, filters and excerpts | [docs/LEXICAL.md](docs/LEXICAL.md) · [Standalone examples](lexical/DEMO.md) · [Assessment](docs/WAVE-10.md) |
 | BM25 postings, HNSW/adaptive vectors, R-tree & Hybrid SQL | [docs/POSTINGS.md](docs/POSTINGS.md) · [docs/SEARCH.md](docs/SEARCH.md) · [docs/FILTERS.md](docs/FILTERS.md) · [docs/HYBRID.md](docs/HYBRID.md) |

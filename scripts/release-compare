@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Compare two extracted Linux bundles and exercise one forward upgrade."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+from statistics import median
+import subprocess as sp
+import sys
+import tempfile
+from time import perf_counter_ns
+
+# Each worker loads one native library. Use the same ctypes client for both.
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bindings"))
+from vein import Store
+
+N = 96
+PAIRS = 8
+JOIN = "SELECT COUNT(*) FROM Invoice JOIN Receipt ON Invoice.code = Receipt.code"
+SHARED = ("MATCH (a:Person)-[:Works]->(o:Org)<-[:Works]-(b:Person) "
+          "WHERE a.id = 601 AND b.id = 602 RETURN o.id")
+TRAILS = "MATCH (a:Person)-[:Works]->(o:Org)<-[:Works]-(b:Person) RETURN COUNT(*)"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def vertex(kind, key, code=1):
+    return dict(kind=kind, id=key, name="", props=json.dumps(dict(code=code, serial=key % 100)))
+
+
+def seed(store):
+    store.create()
+    rows = [vertex(kind, offset+i) for kind, offset in (("Invoice",100), ("Receipt",200))
+            for i in range(N)]
+    rows += [vertex("Person", 600+i) for i in range(N)] + [vertex("Org", 700)]
+    edges = [dict(src=600+i, dst=700, label="Works", props="{}") for i in range(N)]
+    store.batch(vertices=rows, edges=edges)
+
+
+def checked(db, sql, expected):
+    rows = db.query(sql)["rows"]
+    require(rows == [[expected]], (sql, expected, rows[:3]))
+
+
+def worker(mode, bundle, path):
+    store = Store(bundle/"libvein.so", path)
+    if mode == "seed":
+        seed(store)
+        checked(store, JOIN, N*N)
+        checked(store, SHARED, 700)
+        return
+    if mode == "upgrade":
+        # Read the old store via mapped ABI v1 before opening the v2 writer.
+        checked(store, JOIN, N*N)
+        checked(store, SHARED, 700)
+        with store.connect() as db:
+            checked(db, TRAILS, N*(N-1))
+            with db.watch("count_join", sql=JOIN) as counts, db.watch("trails", sql=TRAILS) as trails:
+                require((counts.initial, trails.initial) == (N*N, N*(N-1)), "old store watch seed")
+                db.begin()
+                db.stage(vertices=[vertex("Invoice", 100, 2)],
+                         unlinks=[dict(src=600, dst=700, label="Works", props="{}")])
+                db.commit()
+                require(counts.poll(1)["count"] == (N-1)*N, "join update")
+                require(trails.poll(1)["count"] == (N-1)*(N-2), "trail update")
+        return
+    if mode == "reopen":
+        checked(store, JOIN, (N-1)*N)
+        checked(store, TRAILS, (N-1)*(N-2))
+        checked(store, SHARED, 700)
+        checked(store, "SELECT code FROM Invoice WHERE id=100", 2)
+        return
+    require(mode == "measure", mode)
+    seed(store)
+    results = {}
+    with store.connect() as db:
+        for label, sql, answer in (
+            ("duplicates", JOIN, N*N),
+            ("unique", JOIN.replace(".code", ".serial"), N),
+            ("shared", SHARED, 700),
+        ):
+            checked(db, sql, answer)
+            times = []
+            for _ in range(9):
+                start = perf_counter_ns()
+                checked(db, sql, answer)
+                times.append(perf_counter_ns() - start)
+            results[label] = times
+    print(json.dumps(results))
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def compare(old, new):
+    def invoke(action, bundle, db):
+        return sp.check_output([sys.executable, "-IB", __file__, "--worker", action, bundle, db], text=True)
+    metadata = []
+    for folder in (old, new):
+        metadata.append(dict(revision=(folder/"REVISION").read_text().strip(),
+                             toolchain=(folder/"TOOLCHAIN").read_text().strip(),
+                             pilot=digest(folder/"vein-pilot"), library=digest(folder/"libvein.so")))
+    require(metadata[0]["revision"] != metadata[1]["revision"], "same release")
+    trials = []
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)/"upgrade"
+        invoke("seed", old, path)
+        invoke("upgrade", new, path)
+        invoke("reopen", new, path)
+        for i in range(PAIRS):
+            pair = {}
+            for side in ([0, 1] if i % 2 == 0 else [1, 0]):
+                bundle = (old, new)[side]
+                metrics = sp.check_output([bundle/"vein-pilot", "metrics", Path(tmp)/f"point-{i}-{side}"],
+                                          text=True)
+                values = {k:int(v) for k,v in (part.split("=") for part in metrics.split())}
+                require((values["count"], values["sum"]) == (1024, 3*1024*1023//2), "point result")
+                row = json.loads(invoke("measure", bundle, Path(tmp)/f"store-{i}-{side}"))
+                for key in ("reads_ns", "sql_reads_ns"):
+                    row[key] = [values[key]]
+                require(all(t > 0 for ts in row.values() for t in ts), "invalid time")
+                pair[("old", "new")[side]] = row
+            trials.append(pair)
+    paired = {key:median(median(x["old"][key])/median(x["new"][key]) for x in trials)
+              for key in trials[0]["old"]}
+    cpu = next(s.split(":",1)[1].strip() for s in Path("/proc/cpuinfo").read_text().splitlines()
+               if s.startswith("model name"))
+    print(json.dumps(dict(bundles=metadata, cpu=cpu, cpus=len(os.sched_getaffinity(0)),
+                          platform=platform.platform(), python=platform.python_version(), n=N,
+                          upgrade="passed", paired=paired, trials=trials), separators=(",",":")))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "--worker":
+        worker(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+    elif len(sys.argv) == 3:
+        compare(*(Path(p).resolve(strict=True) for p in sys.argv[1:]))
+    else:
+        sys.exit("usage: scripts/release-compare OLD_BUNDLE_DIR NEW_BUNDLE_DIR")

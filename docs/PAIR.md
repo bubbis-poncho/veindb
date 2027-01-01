@@ -95,7 +95,7 @@ skewed degrees, tight limits and projection freshness.
 
 ## Listing shared neighbors
 
-On main, the same endpoint intersection can answer a row query directly.
+The same endpoint intersection can answer a row query directly.
 
 ```cypher
 MATCH (a:Project)-[:Uses]->(h:Tech)<-[:Uses]-(b:Project)

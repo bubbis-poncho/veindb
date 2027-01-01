@@ -10,7 +10,7 @@ let bound = query.bind([.UInt(7), .UInt(19)])?
 let answer = db.pattern_adaptive(bound, vein.QueryBudget {})?
 ```
 
-On main, `pattern_adaptive` opts into this execution plan through the
+In Blood, `pattern_adaptive` opts into this execution plan through the
 Blood API. The ordinary [pattern executor](pattern.md) remains available
 through `db.pattern` and `db.read`. Use the separate
 [shared-neighbor operator](PAIR.md) for two hops.

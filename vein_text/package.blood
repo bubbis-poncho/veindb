@@ -1,6 +1,6 @@
 Package {
     name: "vein_text"
-    version: "0.5.0"
+    version: "0.6.0"
     caps: [.Fs]
     test_caps: [.Env, .Stdio]
     deps: [
