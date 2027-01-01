@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true,
+    "paths": {
+      "@veindb/bun": ["../../bindings/bun/src/index.ts"]
+    }
+  },
+  "include": ["*.ts"]
+}

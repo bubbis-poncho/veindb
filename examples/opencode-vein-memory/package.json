@@ -1,0 +1,14 @@
+{
+  "name": "opencode-vein-memory",
+  "version": "0.6.0",
+  "private": true,
+  "type": "module",
+  "description": "Reference ~100-line OpenCode local agent memory plugin powered by @veindb/bun",
+  "main": "./index.ts",
+  "dependencies": {
+    "@veindb/bun": "file:../../bindings/bun"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}

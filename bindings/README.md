@@ -39,6 +39,7 @@ Pass 1–4,096 argument arrays within 8 MiB of request data. The operation share
 | Python | [vein.py](vein.py) uses ctypes, dictionaries and lists. |
 | Go | [go/vein.go](go/vein.go) uses cgo and byte slices. Supply the library search path when building and running. |
 | Rust | [rust/src/lib.rs](rust/src/lib.rs) uses a small safe wrapper around the ABI with no extra crates. |
+| Bun / TypeScript | [@veindb/bun](bun/README.md) uses native `bun:ffi` over all 41 ABI v2 ops with `Symbol.dispose` and full TypeScript types. |
 
 ```python
 from vein import Store
@@ -102,4 +103,24 @@ The C operations TX_BEGIN, TX_GET, TX_STAGE, TX_COMMIT and TX_ROLLBACK use the e
 
 ## Optional write reservation
 
-Call `writer.reserve_writes(65536)` in Python, C++ or Rust, `writer.ReserveWrites(65536)` in Go, or `VEIN_RESERVE_WRITES` with the byte count in `arg` in C. The idle writer reserves 1 to 8,388,608 bytes in its current write log. This is explicit and applies to that log only. A second request on the same log returns EXISTS. Begin transactions after reservation. An open exclusive transaction, outstanding optimistic token or read-only session causes CONFLICT. Reservation does not change application commit boundaries.
+Call `writer.reserve_writes(65536)` in Python, C++ or Rust, `writer.ReserveWrites(65536)` in Go, `writer.reserveWrites(65536)` in Bun, or `VEIN_RESERVE_WRITES` with the byte count in `arg` in C. The idle writer reserves 1 to 8,388,608 bytes in its current write log. This is explicit and applies to that log only. A second request on the same log returns EXISTS. Begin transactions after reservation. An open exclusive transaction, outstanding optimistic token or read-only session causes CONFLICT. Reservation does not change application commit boundaries.
+
+## Bun (`@veindb/bun`)
+
+`@veindb/bun` lives in [bindings/bun](bun/README.md) and wraps ABI v1 and all 41 ABI v2 operations via native `bun:ffi` with full TypeScript types, automatic `VEIN_COPY` buffer resizing, and `Symbol.dispose` cleanup.
+
+```ts
+import { VeinDb } from "@veindb/bun";
+
+using db = VeinDb.open("./new-catalog", { create: true });
+db.batch({ vertices: [{ id: 7, kind: "Item", name: "book", props: { price: 42 } }] });
+console.log(db.sql("SELECT name FROM Item WHERE price >= ?", [40]));
+```
+
+Point `VEIN_LIB_PATH` at your built `libvein.so` (or drop it at the repo root / `prebuilds/<platform>-<arch>/`), then run:
+
+```sh
+VEIN_LIB_PATH="$PWD/libvein.so" bun test bindings/bun/tests/ examples/opencode-vein-memory/
+```
+
+See [examples/opencode-vein-memory](../examples/opencode-vein-memory/README.md) for a ~100-line reference OpenCode agent memory plugin using `@veindb/bun`.
