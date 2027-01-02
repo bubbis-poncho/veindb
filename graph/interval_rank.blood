@@ -1,0 +1,172 @@
+namespace vein
+
+// A bounded, per-owner index for recurring closed interval aggregates.
+// Never includes historical reads, staged writes, cancelled scans or joins.
+// A head change needs a verified delta repair or fresh admission.
+priv const RANK_CAP: u64 = 8192
+
+@derive(Copy)
+priv struct RankPoint {
+    at: i64,
+    weight: i64,
+}
+
+priv struct RankCache {
+    revision: u64 = 0,
+    examined: u64 = 0,
+    kind: str = "",
+    begin: str = "",
+    end: str = "",
+    measure: str = "",
+    bypass: bool = false,
+    starts: Vec<RankPoint> = [],
+    ends: Vec<RankPoint> = [],
+}
+
+priv fn rank_integer(x: SqlValue) -> Option<i64> {
+    if x is .Int(i) { return .Some(i) }
+    if x is .UInt(n) && n <= std.i64.MAX.to_u64() { return .Some(n.to_i64()) }
+    .None
+}
+
+priv fn rank_append(mut cache: RankCache, row: Vec<SqlValue>) -> bool {
+    if cache.starts.len() == RANK_CAP { return false }
+    let .Some(a) = rank_integer(row[0]) else { return false }
+    let .Some(b) = rank_integer(row[1]) else { return false }
+    if b < a { return false }
+    let weight: i64 = 0
+    if row.len() == 3 {
+        let .Some(n) = rank_integer(row[2]) else { return false }
+        if n < 0 { return false }
+        weight = n
+    }
+    cache.starts.push(RankPoint { at: a, weight })
+    cache.ends.push(RankPoint { at: b, weight })
+    true
+}
+
+priv fn rank_prefix(mut points: Vec<RankPoint>) -> bool {
+    points.sort_by { a, b =>
+        if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal }
+    }
+    let sum: i64 = 0
+    for p in mut points {
+        if p.weight > std.i64.MAX - sum { return false }
+        sum += p.weight
+        p.weight = sum
+    }
+    true
+}
+
+// Return the rank and inclusive prefix total at the chosen insertion point.
+priv fn rank_bound(points: Vec<RankPoint>, at: i64, inclusive: bool) -> (u64, i64) {
+    let lo: u64 = 0
+    let hi = points.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let key = points[mid].at
+        if key < at || (inclusive && key == at) { lo = mid + 1 } else { hi = mid }
+    }
+    let sum: i64 = if lo == 0 { 0 } else { points[lo - 1].weight }
+    (lo, sum)
+}
+
+priv fn window_result(cache: RankCache, low: i64, high: i64, weighted: bool,
+    columns: Vec<str>, examined: u64) -> QueryResult {
+    // All intervals satisfy begin <= end and low <= high, so all rows
+    // ending strictly before low are also among those starting by high.
+    let (a, x) = rank_bound(cache.starts, high, true)
+    let (b, y) = rank_bound(cache.ends, low, false)
+    let value: SqlValue = if !weighted { .UInt(a - b) } else if a == b { .Null } else { .Int(x - y) }
+    QueryResult {
+        columns: columns.clone(), rows: [[move value]],
+        stats: QueryStats { plan: .Scan, examined, matched: a - b, returned: 1 },
+        observation: QueryObservation { operator: .IntervalRank, examined,
+            peak_bytes: 32 * cache.starts.len() },
+    }
+}
+
+priv fn interval_aggregate(mut db: Database, stmt: Select, plan: RelationalPlan, budget: QueryBudget,
+    mut remember: bool, mut spent: u64)
+    -> Option<QueryResult> needs { std.sys.Fs } fails { Error, kv.Error } {
+    if stmt.predicates.len() != 2 || stmt.terms.len() != 1 || stmt.join.is_some() ||
+       stmt.membership.is_some() || !stmt.group_by.is_empty() || !stmt.order_by.is_empty() ||
+       stmt.limit != std.u64.MAX || budget.max_buffered_rows < RANK_CAP ||
+       budget.max_bytes < 128 * RANK_CAP || budget.max_examined < RANK_CAP { return .None }
+    let weighted = stmt.terms[0].op == .Sum
+    if !weighted && (stmt.terms[0].op != .Count || stmt.terms[0].field != "*") { return .None }
+    let src = plan.sources.left
+    let i: u64 = if src.predicates[0].op == .Le { 0 } else { 1 }
+    let upper = src.predicates[i]
+    let lower = src.predicates[1 - i]
+    if upper.op != .Le || lower.op != .Ge || upper.field == lower.field { return .None }
+    let .Some(low) = rank_integer(lower.value) else { return .None }
+    let .Some(high) = rank_integer(upper.value) else { return .None }
+    if low > high || db.explain(src)?.plan != .Scan { return .None }
+    let measure = if weighted { src.columns[plan.ops[0].field].clone() } else { "" }
+    // An empty resolved name cannot distinguish this SUM from a count-only cache.
+    if weighted && measure.is_empty() { return .None }
+    let rev = db.revision()?
+    if rev > db.intervals.revision && rev - db.intervals.revision <= RANK_REVISIONS &&
+       !db.intervals.bypass && !db.intervals.starts.is_empty() && db.intervals.kind == src.kind &&
+       db.intervals.begin == upper.field && db.intervals.end == lower.field &&
+       (!weighted || db.intervals.measure == measure) &&
+       budget.max_examined >= RANK_CAP + 2 * RANK_EDITS && budget.max_bytes >= 256 * RANK_CAP {
+        // Detach before the first edit. On mismatch or error no partial
+        // repair can be observed through this owner's revision check.
+        let prior = std.mem.replace(mut db.intervals,RankCache {})
+        let probes: u64 = 0
+        let valid = repair_rank(mut db,mut prior,rev,mut probes) catch {
+            Error.InvalidRecord => false
+            e => fail e
+        }
+        if valid {
+            db.intervals = move prior
+            return .Some(window_result(db.intervals,low,high,weighted,plan.columns,probes))
+        }
+        spent = probes
+    }
+    if db.intervals.revision != rev || db.intervals.kind != src.kind ||
+        db.intervals.begin != upper.field || db.intervals.end != lower.field {
+        // The first query uses the ordinary plan. Only repeated shapes
+        // justify building an index. Bound retained names as well as arrays.
+        if upper.field.len() > 1024 || lower.field.len() > 1024 { return .None }
+        remember = true
+        db.intervals = RankCache { revision: rev, kind: src.kind.clone(),
+            begin: upper.field.clone(), end: lower.field.clone() }
+        return .None
+    }
+    if db.intervals.bypass || measure.len() > 1024 { return .None }
+    if !db.intervals.starts.is_empty() {
+        if !weighted || db.intervals.measure == measure {
+            if db.intervals.examined > budget.max_examined { return .None }
+            return .Some(window_result(db.intervals, low, high, weighted, plan.columns, 0))
+        }
+        // Upgrade a count-only index once. Never thrash across measures.
+        if !db.intervals.measure.is_empty() { return .None }
+    }
+    // A previous full scan at this revision establishes the upper bound.
+    // Reserve room for a second scan if any endpoint fails validation.
+    let bound = db.intervals.examined
+    if bound < 64 || bound > RANK_CAP || bound > budget.max_examined / 2 { return .None }
+    let cache = RankCache { revision: rev, kind: src.kind.clone(),
+        begin: upper.field.clone(), end: lower.field.clone(), measure: measure.clone() }
+    let all = Query { kind: src.kind.clone(), columns: [upper.field.clone(), lower.field.clone()] }
+    if weighted { all.columns.push(measure.clone()) }
+    let builder = budget
+    builder.max_examined = bound
+    let walked = db.query_each(all, builder, { row => rank_append(mut cache, row) }) catch {
+        Error.InvalidRecord => { spent = bound; db.intervals.bypass = true; return .None }
+        Error.TooLarge => { spent = bound; db.intervals.bypass = true; return .None }
+        e => fail e
+    }
+    if walked.stopped || cache.starts.len() < 64 ||
+       !rank_prefix(mut cache.starts) || !rank_prefix(mut cache.ends) {
+        spent = walked.examined
+        db.intervals.bypass = true
+        return .None
+    }
+    cache.examined = walked.examined
+    db.intervals = move cache
+    .Some(window_result(db.intervals, low, high, weighted, plan.columns, walked.examined))
+}

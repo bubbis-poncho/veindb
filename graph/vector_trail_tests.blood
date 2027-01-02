@@ -1,0 +1,79 @@
+namespace vein
+
+test "four flat candidates and sorted ID filters preserve exact scalar scores and work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wave-flat")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("rows")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..39 {
+            let vec: Vec<f64> = []
+            for j in 0..17 { vec.push(((i%19+j*7)%29).to_f64()-10.0) }
+            let values = std.json.encode(vec)
+            batch.vertices.push(Vertex { id: 12+3*i, kind: "Doc", props: "{\"v\":$values}" })
+        }
+        db.commit(batch)?
+        let index = db.search_index(SearchOptions { kind: "Doc", dimensions: 17, vector_field: "v" })?
+        let q = SearchQuery { limit: 11, min_cosine: -0.5, strict_cosine: true }
+        for i in 0..17 { q.vector.push(i.to_f64() - 3.0) }
+        let lists: Vec<Option<Vec<u64>>> = [.None,.Some([]),.Some([0,12,15,16,24,90,std.u64.MAX]),
+            .Some([15,12,15,90])]
+        for ids in lists {
+            q.ids = ids.clone()
+            let a = SearchWork {}
+            let b = SearchWork {}
+            let want = index.search_analyze(q,mut a)?
+            let got = db.search_with_policy(mut index,q,SearchPolicy {},mut b)?
+            assert a.id_probes == b.id_probes && a.scanned_nodes == b.scanned_nodes
+            assert a.qualified == b.qualified && a.cosines == b.cosines && want.len() == got.len()
+            for i in 0..want.len() {
+                assert want[i].id == got[i].id && want[i].score.to_bits() == got[i].score.to_bits()
+            }
+        }
+    }
+}
+
+test "dense trail counts agree with the hash plan for loops, fan joins and budgets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wave-trail")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("rows")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..40 {
+            batch.vertices.push(Vertex { id: 51+i, kind: "T" })
+            for j in 0..3 {
+                batch.edges.push(Edge { src: 51+i, dst: 51+(i+j)%40, label: "E" })
+            }
+        }
+        db.commit(batch)?
+        for a in ["-[:E]->","<-[:E]-"] {
+            for b in ["-[:E]->","<-[:E]-"] {
+                let p = Pattern.prepare("MATCH (x:T)${a}(h:T)${b}(y:T) RETURN COUNT(*)")?
+                for budget in [QueryBudget {}, QueryBudget { max_buffered_rows: 80, max_bytes: 3840 }] {
+                    let want = db.pattern_until(p,budget,{ _ => false })?
+                    let got = db.pattern(p,budget)?
+                    assert got.stats == want.stats && got.json()? == want.json()?
+                    assert got.stats.matched == (if a == b { 320 } else { 240 })
+                }
+                let small: Option<QueryResult> = try db.pattern(p, QueryBudget { max_examined: 159 })
+                assert small.is_none()
+            }
+        }
+    }
+}
+
+test "dense trail keys reject broken stamps lengths and invalid property text" {
+    let edge = Edge {src: 52, dst: 33, label: "road", props: "{\"distance\":42}"}
+    let key = edge_key(edge,.Out)?
+    let (a,b) = trail_ends(key,encode_edge_at(edge,9),7)?
+    assert a == 52 && b == 33
+    let bad: Vec<Vec<u8>> = [[],[0],[255],[0,0,0,0,0,0,0,0,0,123,125],[0,0,0,0,0,0,0,0,1,123,255]]
+    for value in bad {
+        let got: Option<(u64,u64)> = try trail_ends(key,value,7)
+        assert got.is_none()
+    }
+    let short: Option<(u64,u64)> = try trail_ends(key,b"{}",8)
+    assert short.is_none()
+}

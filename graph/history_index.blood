@@ -110,6 +110,13 @@ priv fn version_at(db: Database, identity: [u8], revision: u64) -> Option<kv.Ent
 pub fn Database.vertex_as_of(mut db: Database, id: u64, revision: u64) -> Option<Vertex>
     needs { std.sys.Fs } fails { Error, kv.Error } {
     check_revision(mut db, revision)?
+    retained_vertex(mut db,id,revision)?
+}
+
+// Callers have already established that the requested revision is retained.
+// Delta maintenance verifies this once per repair, not once per touched ID.
+priv fn retained_vertex(mut db: Database, id: u64, revision: u64) -> Option<Vertex>
+    needs { std.sys.Fs } fails { Error, kv.Error } {
     if db.raw.get(vertex_key(id))? is .Some(data) {
         if vertex_origin(data)? <= revision { return .Some(decode_vertex(data, id)?) }
         // Validate the stamp even when it would divert this read into R.

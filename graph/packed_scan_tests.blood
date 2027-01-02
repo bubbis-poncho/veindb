@@ -1,0 +1,46 @@
+namespace vein
+
+test "packed scan agrees with the detached evaluator for predicates and metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("packed-scan")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("rows")?)?
+        defer db.close_quiet()
+        db.commit(Batch { vertices: [
+            Vertex { id: 1, kind: "Part", name: "雪", props: r#"{"n":0,"flag":false,"id":2,"title":"α"}"# },
+            Vertex { id: 2, kind: "Part", name: "B", props: r#"{"n":-9223372036854775808,"flag":true,"title":"β"}"# },
+            Vertex { id: 3, kind: "Part", name: "C", props: r#"{"n":18446744073709551615,"flag":null}"# },
+            Vertex { id: 4, kind: "Part", name: "D", props: r#" { "n": 123 } "# },
+            Vertex { id: 5, kind: "Part", name: "E", props: r#"{"n":-2,"nested":[1]}"# },
+            Vertex { id: 6, kind: "Part", name: "F" },
+            Vertex { id: 7, kind: "Other", name: "G" },
+        ] })?
+        let budget = QueryBudget {}
+        let image = db.read_image(budget)?
+        for sql in ["SELECT name FROM Part", "SELECT id FROM Part WHERE n >= 1 AND n < 200",
+            "SELECT name FROM Part WHERE n < 0", "SELECT id FROM Part WHERE flag IS NULL",
+            "SELECT id FROM Part WHERE flag = false", "SELECT id FROM Part WHERE props.id = 2",
+            "SELECT id FROM Part WHERE title = 'β'", "SELECT id FROM Part WHERE n >= 0 ORDER BY n LIMIT 2"] {
+            let q = Query.prepare(sql)?
+            let actual = db.query(q, budget)?
+            let expected = image.query(q, budget)?
+            assert actual.json()? == expected.json()?
+            assert actual.stats.examined == expected.stats.examined
+            assert actual.stats.matched == expected.stats.matched
+        }
+        let tiny: Option<QueryResult> = try db.query(Query.prepare("SELECT name FROM Other")?,
+            QueryBudget { max_bytes: 32 })
+        assert tiny.is_none()
+    }
+}
+
+test "packed rejection still validates later scalar segments" {
+    let v = Vertex { id: 31, kind: "Part", props: r#"{"n":0,"x":1}"# }
+    let bytes = encode_at(v, 1)?
+    let layout = vertex_layout(bytes, v.id)?
+    let q = Query.prepare("select id from Part where n > 3")?
+    assert packed_match(bytes, layout, q)? == .Some(false)
+    // Damage the final magnitude after framing, isolating the scalar checks.
+    bytes[layout.end - 1] = 0
+    assert (try packed_match(bytes, layout, q)).is_err()
+}

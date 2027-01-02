@@ -34,7 +34,7 @@ priv fn spread_prefixes(ids: Vec<u64>, shift: u64, mask: u64) -> bool {
 
 priv fn projection_directory(ids: Vec<u64>, mode: ProjectionLookup, remaining: u64) -> ProjectionDirectory {
     if mode == .Binary || ids.is_empty() || ids[ids.len()-1] == ids.len()-1 { return ProjectionDirectory {} }
-    if mode == .Auto && ids.len() < 8192 { return ProjectionDirectory {} }
+    if mode == .Auto && (ids.len() < 8192 || ids[ids.len()-1] - ids[0] == ids.len()-1) { return ProjectionDirectory {} }
     let mask: u64 = if mode == .Bits8 { 255 } else if mode == .Bits16 { 65535 } else { 4095 }
     if 4 * (mask + 2) > remaining { return ProjectionDirectory {} }
     let shift: u64 = 0

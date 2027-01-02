@@ -166,11 +166,15 @@ priv fn scan_trail_part(db: Database, plan: MatchPlan, budget: QueryBudget, part
 // The scalar plan needs no adjacency materialization. A watch additionally
 // keeps incident links, even for endpoints which currently fail a predicate.
 priv fn seed_trails(db: Database, plan: MatchPlan, budget: QueryBudget, mut stats: QueryStats,
-    cancel: (QueryStats) -> bool, keep: (TrailLink) -> bool)
+    cancel: (QueryStats) -> bool, keep: (TrailLink) -> bool, direct: bool = false)
     -> TrailState needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     if budget.max_buffered_rows == 0 || budget.max_bytes < 32 { fail Error.TooLarge }
     let state = TrailState {}
     for part in 0..3 {
+        if part == 1 && direct && dense_trail_count(db,plan,state.roles,budget,mut stats)? {
+            state.total = stats.matched
+            return state
+        }
         if part == 2 && plan.segments[1].label == plan.segments[0].label { break }
         scan_trail_part(db, plan, budget, part, mut state, mut stats, cancel, keep)?
     }

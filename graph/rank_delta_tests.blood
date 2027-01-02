@@ -1,0 +1,56 @@
+namespace vein
+
+test "incremental endpoints handle duplicate weights, batched edits and rejected transactions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rank-deltas")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("rows")?)?
+        defer db.close_quiet()
+        let input = Batch {}
+        for i in 1..161 {
+            let w = i%9
+            input.vertices.push(Vertex { id: i, kind: "Span", props: "{\"a\":2,\"b\":5,\"w\":$w}" })
+        }
+        db.commit(input)?
+        let q = Select.prepare("SELECT SUM(w) FROM Span WHERE a <= ? AND b >= ?")?
+        let n = Select.prepare("SELECT COUNT(*) FROM Span WHERE b >= ? AND a <= ?")?
+        let budget = QueryBudget {}
+        let cold = q.bind([.Int(5), .Int(2)])?
+        let _ = db.select(cold,budget)?
+        assert db.select(cold,budget)?.observation.operator == .IntervalRank
+        let bad: Option<()> = try db.commit(Batch { vertices: [input.vertices[0].clone(), input.vertices[0].clone()] })
+        assert bad.is_none()
+        assert db.select(cold,budget)?.stats.examined == 0
+        db.commit(Batch { vertices: [Vertex { id: 2, kind: "Other" },
+            Vertex { id: 4, kind: "Span", props: r#"{"a":0,"b":0,"w":8}"# }] })?
+        db.commit_with(Batch { vertices: [
+            Vertex { id: 4, kind: "Span", props: r#"{"a":-1,"b":7,"w":9}"# },
+            Vertex { id: 290, kind: "Span", props: r#"{"a":9,"b":11,"w":7}"# }] },[8,10],.Restrict)?
+        let fixed = db.select(cold,budget)?
+        assert fixed.observation.operator == .IntervalRank && fixed.stats.examined == 10
+        assert fixed.json()? == db.select_until(cold,budget,{ _ => false })?.json()?
+        for i in 1..46 {
+            let v = i%11
+            let a = i.to_i64() - 20
+            let b = a + 2
+            db.commit(Batch { vertices: [Vertex { id: i, kind: "Span",
+                props: "{\"a\":$a,\"b\":$b,\"w\":$v}" }] })?
+            let updated = db.select(cold,budget)?
+            assert updated.observation.operator == .IntervalRank && updated.stats.examined == 2
+            for stmt in [q.bind([.Int(a),.Int(a - 3)])?, n.bind([.Int(a),.Int(a + 5)])?, cold.clone()] {
+                let got = db.select(stmt,budget)?
+                let control = db.select_until(stmt,budget,{ _ => false })?
+                assert got.stats.examined == 0 && got.stats.matched == control.stats.matched
+                assert got.json()? == control.json()?
+            }
+        }
+        // Too many outstanding revisions force ordinary re-admission.
+        for _ in 0..9 { db.commit(Batch { vertices: [input.vertices[0].clone()] })? }
+        assert db.select(cold,budget)?.observation.operator == .General
+        assert db.select(cold,budget)?.observation.operator == .IntervalRank
+        db.commit(Batch { vertices: [Vertex { id: 2, kind: "Span", props: r#"{"a":0,"b":3,"w":-1}"# }] })?
+        let invalid = db.select(cold,budget)?
+        assert invalid.observation.operator == .General
+        assert invalid.json()? == db.select_until(cold,budget,{ _ => false })?.json()?
+    }
+}

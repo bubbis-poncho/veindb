@@ -1,0 +1,100 @@
+namespace vein
+
+test "packed scan IDs retain order, limits and rejection accounting" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scan-ids")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("rows")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..180 {
+            batch.vertices.push(Vertex { id: i + 1, kind: "Row", props: "{\"value\":$i,\"flag\":true}" })
+        }
+        db.commit(batch)?
+        let image = db.read_image(QueryBudget {})?
+        for sql in ["SELECT id FROM Row WHERE value >= 0 AND flag = true",
+                    "SELECT id FROM Row WHERE value < 124 AND value >= 70 LIMIT 10",
+                    "SELECT id FROM Row WHERE value < 22 AND missing IS NULL",
+                    "SELECT id FROM Row WHERE props.value = 25",
+                    "SELECT id FROM Row WHERE value >= 0 AND name = ''"] {
+            let q = Query.prepare(sql)?
+            let a = db.query(q,QueryBudget {})?
+            let b = image.query(q,QueryBudget {})?
+            assert a.json()? == b.json()? && a.stats == b.stats
+        }
+        let stmt = Select.prepare("SELECT COUNT(*) FROM Row WHERE value >= 0")?
+        let tight = QueryBudget { max_buffered_rows: 180, max_bytes: 5760 }
+        assert db.select(stmt,tight)?.rows[0][0] == .UInt(180)
+        let small: Option<QueryResult> = try db.select(stmt, QueryBudget { max_bytes: 5759 })
+        assert small.is_none()
+        let few: Option<QueryResult> = try db.select(stmt, QueryBudget { max_buffered_rows: 179 })
+        assert few.is_none()
+    }
+}
+
+test "initial graph batch preserves uniqueness and displacement on later writes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("prefix-guard")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("rows")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..64 {
+            let src = std.u64.MAX - 63 + i
+            batch.vertices.push(Vertex { id: src, kind: "Node", name: "v$i" })
+            batch.edges.push(Edge { src, dst: std.u64.MAX - i, label: "Next" })
+        }
+        let duplicate = batch.clone()
+        duplicate.edges.push(batch.edges[0].clone())
+        let duplicate_error: Option<()> = try db.commit(duplicate)
+        assert duplicate_error.is_none()
+        assert db.vertex(std.u64.MAX)?.is_none()
+        let rename = batch.clone()
+        rename.vertices[0].name = "v2"
+        let rename_error: Option<()> = try db.commit(rename)
+        assert rename_error.is_none()
+        db.commit(batch)?
+        let before = db.revision()?
+        batch.edges[0].props = r#"{"updated":true}"#
+        db.commit(batch)?
+        let src = std.u64.MAX - 63
+        let live = db.edge(src, "Next", std.u64.MAX)?
+        let prior = db.edge_as_of(src,"Next",std.u64.MAX,before)?
+        assert live == .Some(batch.edges[0].clone()) && prior != live
+        let graph = db.project("Next",.Out)?
+        assert graph.targets.len() == 64
+        for i in 0..64 { assert graph.targets[i].to_u64() == 63 - i }
+        assert locate(graph.ids,src - 1).is_none()
+    }
+}
+
+test "dense one-hop ID projection agrees with cancellable trails, budgets and mixed types" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("one-hop")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("rows")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 81..85 { batch.vertices.push(Vertex { id: i, kind: "Node" }) }
+        for i in 81..85 { batch.edges.push(Edge { src: 83, dst: i, label: "Link" }) }
+        db.commit(batch)?
+        for sql in ["MATCH (a:Node)-[:Link]->(b:Node) RETURN a.id, b.id",
+                    "MATCH (a:Node)<-[:Link]-(b:Node) RETURN b.id, a.id"] {
+            let p = Pattern.prepare(sql)?
+            let b = QueryBudget { max_bytes: 320, max_examined: 8, max_buffered_rows: 4 }
+            let got = db.pattern(p,b)?
+            let want = db.pattern_until(p,b,{ _ => false })?
+            assert got.stats == want.stats && got.json()? == want.json()?
+            assert got.rows.len() == 4 && got.stats.examined == 8
+            for tight in [QueryBudget { max_bytes: 319 }, QueryBudget { max_examined: 7 },
+                          QueryBudget { max_buffered_rows: 3 }] {
+                let small: Option<QueryResult> = try db.pattern(p,tight)
+                let other: Option<QueryResult> = try db.pattern_until(p,tight,{ _ => false })
+                assert small.is_none() && other.is_none()
+            }
+        }
+        db.commit(Batch { vertices: [Vertex { id: 82, kind: "Other" }] })?
+        let p = Pattern.prepare("MATCH (a:Node)-[:Link]->(b:Node) RETURN a.id, b.id")?
+        assert db.pattern(p,QueryBudget {})?.rows.len() == 3
+    }
+}

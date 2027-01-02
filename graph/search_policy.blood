@@ -49,6 +49,10 @@ priv fn policy_hit(mut hits: Vec<SearchHit>, q: SearchQuery, id: u64, score: f64
 
 priv fn policy_exact(mut db: Database, index: SearchIndex, q: SearchQuery, unit: Vec<f64>,
     mut work: SearchWork) -> Vec<SearchHit> needs { std.sys.Fs } fails { Error, kv.Error } {
+    if index.options.storage == .Flat && index.graph.retired == 0 &&
+       !index.words_only && unit.len() >= 16 {
+        return flat_candidates(index,q,unit,mut work)?
+    }
     if index.options.storage == .Flat || index.options.storage == .Hnsw {
         return index.search_analyze(q, mut work)?
     }

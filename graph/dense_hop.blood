@@ -1,0 +1,56 @@
+namespace vein
+
+// A complete, contiguous root scan proves both endpoint types for this
+// shape. No path, predicate, edge property or extra vertex read is needed.
+priv fn dense_hop_shape(p: Pattern, plan: MatchPlan, roots: Vec<Vec<SqlValue>>, stats: QueryStats) -> bool {
+    if plan.segments.len() != 1 || p.min_hops != 1 || p.max_hops != 1 ||
+       p.start_kind != p.end_kind || !p.filters.is_empty() || !p.edge_alias.is_empty() ||
+       !p.order_by.is_empty() || p.descending || p.limit != std.u64.MAX ||
+       stats.plan != .Scan || roots.len() != stats.examined || roots.is_empty() { return false }
+    for f in plan.fields {
+        if f.key != "id" || (f.owner != .Start && f.owner != .End) { return false }
+    }
+    let .UInt(base) = roots[0][0] else { return false }
+    for i in 0..roots.len() {
+        let .UInt(id) = roots[i][0] else { return false }
+        if id < base || id - base != i { return false }
+    }
+    true
+}
+
+// Both directions use big-endian (root, neighbor) keys. A single range
+// walk produces the same order as root-at-a-time trail enumeration.
+priv fn dense_hop_rows(db: Database, p: Pattern, plan: MatchPlan, roots: Vec<Vec<SqlValue>>,
+    initial: QueryStats, budget: QueryBudget) -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error } {
+    let .UInt(base) = roots[0][0] else { fail Error.Corrupt }
+    let prefix = plan.prefixes[0]
+    let n = prefix.len()
+    let stats = initial
+    let rows: Vec<Vec<SqlValue>> = []
+    let fault: Option<Error> = .None
+    // Charge a two-ID trail plus each output cell as in the general executor.
+    let remaining = budget.max_bytes
+    let _ = db.raw.scan_prefix_each_while(prefix, { key, _ =>
+        if key.len() != n+16 { fault = .Some(.Corrupt) }
+        else if stats.examined == budget.max_examined || rows.len() == budget.max_buffered_rows ||
+                remaining < 16 || plan.fields.len() > (remaining - 16)/32 { fault = .Some(.TooLarge) }
+        else {
+            let from = std.bytes.load_u64_be(key,n)
+            let to = std.bytes.load_u64_be(key,n+8)
+            if from < base || to < base || from - base >= roots.len() || to - base >= roots.len() {
+                fault = .Some(.Corrupt)
+            } else {
+                stats.examined += 1
+                remaining -= 16 + 32*plan.fields.len()
+                let cells: Vec<SqlValue> = Vec.with_capacity(plan.fields.len())
+                for field in plan.fields { cells.push(.UInt(if field.owner == .Start { from } else { to })) }
+                rows.push(cells)
+            }
+        }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    stats.matched = rows.len()
+    stats.returned = rows.len()
+    QueryResult { columns: p.columns.clone(), rows, stats }
+}

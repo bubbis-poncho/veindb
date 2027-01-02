@@ -351,7 +351,37 @@ priv fn run_select(mut db: Database, stmt: Select, budget: QueryBudget, allow_co
     for pred in stmt.predicates { if pred.value is .Param { fail Error.InvalidRecord } }
     let plan = plan_relations(stmt)?
     let stats = QueryStats { plan: .Scan }
+    let remember = false
+    let spent: u64 = 0
+    if allow_count {
+        if interval_aggregate(mut db, stmt, plan, budget, mut remember, mut spent)? is .Some(result) {
+            return result.clone()
+        }
+        stats.examined = spent
+    }
+    // COUNT(*) without joins needs no copied source, join table or grouping map.
+    // Charge the same logical source limits as the general materializing plan.
+    if allow_count && stmt.join.is_none() && stmt.membership.is_none() && stmt.group_by.is_empty() &&
+       stmt.order_by.is_empty() && stmt.limit == std.u64.MAX && stmt.terms.len() == 1 &&
+       stmt.terms[0].op == .Count && stmt.terms[0].field == "*" {
+        if budget.max_bytes < 32 || budget.max_buffered_rows == 0 { fail Error.TooLarge }
+        let count: u64 = 0
+        let remaining = budget
+        remaining.max_examined -= spent
+        let scanned = db.query_each(plan.sources.left, remaining, { _ =>
+            count += 1
+            count <= budget.max_buffered_rows
+        })?
+        if scanned.stopped { fail Error.TooLarge }
+        if remember { db.intervals.examined = scanned.examined }
+        stats = scanned
+        stats.examined += spent
+        stats.returned = 1
+        return QueryResult { columns: move plan.columns, rows: [[.UInt(count)]], stats,
+            observation: QueryObservation { examined: stats.examined } }
+    }
     let left = relation_source(mut db, plan.sources.left, budget, mut stats, true, cancel)?
+    if remember { db.intervals.examined = stats.examined - spent }
     let right: Vec<Vec<SqlValue>> = []
     if stmt.join.is_some() {
         right = relation_right(mut db, plan, left, budget, mut stats, cancel)?

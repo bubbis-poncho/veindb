@@ -108,7 +108,10 @@ priv fn vertex_layout(bytes: [u8], id: u64) -> VertexLayout fails { Error } {
 }
 
 priv fn unpack_vertex(bytes: [u8], id: u64) -> Vertex fails { Error } {
-    let v = vertex_layout(bytes, id)?
+    unpack_layout(bytes, id, vertex_layout(bytes, id)?)?
+}
+
+priv fn unpack_layout(bytes: [u8], id: u64, v: VertexLayout) -> Vertex fails { Error } {
     let kind = std.text.from_utf8_slice(bytes[v.kind..v.name]) catch { _ => fail Error.Corrupt }
     let name = std.text.from_utf8_slice(bytes[v.name..v.directory]) catch { _ => fail Error.Corrupt }
     let props = if v.width == 0 {

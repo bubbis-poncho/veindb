@@ -48,7 +48,7 @@ pub struct QueryStats {
 /// Physical operator that answered this request. General leaves the existing
 /// source plan in QueryStats authoritative.
 @derive(Copy, std.Eq, std.Show)
-pub enum QueryOperator { General, PairRows, BridgeIndex, BridgeProbe, BridgeEmpty, GroupCount }
+pub enum QueryOperator { General, PairRows, BridgeIndex, BridgeProbe, BridgeEmpty, GroupCount, IntervalRank }
 
 @derive(Copy, std.Eq, std.Show)
 pub enum PlanFallback { None, Shape, Budget, Cancellation, Ordering }

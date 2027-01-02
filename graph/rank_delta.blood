@@ -1,0 +1,95 @@
+namespace vein
+
+// A read at the new head repairs only the changed IDs. Neither the write
+// path nor a failed transaction ever mutates a published endpoint cache.
+priv const RANK_EDITS: u64 = 32
+priv const RANK_REVISIONS: u64 = 8
+
+// The arrays store cumulative weights. Find the exact (at, weight) entry
+// among ties, then shift its suffix and adjust each running total once.
+priv fn rank_erase(mut points: Vec<RankPoint>, at: i64, weight: i64) -> bool {
+    let (pos, before) = rank_bound(points,at,false)
+    while pos < points.len() && points[pos].at == at {
+        if points[pos].weight - before == weight {
+            let i = pos + 1
+            while i < points.len() {
+                points[i-1] = RankPoint { at: points[i].at, weight: points[i].weight - weight }
+                i += 1
+            }
+            points.truncate(points.len()-1)
+            return true
+        }
+        before = points[pos].weight
+        pos += 1
+    }
+    false
+}
+
+priv fn rank_insert(mut points: Vec<RankPoint>, at: i64, weight: i64) -> bool {
+    let n = points.len()
+    if n >= RANK_CAP || (n > 0 && points[n-1].weight > std.i64.MAX - weight) { return false }
+    let (pos, before) = rank_bound(points,at,true)
+    points.push(RankPoint { at, weight })
+    let i = n
+    while i > pos {
+        points[i] = RankPoint { at: points[i-1].at, weight: points[i-1].weight + weight }
+        i -= 1
+    }
+    points[pos] = RankPoint { at, weight: before + weight }
+    true
+}
+
+priv fn rank_edit(mut cache: RankCache, v: Vertex, adding: bool) -> bool fails { Error } {
+    if v.kind != cache.kind { return true }
+    let .Some(a) = rank_integer(sql_field(v,cache.begin)?) else { return false }
+    let .Some(b) = rank_integer(sql_field(v,cache.end)?) else { return false }
+    if a > b { return false }
+    let weight: i64 = 0
+    if !cache.measure.is_empty() {
+        let .Some(w) = rank_integer(sql_field(v,cache.measure)?) else { return false }
+        if w < 0 { return false }
+        weight = w
+    }
+    if adding {
+        return rank_insert(mut cache.starts,a,weight) && rank_insert(mut cache.ends,b,weight)
+    }
+    rank_erase(mut cache.starts,a,weight) && rank_erase(mut cache.ends,b,weight)
+}
+
+priv fn repair_rank(mut db: Database, mut cache: RankCache, rev: u64, mut probes: u64)
+    -> bool needs { std.sys.Fs } fails { Error, kv.Error } {
+    if cache.revision < db.history_start()? { return false }
+    let ids: Set<u64> = Set.new()
+    let pos = cache.revision
+    while pos < rev {
+        pos += 1
+        let .Some(data) = db.raw.get(journal_key(pos))? else { return false }
+        // Avoid expanding large bulk imports on the query path.
+        if data.len() > 32768 || (data.len() >= 4 && std.bytes.eq(data[..4],b"EJZ1")) { return false }
+        let event = decode_change(data)?
+        if event.revision != pos { fail Error.Corrupt }
+        if event.schema.is_some() { return false }
+        for v in event.batch.vertices { let _ = ids.insert(v.id) }
+        for id in event.deleted_ids() { let _ = ids.insert(id) }
+        if ids.len() > RANK_EDITS { return false }
+    }
+    // Remove all preimages first so full-capacity replacements and exchanges
+    // of large weights cannot overflow through a temporary intermediate sum.
+    for id in ids.items_view() {
+        probes += 1
+        if retained_vertex(mut db,id,cache.revision)? is .Some(old) {
+            if cache.examined == 0 || !rank_edit(mut cache,old,false)? { return false }
+            cache.examined -= 1
+        }
+    }
+    for id in ids.items_view() {
+        probes += 1
+        if db.vertex(id)? is .Some(row) {
+            if cache.examined == RANK_CAP || !rank_edit(mut cache,row,true)? { return false }
+            cache.examined += 1
+        }
+    }
+    if cache.starts.len() < 64 || cache.starts.len() != cache.ends.len() { return false }
+    cache.revision = rev
+    true
+}

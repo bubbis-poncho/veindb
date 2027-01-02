@@ -1,0 +1,81 @@
+namespace vein
+
+test "repeated inclusive intervals rank both endpoints and repair changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rank")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("rows")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..96 {
+            let a = (i % 32).to_i64() - 10
+            let b = a + (i % 4).to_i64()
+            let n = i % 9
+            let props = "{\"a\":$a,\"b\":$b,\"n\":$n}"
+            batch.vertices.push(Vertex { id: i, kind: "Span", props })
+        }
+        db.commit(batch)?
+        let count = Select.prepare("SELECT COUNT(*) AS hits FROM Span WHERE b >= ? AND a <= ?")?
+        let sum = Select.prepare("SELECT SUM(n) AS seconds FROM Span WHERE a <= ? AND b >= ?")?
+        let budget = QueryBudget {}
+        let cold = count.bind([.Int(-1), .Int(2)])?
+        assert db.select(cold, budget)?.observation.operator == .General
+        let build = db.select(cold, budget)?
+        assert build.observation.operator == .IntervalRank && build.stats.examined == 96
+        let blank = Select { kind: "Span", predicates: cold.predicates.clone(),
+            terms: [ProjectionTerm { op: .Sum, field: "Span." }] }
+        let general = db.select_until(blank, budget, { _ => false })?
+        assert db.select(blank, budget)?.json()? == general.json()?
+        let gain = db.select(sum.bind([.Int(2),.Int(-1)])?, budget)?
+        assert gain.observation.operator == .IntervalRank && gain.stats.examined == 96
+        for i in 0..48 {
+            let lo = i.to_i64() - 16
+            let hi = lo + (i % 6).to_i64()
+            for query in [count.bind([.Int(lo),.Int(hi)])?, sum.bind([.Int(hi),.Int(lo)])?] {
+                let got = db.select(query,budget)?
+                let original = db.select_until(query,budget,{ _ => false })?
+                assert got.observation.operator == .IntervalRank && got.stats.examined == 0
+                assert got.stats.matched == original.stats.matched && got.json()? == original.json()?
+            }
+        }
+        let reverse = count.bind([.Int(3),.Int(1)])?
+        assert db.select(reverse,budget)?.observation.operator == .General
+        let tiny: Option<QueryResult> = try db.select(cold,QueryBudget { max_buffered_rows: 1 })
+        assert tiny.is_none()
+        let small: Option<QueryResult> = try db.select(cold,QueryBudget { max_examined: 95 })
+        assert small.is_none()
+        db.remove(10, .Restrict)?
+        let changed = db.select(cold,budget)?
+        assert changed.observation.operator == .IntervalRank && changed.stats.matched + 1 == build.stats.matched
+        assert changed.stats.examined == 2
+        assert db.select(cold,budget)?.json()? == changed.json()?
+        db.commit(Batch { vertices: [Vertex { id: 101, kind: "Span", props: r#"{"a":2,"b":2,"n":0}"# }] })?
+        assert db.select(cold,budget)?.json()? == build.json()?
+    }
+}
+
+test "invalid intervals, missing values and negative weights use the general evaluator" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rank-fallback")?
+        defer tmp.close_quiet()
+        let db = Database.create(tmp.join("rows")?)?
+        defer db.close_quiet()
+        let batch = Batch {}
+        for i in 0..65 {
+            batch.vertices.push(Vertex { id: i, kind: "Span", props: r#"{"a":0,"b":5,"n":1}"# })
+        }
+        db.commit(batch)?
+        let sum = Select.prepare("SELECT SUM(n) FROM Span WHERE b >= 2 AND a <= 4")?
+        for props in [r#"{"a":4,"b":2,"n":1}"#, r#"{"a":2,"b":4,"n":-5}"#, r#"{"a":0,"b":3}"#,
+                      r#"{"a":0,"n":9}"#,r#"{"a":0,"b":3,"n":null}"#] {
+            db.commit(Batch { vertices: [Vertex { id: 1, kind: "Span", props: props.clone() }] })?
+            let expected = db.select_until(sum,QueryBudget {},{ _ => false })?
+            for attempt in 0..3 {
+                let actual = db.select(sum,QueryBudget {})?
+                assert actual.observation.operator == .General && expected.json()? == actual.json()?
+                if attempt == 1 { assert actual.stats.examined > expected.stats.examined }
+                else { assert actual.stats.examined == expected.stats.examined }
+            }
+        }
+    }
+}

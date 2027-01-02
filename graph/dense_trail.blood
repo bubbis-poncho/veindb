@@ -1,0 +1,58 @@
+namespace vein
+
+// For a single homogeneous relation the two join arms share one scan.
+// Use a dense bucket array only when it fits even at maximum occupancy.
+// Watches, user callbacks, sparse and filtered graphs retain the hash plan.
+priv fn dense_trail_count(db: Database, plan: MatchPlan, roles: Map<u64, TrailRoles>,
+    budget: QueryBudget, mut stats: QueryStats) -> bool needs { std.sys.Fs } fails { Error, kv.Error } {
+    let n = roles.len()
+    let a = plan.segments[0]
+    let b = plan.segments[1]
+    if n < 32 || n != stats.examined || n > budget.max_buffered_rows/2 || n > budget.max_bytes/48 ||
+       a.label != b.label || a.end_kind != plan.root.kind || b.end_kind != plan.root.kind ||
+       !plan.root.predicates.is_empty() || !plan.filters.is_empty() { return false }
+    let base = std.u64.MAX
+    let last: u64 = 0
+    for id in roles.keys_view() {
+        base = std.num.min(base,id)
+        last = std.num.max(last,id)
+    }
+    if last-base != n-1 { return false }
+    let buckets: Vec<TrailBucket> = Vec.with_capacity(n)
+    for _ in 0..n { buckets.push(TrailBucket {}) }
+    let prefix = relation(a.label,.Out)?
+    let offset = prefix.len()
+    let fault: Option<Error> = .None
+    let _ = db.raw.scan_prefix_each_while(prefix,{ key, data =>
+        let result = try {
+            if stats.examined == budget.max_examined { fail Error.TooLarge }
+            stats.examined += 1
+            let (src,dst) = trail_ends(key,data,offset)?
+            let left = if a.direction == .Out { dst } else { src }
+            let right = if b.direction == .Out { src } else { dst }
+            if src >= base && src <= last && dst >= base && dst <= last {
+                buckets[left-base].left += 1
+                buckets[right-base].right += 1
+                if left == right { buckets[left-base].shared += 1 }
+            }
+        }
+        if result is .Err(e) { fault = .Some(e) }
+        fault.is_none()
+    })?
+    if fault is .Some(e) { fail e }
+    for bucket in buckets {
+        stats.matched = stats.matched.checked_add(trail_product(bucket)?) catch { _ => fail Error.TooLarge }
+    }
+    true
+}
+
+// Only used under an exact, length-framed UTF-8 relation prefix. Decode
+// the two keys directly, retaining the origin and property checks from
+// decode_edge. No property payload needs an owned string.
+priv fn trail_ends(key: [u8], data: [u8], offset: u64) -> (u64,u64) fails { Error } {
+    if key.len() != offset+16 { fail Error.Corrupt }
+    let _ = edge_origin(data)?
+    let props = if data[0] == 0 { data[9..] } else { data }
+    if !std.bytes.eq(props,b"{}") && !std.bytes.is_valid_utf8(props) { fail Error.Corrupt }
+    (std.bytes.load_u64_be(key,offset), std.bytes.load_u64_be(key,offset+8))
+}

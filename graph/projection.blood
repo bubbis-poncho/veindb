@@ -11,7 +11,12 @@ pub struct Projection {
 }
 
 priv fn locate(ids: Vec<u64>, id: u64) -> Option<u64> {
-    if id < ids.len() && ids[id] == id { return .Some(id) }
+    // Dense ranges often start at one or at a tenant-specific base.
+    // Probe the offset only after checking subtraction and confirm membership.
+    if !ids.is_empty() && id >= ids[0] {
+        let offset = id - ids[0]
+        if offset < ids.len() && ids[offset] == id { return .Some(offset) }
+    }
     let lo: u64 = 0
     let hi = ids.len()
     while lo < hi {

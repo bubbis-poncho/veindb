@@ -1,0 +1,53 @@
+namespace vein
+
+// Evaluate four independent full-precision candidates in a single dimension
+// loop. Each sum keeps the scalar order and the ordinary top-k tie breaker.
+priv fn flat_candidates(index: SearchIndex, q: SearchQuery, unit: Vec<f64>, mut work: SearchWork)
+    -> Vec<SearchHit> fails { Error } {
+    let hits: Vec<SearchHit> = []
+    let nodes = index.graph.nodes
+    if q.ids is .Some(ids) {
+        // Only strictly increasing lists can dispense with a deduplication
+        // set. Fall back for arbitrary order and for scan-sized filters.
+        if ids.len() >= nodes.len() { return index.search_analyze(q, mut work)? }
+        if ids.is_empty() { return hits }
+        for i in 1..ids.len() {
+            if ids[i] <= ids[i-1] { return index.search_analyze(q, mut work)? }
+        }
+        let base = index.docs[0].id
+        for id in ids {
+            work.id_probes += 1
+            let slot: u64 = 0
+            if id >= base && id - base < index.docs.len() && index.docs[id-base].id == id {
+                slot = id-base
+            } else {
+                let .Some(s) = index.by_id.lookup(id) else { continue }
+                slot = s
+            }
+            let .Some(n) = index.docs[slot].vector else { continue }
+            policy_hit(mut hits,q,id,cosine(nodes[n],unit),mut work)
+        }
+        return hits
+    }
+    work.scanned_nodes = nodes.len()
+    let needle = VectorNode { slot: 0, full: unit.clone() }
+    let i: u64 = 0
+    while nodes.len()-i >= 4 {
+        let a = nodes[i]
+        let b = nodes[i+1]
+        let c = nodes[i+2]
+        let d = nodes[i+3]
+        let scores = batch_four(needle, a.full,b.full,c.full,d.full,false)
+        policy_hit(mut hits,q,index.docs[a.slot].id,scores.a,mut work)
+        policy_hit(mut hits,q,index.docs[b.slot].id,scores.b,mut work)
+        policy_hit(mut hits,q,index.docs[c.slot].id,scores.c,mut work)
+        policy_hit(mut hits,q,index.docs[d.slot].id,scores.d,mut work)
+        i += 4
+    }
+    while i < nodes.len() {
+        let node = nodes[i]
+        policy_hit(mut hits,q,index.docs[node.slot].id,cosine(node,unit),mut work)
+        i += 1
+    }
+    hits
+}

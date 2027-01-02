@@ -366,20 +366,23 @@ pub fn Database.pattern_until(mut db: Database, p: Pattern, budget: QueryBudget,
 priv fn general_pattern(mut db: Database, p: Pattern, plan: MatchPlan, budget: QueryBudget,
     reason: PlanFallback, cancel: (QueryStats) -> bool) -> QueryResult
     needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
-    let result = run_pattern(mut db, p, plan, budget, cancel)?
+    let result = run_pattern(mut db, p, plan, budget, reason != .Cancellation, cancel)?
     result.observation = QueryObservation { fallback: reason, examined: result.stats.examined }
     result
 }
 
-priv fn run_pattern(mut db: Database, p: Pattern, plan: MatchPlan, budget: QueryBudget,
+priv fn run_pattern(mut db: Database, p: Pattern, plan: MatchPlan, budget: QueryBudget, direct: bool,
     cancel: (QueryStats) -> bool) -> QueryResult needs { std.sys.Fs } fails { Error, kv.Error, QueryCancelled } {
     let stats = QueryStats { plan: .Scan }
     if plan.fields.is_empty() {
-        let state = seed_trails(db, plan, budget, mut stats, cancel, { _ => false })?
+        let state = seed_trails(db, plan, budget, mut stats, cancel, { _ => false },direct)?
         stats.returned = 1
         return QueryResult { columns: p.columns.clone(), rows: [[.UInt(state.total)]], stats }
     }
     let roots = relation_source(mut db, plan.root, budget, mut stats, true, cancel)?
+    if direct && dense_hop_shape(p, plan, roots, stats) {
+        return dense_hop_rows(db, p, plan, roots, stats, budget)?
+    }
     let state = MatchState { stats, remaining: budget.max_bytes }
     for row in roots {
         if plan.order == NO_COLUMN && state.rows.len() == p.limit { break }

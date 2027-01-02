@@ -138,6 +138,9 @@ priv struct QueryState {
     priv pending: Vec<OrderedRow> = [],
     priv cancelled: bool = false,
     priv remaining: u64,
+    // Eight unsuccessful prefilters suspend speculation for 64 records.
+    // Probe again so a change of selectivity within a scan is visible.
+    priv misses: u64 = 0,
 }
 
 priv fn QueryState.proceed(mut state: QueryState, cancel: (QueryStats) -> bool) -> bool {
@@ -199,11 +202,108 @@ priv fn QueryState.accept(mut state: QueryState, q: Query, budget: QueryBudget, 
     true
 }
 
+priv fn property_key(field: str, key: [u8]) -> bool {
+    if field.starts_with("props.") { return std.bytes.eq(field[6..], key) }
+    field != "id" && field != "kind" && field != "name" && field != "props" && std.bytes.eq(field, key)
+}
+
+// Decide simple predicates without reconstructing JSON. Only canonical
+// scalar objects qualify. Validate every segment even after a mismatch so a
+// rejected record cannot hide corruption or an unsupported value type.
+// None means the original SQL evaluator must decide (including missing fields).
+priv fn packed_match(data: [u8], layout: VertexLayout, q: Query) -> Option<bool> fails { Error } {
+    if layout.props != layout.end || layout.count == 0 { return .None }
+    let pos = layout.directory + layout.count * layout.width
+    let reject = false
+    let tested: u64 = 0
+    for _ in 0..layout.count {
+        let span = native_span(data, layout, pos)?
+        pos = span.end
+        let key = data[span.key..span.tag]
+        if !std.bytes.is_valid_utf8(key) { fail Error.Corrupt }
+        let tag = data[span.tag]
+        let payload = data[span.tag + 1..span.end]
+        if tag <= 2 && !payload.is_empty() { fail .Corrupt }
+        // Fall back for decimals, containers, escaped tokens and negative
+        // zero. The normal reader decides their SQL conversion and errors.
+        if tag > 5 || (tag == 4 && payload.is_empty()) { return .None }
+        if tag == 5 {
+            if !std.bytes.is_valid_utf8(payload) { fail .Corrupt }
+            if !reject {
+                for p in q.predicates {
+                    if property_key(p.field, key) {
+                        tested += 1
+                        let s = std.text.from_utf8_slice(payload) catch { _ => fail Error.Corrupt }
+                        if !satisfies(.Text(move s), p) { reject = true; break }
+                    }
+                }
+            }
+            continue
+        }
+        let value: SqlValue = if tag == 0 { .Null }
+            else if tag <= 2 { .Bool(tag == 2) }
+            else if tag == 3 { .UInt(scalar_magnitude(payload, false)?) }
+            else {
+                let n = scalar_magnitude(payload, true)?
+                .Int(if n > std.i64.MAX.to_u64() { std.i64.MIN } else { -n.to_i64() })
+            }
+        if !reject {
+            for p in q.predicates {
+                if property_key(p.field, key) {
+                    tested += 1
+                    if !satisfies(value, p) { reject = true; break }
+                }
+            }
+        }
+    }
+    if pos != layout.props { fail .Corrupt }
+    if reject { return .Some(false) }
+    if tested == q.predicates.len() { return .Some(true) }
+    .None
+}
+
 priv fn QueryState.consume(mut state: QueryState, q: Query, budget: QueryBudget,
     k: [u8], data: [u8], each: (Vec<SqlValue>) -> bool) -> bool fails { Error } {
     if k.len() != 9 { fail Error.Corrupt }
     if state.stats.examined == budget.max_examined { fail Error.TooLarge }
-    let v = decode_vertex(data, std.bytes.load_u64_be(k, 1))?
+    let id = std.bytes.load_u64_be(k, 1)
+    // Unsorted single-name projections can move a validated name directly
+    // into the result when the record has no property payload.
+    let names = q.predicates.is_empty() && q.order_by.is_empty() && q.columns.len() == 1 && q.columns[0] == "name"
+    if state.misses >= 8 {
+        state.misses += 1
+        if state.misses == 72 { state.misses = 0 }
+    } else if (names || !q.predicates.is_empty()) && native_vertex(data) {
+        let layout = vertex_layout(data, id)?
+        if names && layout.count == 0 && layout.directory == layout.end && layout.props == layout.end {
+            let kind = std.text.from_utf8_slice(data[layout.kind..layout.name]) catch { _ => fail Error.Corrupt }
+            let name = std.text.from_utf8_slice(data[layout.name..layout.directory]) catch { _ => fail Error.Corrupt }
+            state.stats.examined += 1
+            if kind != q.kind { return true }
+            state.stats.matched += 1
+            let cell = SqlValue.Text(move name)
+            state.charge(cell)?
+            return state.emit(q, [move cell], each)
+        }
+        if !names && packed_match(data, layout, q)? is .Some(hit) {
+            let ids = q.order_by.is_empty() && q.columns.len() == 1 && q.columns[0] == "id"
+            if !hit || ids {
+                let kind = data[layout.kind..layout.name]
+                if !std.bytes.is_valid_utf8(kind) ||
+                   !std.bytes.is_valid_utf8(data[layout.name..layout.directory]) { fail Error.Corrupt }
+                state.misses = 0
+                state.stats.examined += 1
+                if !hit || !std.bytes.eq(kind, q.kind) { return true }
+                state.stats.matched += 1
+                state.charge(.UInt(id))?
+                return state.emit(q, [.UInt(id)], each)
+            }
+        }
+        if !names { state.misses += 1 }
+        let row = unpack_layout(data, id, layout)?
+        return state.accept(q, budget, row, each)?
+    }
+    let v = decode_vertex(data, id)?
     state.accept(q, budget, v, each)?
 }
 
